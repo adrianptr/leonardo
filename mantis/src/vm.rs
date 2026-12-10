@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 mod numbers;
+mod strings;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -2183,6 +2184,7 @@ impl Vm {
 
         self.define_value(global, "globalThis", Value::object(global));
         numbers::install(self);
+        strings::install(self);
     }
 
     // Conversions
@@ -3764,6 +3766,78 @@ mod tests {
     }
 
     #[test]
+    fn string_methods() {
+        assert_eq!(
+            run("'hello'.charAt(1) + 'hello'.charCodeAt(0) + 'hello'.at(-1)"),
+            "e104o"
+        );
+        assert_eq!(
+            run("'hello'.indexOf('l') + 'hello'.lastIndexOf('l') + 'hello'.indexOf('z')"),
+            "4"
+        );
+        assert_eq!(run("'hello'.includes('ell') + '' + 'hello'.startsWith('he') + 'hello'.endsWith('lo') + 'hello'.startsWith('x')"), "truetruetruefalse");
+        assert_eq!(
+            run("'hello world'.slice(3, 8) + '|' + 'hello'.slice(-3) + '|' + 'hello'.slice(2, -1)"),
+            "lo wo|llo|ll"
+        );
+        assert_eq!(
+            run("'hello'.substring(3, 1) + '|' + 'hello'.substr(1, 3) + '|' + 'hello'.substr(-2)"),
+            "el|ell|lo"
+        );
+        assert_eq!(
+            run("'Hello'.toUpperCase() + 'Hello'.toLowerCase() + 'stra\\u00dfe'.toUpperCase()"),
+            "HELLOhelloSTRASSE"
+        );
+        assert_eq!(
+            run("'  x y  '.trim() + '|' + '  x'.trimStart() + '|' + 'x  '.trimEnd() + '|'"),
+            "x y|x|x|"
+        );
+        assert_eq!(
+            run("'5'.padStart(3, '0') + '5'.padEnd(3, 'ab') + 'abc'.padStart(2)"),
+            "0055ababc"
+        );
+        assert_eq!(run("'ab'.repeat(3) + 'x'.repeat(0)"), "ababab");
+        assert_eq!(run("'a,b,c'.split(',').length + 'abc'.split('').join('-') + 'a,b,c'.split(',', 2).join('')"), "3a-b-cab");
+        assert_eq!(
+            run("'abc'.split().length + 'a--b'.split('--').join('+')"),
+            "1a+b"
+        );
+        assert_eq!(run("'a'.concat('b', 1, null)"), "ab1null");
+        assert_eq!(
+            run("'aXbXc'.replace('X', '-') + 'aXbXc'.replaceAll('X', '-')"),
+            "a-bXca-b-c"
+        );
+        assert_eq!(
+            run("'abc'.replace('b', m => m.toUpperCase() + '!')"),
+            "aB!c"
+        );
+        assert_eq!(run("'abc'.replace('b', '[$&|$`|$\\'|$$]')"), "a[b|a|c|$]c");
+        assert_eq!(
+            run("'a'.localeCompare('b') + 'b'.localeCompare('a') + 'a'.localeCompare('a')"),
+            "0"
+        );
+        assert_eq!(
+            run("String(12) + String(null) + String(undefined) + String([1, 2]) + String()"),
+            "12nullundefined1,2"
+        );
+        assert_eq!(
+            run("String.fromCharCode(72, 105) + String.fromCodePoint(128512).length"),
+            "Hi2"
+        );
+        assert_eq!(run("'\u{1F600}'.codePointAt(0)"), "128512");
+        assert_eq!(run("'abc'.length + 'abc'[1]"), "3b");
+        assert_eq!(run("(5).toString().padStart(3, '0')"), "005");
+        assert_eq!(
+            run("''.padStart(1e9)"),
+            "error: Uncaught RangeError: string too long"
+        );
+        assert_eq!(
+            run("'x'.repeat(-1)"),
+            "error: Uncaught RangeError: invalid repeat count"
+        );
+    }
+
+    #[test]
     fn math_object() {
         assert_eq!(
             run("Math.floor(2.7) + Math.ceil(2.1) + Math.round(2.5) + Math.trunc(-2.7)"),
@@ -4194,10 +4268,7 @@ mod tests {
             "8"
         );
         assert_eq!(run("typeof {}"), "object");
-        assert_eq!(
-            run("String({})"),
-            "error: Uncaught ReferenceError: String is not defined"
-        );
+        assert_eq!(run("String({})"), "[object Object]");
         assert_eq!(run("({}) + ''"), "[object Object]");
         assert_eq!(run("let o = {a: 1}; o.a ??= 5; o.b ??= 6; o.a + o.b"), "7");
         assert_eq!(
@@ -4432,10 +4503,7 @@ mod tests {
             "true"
         );
         assert_eq!(run("let e = new Error('x'); e.message + e.name"), "xError");
-        assert_eq!(
-            run("String(new RangeError('r'))"),
-            "error: Uncaught ReferenceError: String is not defined"
-        );
+        assert_eq!(run("String(new RangeError('r'))"), "RangeError: r");
         assert_eq!(run("'' + new TypeError('bad')"), "TypeError: bad");
         assert_eq!(run("new Error('plain') + ''"), "Error: plain");
         assert_eq!(run("Error('no new').message"), "no new");
