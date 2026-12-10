@@ -3,8 +3,8 @@
 use crate::bytecode::*;
 use crate::compiler::{compile, CompileError};
 use crate::heap::{
-    FunctionData, Heap, JsString, NativeFn, NativeFunction, ObjectKind, Property, PropertyKey,
-    CONFIGURABLE, DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
+    FunctionData, GeneratorData, GeneratorState, Heap, JsString, NativeFn, NativeFunction,
+    ObjectKind, Property, PropertyKey, CONFIGURABLE, DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
 };
 use crate::number;
 use crate::parser::{parse, ParseError};
@@ -93,6 +93,8 @@ struct Frame {
     ret_dst: Reg,
     /// True for a call made by `new`.
     construct: bool,
+    /// The generator object whose body this frame runs.
+    generator: Option<Handle>,
 }
 
 /// A property key as the machine sees it.
@@ -125,8 +127,16 @@ struct Realm {
     value: Handle,
     /// The well known symbol `Symbol.iterator`.
     iterator_symbol: Value,
+    generator_prototype: Handle,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Next,
+    Return,
+    Throw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +169,8 @@ pub struct Vm {
     cur_pc: usize,
     /// Remaining budget of backward jumps and calls.
     fuel: u64,
+    /// Set when a generator frame suspended instead of returning.
+    yielded: bool,
 }
 
 impl Default for Vm {
@@ -193,6 +205,7 @@ impl Vm {
         let boolean_prototype = plain(&mut heap);
         let global = plain(&mut heap);
         let error_proto = plain(&mut heap);
+        let generator_prototype = plain(&mut heap);
         let errors = [
             error_proto,
             heap.alloc_object(Some(error_proto)),
@@ -220,6 +233,7 @@ impl Vm {
             done: heap.intern("done"),
             value: heap.intern("value"),
             iterator_symbol,
+            generator_prototype,
             errors,
         };
         let mut vm = Vm {
@@ -231,6 +245,7 @@ impl Vm {
             native_depth: 0,
             cur_pc: 0,
             fuel: u64::MAX,
+            yielded: false,
         };
         vm.install_builtins();
         vm
@@ -297,6 +312,7 @@ impl Vm {
             has_rest: chunk.has_rest,
             is_arrow: chunk.is_arrow,
             is_class: chunk.is_class,
+            is_generator: chunk.is_generator,
             uses_arguments: chunk.uses_arguments,
             is_script: chunk.is_script,
             name: chunk.name.clone(),
@@ -322,6 +338,7 @@ impl Vm {
             base: 0,
             ret_dst: 0,
             construct: false,
+            generator: None,
         });
         let result = self.dispatch(0);
         self.stack.clear();
@@ -607,6 +624,47 @@ impl Vm {
                     }
                     None => reg!(r + 2) = Value::UNDEFINED,
                 },
+                Op::GeneratorStart(r) => {
+                    let h = closure.ok_or(RuntimeError::Internal("closure"))?;
+                    let regs = self.stack[base..base + proto.num_regs as usize].to_vec();
+                    let protov =
+                        self.object_get(h, Key::Name(self.realm.prototype), Value::object(h))?;
+                    let gproto = protov.as_object().unwrap_or(self.realm.generator_prototype);
+                    self.maybe_collect();
+                    let g = self.heap.alloc_generator(
+                        Some(gproto),
+                        GeneratorData {
+                            closure: h,
+                            regs,
+                            // Execution resumes after the `Return` that follows this op.
+                            pc: pc + 1,
+                            resume_dst: 0,
+                            state: GeneratorState::SuspendedStart,
+                        },
+                    );
+                    reg!(r) = Value::object(g);
+                }
+                Op::Yield(v, d) => {
+                    let value = reg!(v);
+                    let g = self
+                        .frames
+                        .last()
+                        .and_then(|f| f.generator)
+                        .ok_or(RuntimeError::Internal("yield outside of a generator"))?;
+                    let regs = self.stack[base..base + proto.num_regs as usize].to_vec();
+                    if let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind {
+                        data.regs = regs;
+                        data.pc = pc;
+                        data.resume_dst = d;
+                        data.state = GeneratorState::SuspendedYield;
+                    }
+                    self.yielded = true;
+                    if let Some(result) =
+                        self.leave_frame(value, stop, &mut proto, &mut base, &mut pc, &mut closure)
+                    {
+                        return Ok(result);
+                    }
+                }
                 Op::Unary(uop, d, s) => {
                     let v = reg!(s);
                     reg!(d) = self.unary(uop, v)?;
@@ -1073,6 +1131,7 @@ impl Vm {
             base: new_base,
             ret_dst,
             construct,
+            generator: None,
         });
         Ok((callee_proto, new_base))
     }
@@ -1139,6 +1198,7 @@ impl Vm {
                 r.string_prototype,
                 r.number_prototype,
                 r.boolean_prototype,
+                r.generator_prototype,
                 r.global,
             ] {
                 roots.push(Value::object(h));
@@ -1286,6 +1346,20 @@ impl Vm {
 
     /// Creates the `prototype` object of a function the first time it is read.
     fn create_prototype_property(&mut self, function: Handle) -> Value {
+        if matches!(&self.heap.object(function).kind, ObjectKind::Function(f) if f.proto.is_generator)
+        {
+            // Generator functions have a prototype that inherits from the generator prototype.
+            let proto = self.heap.alloc_object(Some(self.realm.generator_prototype));
+            self.heap.define(
+                function,
+                PropertyKey::String(self.realm.prototype),
+                Property::Data {
+                    value: Value::object(proto),
+                    flags: WRITABLE,
+                },
+            );
+            return Value::object(proto);
+        }
         let proto = self.heap.alloc_object(Some(self.realm.object_prototype));
         self.heap.define(
             proto,
@@ -1547,6 +1621,101 @@ impl Vm {
     }
 
     /// The elements of an iterable value, for spread. Arrays and strings so far.
+    /// Resumes a generator for `next`, `return` or `throw`.
+    fn generator_resume(&mut self, this: Value, mode: Resume, arg: Value) -> RResult<Value> {
+        let g = this
+            .as_object()
+            .filter(|h| matches!(self.heap.object(*h).kind, ObjectKind::Generator(_)))
+            .ok_or(RuntimeError::Type("receiver is not a generator"))?;
+        let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind else {
+            unreachable!("checked above");
+        };
+        let (state, closure) = (data.state, data.closure);
+        match (state, mode) {
+            (GeneratorState::Running, _) => {
+                return Err(RuntimeError::Type("generator is already running"))
+            }
+            (GeneratorState::Done, Resume::Next) => {
+                return Ok(self.iter_result(Value::UNDEFINED, true))
+            }
+            (GeneratorState::Done, Resume::Return) => return Ok(self.iter_result(arg, true)),
+            (GeneratorState::Done, Resume::Throw) => return Err(RuntimeError::Thrown(arg)),
+            (GeneratorState::SuspendedStart | GeneratorState::SuspendedYield, Resume::Return) => {
+                data.state = GeneratorState::Done;
+                data.regs = Vec::new();
+                return Ok(self.iter_result(arg, true));
+            }
+            (GeneratorState::SuspendedStart, Resume::Throw) => {
+                data.state = GeneratorState::Done;
+                data.regs = Vec::new();
+                return Err(RuntimeError::Thrown(arg));
+            }
+            _ => {}
+        }
+        if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
+            return Err(RuntimeError::StackOverflow);
+        }
+        if state == GeneratorState::SuspendedYield && mode == Resume::Next {
+            let dst = data.resume_dst as usize;
+            data.regs[dst] = arg;
+        }
+        data.state = GeneratorState::Running;
+        let regs = core::mem::take(&mut data.regs);
+        let pc = data.pc;
+        let proto = self.function_data(closure).proto.clone();
+        let base = self.stack.len();
+        self.stack.extend_from_slice(&regs);
+        self.frames.push(Frame {
+            proto,
+            closure: Some(closure),
+            pc,
+            base,
+            ret_dst: 0,
+            construct: false,
+            generator: Some(g),
+        });
+        let stop = self.frames.len() - 1;
+        let saved_pc = self.cur_pc;
+        self.native_depth += 1;
+        self.yielded = false;
+        let result = if mode == Resume::Throw && !self.unwind(arg, stop) {
+            Err(RuntimeError::Thrown(arg))
+        } else {
+            self.dispatch(stop)
+        };
+        self.native_depth -= 1;
+        self.cur_pc = saved_pc;
+        self.stack.truncate(base);
+        let yielded = core::mem::take(&mut self.yielded);
+        match result {
+            Ok(v) => {
+                if !yielded {
+                    if let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind {
+                        data.state = GeneratorState::Done;
+                        data.regs = Vec::new();
+                    }
+                }
+                Ok(self.iter_result(v, !yielded))
+            }
+            Err(e) => {
+                if let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind {
+                    data.state = GeneratorState::Done;
+                    data.regs = Vec::new();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Makes the `{value, done}` object that iterators return.
+    fn iter_result(&mut self, value: Value, done: bool) -> Value {
+        let object = self.heap.alloc_object(Some(self.realm.object_prototype));
+        let (vk, dk) = (self.realm.value, self.realm.done);
+        self.define_data(object, Key::Name(vk), value);
+        self.define_data(object, Key::Name(dk), Value::bool(done));
+        Value::object(object)
+    }
+
     /// Gets an iterator from `value[Symbol.iterator]()`, with its `next` method.
     fn open_iterator(&mut self, value: Value) -> RResult<(Value, Value)> {
         let not_iterable = RuntimeError::Type("value is not iterable");
@@ -1871,6 +2040,27 @@ impl Vm {
         self.define_value(array_ctor, "prototype", Value::object(ap));
         self.define_value(ap, "constructor", Value::object(array_ctor));
 
+        let gp = self.realm.generator_prototype;
+        self.define_native(gp, "next", generator_next);
+        self.define_native(gp, "return", generator_return);
+        self.define_native(gp, "throw", generator_throw);
+        let iter_fn = self.heap.alloc_native(
+            Some(self.realm.function_prototype),
+            NativeFunction {
+                name: "[Symbol.iterator]",
+                func: return_this,
+            },
+        );
+        let sym = self.realm.iterator_symbol.heap_handle().unwrap();
+        self.heap.define(
+            gp,
+            PropertyKey::Symbol(sym),
+            Property::Data {
+                value: Value::object(iter_fn),
+                flags: WRITABLE | CONFIGURABLE,
+            },
+        );
+
         let symbol_ctor = self.define_native(global, "Symbol", builtin_symbol);
         let iterator = self.realm.iterator_symbol;
         self.define_value(symbol_ctor, "iterator", iterator);
@@ -1988,6 +2178,7 @@ impl Vm {
                     }
                     ObjectKind::Array(_) => Ok(JsString::new()),
                     ObjectKind::Ordinary => text("[object Object]"),
+                    ObjectKind::Generator(_) => text("[object Generator]"),
                     ObjectKind::Native(n) => {
                         text(&alloc::format!("function {}() {{ [native code] }}", n.name))
                     }
@@ -2225,6 +2416,34 @@ error_constructor!(builtin_syntax_error, ErrorKind::Syntax);
 
 /// `Object(value)` returns objects unchanged and makes an empty object otherwise.
 /// `Symbol(description)` makes a new unique symbol.
+fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.generator_resume(
+        this,
+        Resume::Next,
+        args.first().copied().unwrap_or(Value::UNDEFINED),
+    )
+}
+
+fn generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.generator_resume(
+        this,
+        Resume::Return,
+        args.first().copied().unwrap_or(Value::UNDEFINED),
+    )
+}
+
+fn generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.generator_resume(
+        this,
+        Resume::Throw,
+        args.first().copied().unwrap_or(Value::UNDEFINED),
+    )
+}
+
+fn return_this(_vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+    Ok(this)
+}
+
 fn builtin_symbol(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let description = match args.first().copied().filter(|d| !d.is_undefined()) {
         Some(d) => {
@@ -2806,6 +3025,51 @@ mod tests {
             Ok(v) => std::println!("=> {}", vm.display(v)),
             Err(e) => std::println!("!! {e:?}"),
         }
+    }
+
+    #[test]
+    fn generators() {
+        assert_eq!(run("function* g() { yield 1; yield 2; return 3; } let it = g(); let a = it.next(); let b = it.next(); let c = it.next(); let d = it.next(); a.value + '' + b.value + c.value + c.done + d.done"), "123truetrue");
+        assert_eq!(
+            run("function* g() { yield 1; yield 2; yield 3; } [...g()].join()"),
+            "1,2,3"
+        );
+        assert_eq!(
+            run("function* g() { yield 1; yield 2; } let s = 0; for (const v of g()) s += v; s"),
+            "3"
+        );
+        assert_eq!(run("function* g() { let x = yield 1; let y = yield x + 1; return x + y; } let it = g(); it.next(); let a = it.next(10).value; let r = it.next(5); a + ':' + r.value + r.done"), "11:15true");
+        assert_eq!(run("function* nat() { let i = 0; while (true) yield i++; } let t = 0; for (const n of nat()) { if (n > 4) break; t += n; } t"), "10");
+        assert_eq!(run("function* a() { yield 1; yield 2; } function* b() { yield 0; yield* a(); yield 3; } [...b()].join()"), "0,1,2,3");
+        assert_eq!(
+            run("function* g() { yield* [7, 8]; } [...g()].join()"),
+            "7,8"
+        );
+        assert_eq!(
+            run("function* g(a, b = 2) { yield a + b; yield arguments.length; } [...g(1)].join()"),
+            "3,1"
+        );
+        assert_eq!(run("function* g() { try { yield 1; yield 2; } catch (e) { yield 'caught ' + e; } } let it = g(); it.next(); it.throw('x').value"), "caught x");
+        assert_eq!(run("function* g() { try { yield 1; } finally { } } let it = g(); it.next(); let r = it.return(9); r.value + '' + r.done + it.next().done"), "9truetrue");
+        assert_eq!(
+            run("let o = { *g() { yield this.k; }, k: 5 }; [...o.g()].join()"),
+            "5"
+        );
+        assert_eq!(
+            run("class C { *[Symbol.iterator]() { yield 1; yield 2; } } [...new C()].join()"),
+            "1,2"
+        );
+        assert_eq!(
+            run("function* g() { yield 1; } let it = g(); it === it[Symbol.iterator]()"),
+            "true"
+        );
+        assert_eq!(run("function* g() { throw new Error('boom'); } let r; try { g().next(); } catch (e) { r = e.message; } r"), "boom");
+        assert_eq!(run("function* g() { let it = g2; yield it.next().value; } let g2 = g(); let r; try { g2.next(); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(run("function* fibs() { let [a, b] = [0, 1]; for (;;) { yield a; [a, b] = [b, a + b]; } } let out = []; for (const f of fibs()) { if (out.length == 8) break; out.push(f); } out.join()"), "0,1,1,2,3,5,8,13");
+        assert_eq!(
+            run("function f() { yield 1; }"),
+            "error: SyntaxError yield outside of a generator"
+        );
     }
 
     #[test]

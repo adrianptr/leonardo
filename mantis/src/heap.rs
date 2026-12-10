@@ -49,6 +49,25 @@ pub struct FunctionData {
     pub home: Option<Handle>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratorState {
+    SuspendedStart,
+    SuspendedYield,
+    Running,
+    Done,
+}
+
+/// A suspended generator frame: its registers and where to continue.
+#[derive(Debug, Clone)]
+pub struct GeneratorData {
+    pub closure: Handle,
+    pub regs: Vec<Value>,
+    pub pc: usize,
+    /// Register that receives the value passed to `next`.
+    pub resume_dst: u16,
+    pub state: GeneratorState,
+}
+
 /// A function implemented in Rust: `(machine, this, arguments)`.
 pub type NativeFn = fn(&mut Vm, Value, &[Value]) -> Result<Value, RuntimeError>;
 
@@ -70,6 +89,7 @@ pub enum ObjectKind {
     Array(Vec<Value>),
     Function(Box<FunctionData>),
     Native(NativeFunction),
+    Generator(Box<GeneratorData>),
 }
 
 /// Objects with more own properties than this get a lookup index.
@@ -296,6 +316,13 @@ impl Heap {
         self.alloc(Cell::Object(Object::new(proto, ObjectKind::Ordinary)))
     }
 
+    pub fn alloc_generator(&mut self, proto: Option<Handle>, data: GeneratorData) -> Handle {
+        self.alloc(Cell::Object(Object::new(
+            proto,
+            ObjectKind::Generator(Box::new(data)),
+        )))
+    }
+
     pub fn alloc_function(&mut self, proto: Option<Handle>, data: FunctionData) -> Handle {
         self.alloc(Cell::Object(Object::new(
             proto,
@@ -436,6 +463,10 @@ impl Heap {
                     work.extend(object.proto);
                     match &object.kind {
                         ObjectKind::Ordinary | ObjectKind::Native(_) => {}
+                        ObjectKind::Generator(g) => {
+                            work.push(g.closure);
+                            work.extend(g.regs.iter().filter_map(|v| v.heap_handle()));
+                        }
                         ObjectKind::Array(items) => {
                             work.extend(items.iter().filter_map(|v| v.heap_handle()));
                         }

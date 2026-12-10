@@ -112,6 +112,7 @@ struct FnState {
     /// Set while compiling a class constructor.
     class_ctx: Option<Rc<ClassCtx>>,
     uses_arguments: bool,
+    is_generator: bool,
 }
 
 /// What a constructor needs to know about its class.
@@ -146,6 +147,7 @@ impl FnState {
             finallys: Vec::new(),
             class_ctx: None,
             uses_arguments: false,
+            is_generator: false,
         }
     }
 
@@ -162,6 +164,7 @@ impl FnState {
             is_arrow: self.is_arrow,
             is_class: self.class_ctx.is_some(),
             uses_arguments: self.uses_arguments,
+            is_generator: self.is_generator,
             is_script: self.is_script,
             name: self.name,
         }
@@ -369,6 +372,11 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
         }
         Expr::Function(f) => walk_function(f, out),
         Expr::Class(c) => walk_class(c, out),
+        Expr::Yield(value, _) => {
+            if let Some(v) = value {
+                walk_expr(v, out, inside);
+            }
+        }
         Expr::Template(_, exprs) => {
             for e in exprs {
                 walk_expr(e, out, inside);
@@ -511,7 +519,7 @@ fn has_side_effects(e: &Expr) -> bool {
         }
         Expr::Sequence(list) => list.iter().any(has_side_effects),
         Expr::Array(items) => items.iter().flatten().any(has_side_effects),
-        Expr::Object(_) | Expr::Member { .. } | Expr::Template(..) => true,
+        Expr::Object(_) | Expr::Member { .. } | Expr::Template(..) | Expr::Yield(..) => true,
         _ => false,
     }
 }
@@ -1576,6 +1584,7 @@ impl Compiler {
             captured,
         ));
         self.f().class_ctx = class_ctx;
+        self.f().is_generator = func.is_generator;
         let result = self.function_body(func, is_expression);
         let state = self.fns.pop().expect("function state");
         result?;
@@ -1656,6 +1665,11 @@ impl Compiler {
                 self.emit(Op::LoadCallee(reg));
                 self.declare(name, reg, false, true)?;
             }
+        }
+        if func.is_generator {
+            let g = self.alloc()?;
+            self.emit(Op::GeneratorStart(g));
+            self.emit(Op::Return(g));
         }
         if let Some(ctx) = self.f().class_ctx.clone() {
             if !ctx.derived {
@@ -1743,6 +1757,39 @@ impl Compiler {
                 self.emit(Op::GetProto(dst, dst));
             }
             Expr::Class(class) => self.class(class, dst)?,
+            Expr::Yield(value, delegate) => {
+                if !self.f().is_generator {
+                    return fail("yield outside of a generator");
+                }
+                if *delegate {
+                    let it = self.alloc()?;
+                    self.alloc()?;
+                    self.alloc()?;
+                    match value {
+                        Some(v) => self.expr_to(v, it)?,
+                        None => {
+                            self.emit(Op::LoadUndefined(it));
+                        }
+                    }
+                    self.emit(Op::IterStart(it));
+                    let start = self.here();
+                    let exit = self.emit(Op::IterNext(it, 0));
+                    let scratch = self.alloc()?;
+                    self.emit(Op::Yield(it + 2, scratch));
+                    self.emit(Op::Jump(start));
+                    self.patch_here(exit);
+                    self.emit(Op::LoadUndefined(dst));
+                } else {
+                    let v = self.alloc()?;
+                    match value {
+                        Some(e) => self.expr_to(e, v)?,
+                        None => {
+                            self.emit(Op::LoadUndefined(v));
+                        }
+                    }
+                    self.emit(Op::Yield(v, dst));
+                }
+            }
             Expr::Template(strings, exprs) => {
                 let acc = self.alloc()?;
                 let k = self.constant(Constant::String(strings[0].clone()));
@@ -2189,6 +2236,7 @@ impl Compiler {
                     Vec::new()
                 },
                 is_arrow: false,
+                is_generator: false,
             },
         };
         let fields = class

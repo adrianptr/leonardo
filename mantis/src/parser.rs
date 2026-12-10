@@ -218,7 +218,10 @@ impl Parser {
             }
             TokenKind::Keyword("function") => {
                 self.advance();
-                Ok(Stmt::Function(Box::new(self.function_rest(true)?)))
+                let star = self.eat_punct("*");
+                let mut f = self.function_rest(true)?;
+                f.is_generator = star;
+                Ok(Stmt::Function(Box::new(f)))
             }
             TokenKind::Keyword("class") => Ok(Stmt::Class(Box::new(self.class(true)?))),
             TokenKind::Keyword("if") => self.if_statement(),
@@ -597,6 +600,7 @@ impl Parser {
             rest,
             body,
             is_arrow: false,
+            is_generator: false,
         })
     }
 
@@ -678,6 +682,7 @@ impl Parser {
                 kind = k;
             }
         }
+        let star = self.eat_punct("*");
         let key = self.property_key()?;
         if self.is_punct("(") {
             if kind == MemberKind::Method
@@ -686,7 +691,8 @@ impl Parser {
             {
                 kind = MemberKind::Constructor;
             }
-            let function = self.function_tail(None)?;
+            let mut function = self.function_tail(None)?;
+            function.is_generator = star;
             return Ok(ClassMember {
                 key,
                 is_static,
@@ -790,6 +796,7 @@ impl Parser {
             rest,
             body,
             is_arrow: true,
+            is_generator: false,
         })))
     }
 
@@ -801,6 +808,21 @@ impl Parser {
     }
 
     fn assignment_inner(&mut self) -> PResult<Expr> {
+        if self.is_kw("yield") {
+            self.advance();
+            let delegate = !self.tok().newline_before && self.eat_punct("*");
+            let ends = self.tok().newline_before
+                || matches!(
+                    self.tok().kind,
+                    TokenKind::Eof | TokenKind::Punctuator(")" | "]" | "}" | "," | ";" | ":")
+                );
+            let value = if ends && !delegate {
+                None
+            } else {
+                Some(Box::new(self.assignment()?))
+            };
+            return Ok(Expr::Yield(value, delegate));
+        }
         if self.is_arrow() {
             return self.arrow();
         }
@@ -1063,7 +1085,10 @@ impl Parser {
             }
             TokenKind::Keyword("function") => {
                 self.advance();
-                Ok(Expr::Function(Box::new(self.function_rest(false)?)))
+                let star = self.eat_punct("*");
+                let mut f = self.function_rest(false)?;
+                f.is_generator = star;
+                Ok(Expr::Function(Box::new(f)))
             }
             TokenKind::Keyword("class") => Ok(Expr::Class(Box::new(self.class(false)?))),
             TokenKind::Punctuator("(") => {
@@ -1165,10 +1190,12 @@ impl Parser {
                 kind = k;
             }
         }
+        let star = self.eat_punct("*");
         let is_ident = matches!(self.tok().kind, TokenKind::Identifier(_));
         let key = self.property_key()?;
         if self.is_punct("(") {
-            let function = self.function_tail(None)?;
+            let mut function = self.function_tail(None)?;
+            function.is_generator = star;
             return Ok(Property {
                 key,
                 value: Expr::Function(Box::new(function)),

@@ -32,7 +32,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Destructuring (declarations, assignments, parameters, nested, defaults, rest) and for-in and for-of over arrays and strings
 - [x] Symbols (Symbol(), Symbol.iterator), the iterator protocol for for-of, spread and destructuring, and the arguments object
 - [ ] Closing iterators on early exit (return method), Symbol.for, well known symbols besides iterator, destructuring in catch clauses, releasing pinned constants of finished chunks
-- [ ] Compiler and VM next slices: generators, async
+- [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
+- [ ] Generator gaps: return does not run finally blocks, yield* ignores sent values and the inner return value
+- [ ] Compiler and VM next slices: async functions and promises (needs a job queue provided by the host)
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry

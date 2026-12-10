@@ -102,6 +102,7 @@ pub struct Function {
     pub rest: Option<Pattern>,
     pub body: Vec<Stmt>,
     pub is_arrow: bool,
+    pub is_generator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +176,8 @@ pub enum Expr {
     /// Text parts around the expressions, always one more part than expressions.
     Template(Vec<String>, Vec<Expr>),
     Spread(Box<Expr>),
+    /// `yield value` or, when the flag is set, `yield* iterable`.
+    Yield(Option<Box<Expr>>, bool),
     Unary(&'static str, Box<Expr>),
     Update {
         op: &'static str,

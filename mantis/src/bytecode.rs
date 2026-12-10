@@ -89,6 +89,11 @@ pub enum Op {
     IterNext(Reg, u32),
     /// Like `IterNext` but loads `undefined` when the source is exhausted.
     IterStep(Reg),
+    /// At the start of a generator function: wraps the frame in a generator
+    /// object, stored in the register. The next instruction returns it.
+    GeneratorStart(Reg),
+    /// `Yield(value, dst)`: suspends the generator. The value sent on resume goes to `dst`.
+    Yield(Reg, Reg),
     Jump(u32),
     JumpIfFalse(Reg, u32),
     JumpIfTrue(Reg, u32),
@@ -199,6 +204,7 @@ pub struct Chunk {
     pub is_arrow: bool,
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
+    pub is_generator: bool,
     /// The function reads `arguments`: the register after the parameters holds them.
     pub uses_arguments: bool,
     pub is_script: bool,
@@ -219,6 +225,7 @@ pub struct Proto {
     pub is_arrow: bool,
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
+    pub is_generator: bool,
     /// The function reads `arguments`: the register after the parameters holds them.
     pub uses_arguments: bool,
     pub is_script: bool,
