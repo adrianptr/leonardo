@@ -12,6 +12,8 @@
 - Process isolation: one realm per process, each with its own heap and context. Processes communicate by messages and the small native kernel acts as arbiter. Details are refined in Phase 2.
 - Bytecode: register based virtual machine.
 - Values: 64 bit NaN boxing. Heap references are 32 bit handles (indices into the heap) rather than raw pointers, so the value layer needs no unsafe code. The garbage collector will be a mark and sweep collector over this heap.
+- Resilience: a script error must never stop or crash the engine, because Mantis runs inside the kernel. Errors become catchable JavaScript exceptions, an uncaught one is returned to the host as a value and the machine stays usable. Mantis must not panic on any script input. Hosts can bound a script with an instruction budget (fuel), and exhausting it ends the script in a way the script cannot catch.
+- Graphics model: Leonardo draws its interface as if the operating system were one large browser. An HTML parser and a CSS parser, with layout and rendering on top of them, must be available as soon as the graphical part starts, and applications and system interfaces are described with HTML and CSS and scripted with JavaScript.
 - Build and run: cargo xtask (for example cargo xtask build and cargo xtask run), written in Rust with no external dependencies.
 - Emulator for tests: QEMU with OVMF firmware.
 

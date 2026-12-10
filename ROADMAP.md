@@ -24,7 +24,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Register bytecode, compiler and VM, first slice (expressions, local variables, blocks, if, loops, break, continue, labels)
 - [x] Functions, arrows, default and rest parameters, closures (boxed captured variables, per iteration loop bindings), calls on an explicit frame stack
 - [x] Objects and arrays (literals, spread, getters and setters), member access, method calls and this, optional chaining, new with prototypes, instanceof, in, delete, global object, call and apply, native function support
-- [ ] Compiler and VM next slices: classes, destructuring, exceptions (throw, try, catch, finally) with proper error objects, switch, for-in and for-of with iterators, template literals, spread in calls, arguments object, symbols, generators, async
+- [x] Exceptions: throw, try, catch, finally (including return, break and continue through finally), Error types as catchable objects, uncaught errors returned to the host, instruction budget (fuel) that ends runaway scripts uncatchably, limits on string and array sizes, fuzz test with random programs
+- [ ] Resilience follow ups: heap memory quota with an out of memory error, stack traces in errors, structured fuzzing of valid programs, auditing the remaining internal invariants that can still panic
+- [ ] Compiler and VM next slices: classes, destructuring, switch, for-in and for-of with iterators, template literals, spread in calls, arguments object, symbols, generators, async
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
@@ -54,6 +56,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Lightweight software renderer (fallback mode)
 - [ ] GPU accelerated renderer
 - [ ] Windowing and input
+- [ ] HTML parser and CSS parser (the interface is built as if the operating system were one large browser)
+- [ ] Layout engine, rendering of the document model and DOM bindings for Mantis
 - [ ] Graphical model and design system
 
 ## Phase 5 - Platforms

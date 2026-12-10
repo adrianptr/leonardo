@@ -65,6 +65,8 @@ struct Scope {
 struct LoopCtx {
     labels: Vec<String>,
     is_loop: bool,
+    /// How many `finally` blocks were active when the loop began.
+    finally_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
 }
@@ -100,6 +102,9 @@ struct FnState {
     name: Option<String>,
     /// Jumps taken when an optional chain short circuits, while one is being compiled.
     chain: Option<Vec<usize>>,
+    handlers: Vec<Handler>,
+    /// The `finally` blocks that are active around the code being compiled, innermost last.
+    finallys: Vec<FinallyCtx>,
 }
 
 impl FnState {
@@ -124,6 +129,8 @@ impl FnState {
             is_arrow,
             name,
             chain: None,
+            handlers: Vec::new(),
+            finallys: Vec::new(),
         }
     }
 
@@ -132,6 +139,7 @@ impl FnState {
             code: self.code,
             constants: self.constants,
             num_regs: self.max_reg as u16,
+            handlers: self.handlers,
             functions: self.functions,
             upvalues: self.upvalues.into_iter().map(|(_, d, _)| d).collect(),
             num_params,
@@ -405,6 +413,20 @@ fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>) {
             }
             Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) => {
                 collect_vars(core::slice::from_ref(body), out)
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+                ..
+            } => {
+                collect_vars(block, out);
+                if let Some(h) = handler {
+                    collect_vars(h, out);
+                }
+                if let Some(f) = finalizer {
+                    collect_vars(f, out);
+                }
             }
             _ => {}
         }
@@ -811,11 +833,9 @@ impl Compiler {
                 match value {
                     Some(e) => {
                         let r = self.expr(e)?;
-                        self.emit(Op::Return(r));
+                        self.jump_out(JumpAction::Return(r));
                     }
-                    None => {
-                        self.emit(Op::ReturnUndefined);
-                    }
+                    None => self.jump_out(JumpAction::ReturnUndefined),
                 }
                 Ok(())
             }
@@ -861,26 +881,31 @@ impl Compiler {
                 update,
                 body,
             } => self.for_loop(init, test, update, body),
-            Stmt::Break(label) => {
-                let at = self.emit(Op::Jump(0));
-                match self.find_ctx(label.as_deref(), false) {
-                    Some(i) => {
-                        self.f().loops[i].breaks.push(at);
-                        Ok(())
-                    }
-                    None => fail("break outside of a loop or label"),
+            Stmt::Break(label) => match self.find_ctx(label.as_deref(), false) {
+                Some(i) => {
+                    self.jump_out(JumpAction::Break(i));
+                    Ok(())
                 }
-            }
-            Stmt::Continue(label) => {
-                let at = self.emit(Op::Jump(0));
-                match self.find_ctx(label.as_deref(), true) {
-                    Some(i) => {
-                        self.f().loops[i].continues.push(at);
-                        Ok(())
-                    }
-                    None => fail("continue outside of a loop"),
+                None => fail("break outside of a loop or label"),
+            },
+            Stmt::Continue(label) => match self.find_ctx(label.as_deref(), true) {
+                Some(i) => {
+                    self.jump_out(JumpAction::Continue(i));
+                    Ok(())
                 }
+                None => fail("continue outside of a loop"),
+            },
+            Stmt::Throw(e) => {
+                let r = self.expr(e)?;
+                self.emit(Op::Throw(r));
+                Ok(())
             }
+            Stmt::Try {
+                block,
+                param,
+                handler,
+                finalizer,
+            } => self.try_statement(block, param, handler, finalizer),
             Stmt::Labeled(label, body) => {
                 self.f().pending_labels.push(label.clone());
                 if matches!(
@@ -905,12 +930,168 @@ impl Compiler {
         }
     }
 
+    /// Leaves the current code for a return, break or continue, running every
+    /// `finally` block in between.
+    fn jump_out(&mut self, action: JumpAction) {
+        let limit = match action {
+            JumpAction::Break(i) | JumpAction::Continue(i) => self.f().loops[i].finally_depth,
+            _ => 0,
+        };
+        let depth = self.f().finallys.len();
+        if depth > limit {
+            let ctx = &mut self.fns.last_mut().expect("function state").finallys[depth - 1];
+            let code = ctx.actions.len() as i32 + 2;
+            let (kind_reg, value_reg) = (ctx.kind_reg, ctx.value_reg);
+            ctx.actions.push((code, action));
+            match action {
+                JumpAction::Return(r) => {
+                    self.emit(Op::Move(value_reg, r));
+                }
+                JumpAction::ReturnUndefined => {
+                    self.emit(Op::LoadUndefined(value_reg));
+                }
+                _ => {}
+            }
+            self.emit(Op::LoadInt(kind_reg, code));
+            let at = self.emit(Op::Jump(0));
+            self.fns.last_mut().expect("function state").finallys[depth - 1]
+                .entries
+                .push(at);
+            return;
+        }
+        match action {
+            JumpAction::Return(r) => {
+                self.emit(Op::Return(r));
+            }
+            JumpAction::ReturnUndefined => {
+                self.emit(Op::ReturnUndefined);
+            }
+            JumpAction::Break(i) => {
+                let at = self.emit(Op::Jump(0));
+                self.f().loops[i].breaks.push(at);
+            }
+            JumpAction::Continue(i) => {
+                let at = self.emit(Op::Jump(0));
+                self.f().loops[i].continues.push(at);
+            }
+        }
+    }
+
+    fn block_scope(&mut self, body: &[Stmt]) -> CResult<()> {
+        let mark = self.push_scope();
+        let result = self.stmt_list(body);
+        self.pop_scope(mark);
+        result
+    }
+
+    fn try_statement(
+        &mut self,
+        block: &[Stmt],
+        param: &Option<Pattern>,
+        handler: &Option<Vec<Stmt>>,
+        finalizer: &Option<Vec<Stmt>>,
+    ) -> CResult<()> {
+        let has_finally = finalizer.is_some();
+        // Registers for the pending completion of a finally block.
+        let (kind_reg, value_reg) = if has_finally {
+            let k = self.alloc()?;
+            let v = self.alloc()?;
+            self.emit(Op::LoadInt(k, 0));
+            (k, v)
+        } else {
+            (0, 0)
+        };
+        if has_finally {
+            self.f().finallys.push(FinallyCtx {
+                kind_reg,
+                value_reg,
+                entries: Vec::new(),
+                actions: Vec::new(),
+            });
+        }
+        let try_start = self.here();
+        self.block_scope(block)?;
+        let try_end = self.here();
+        let mut to_after = alloc::vec![self.emit(Op::Jump(0))];
+        if let Some(body) = handler {
+            let target = self.here();
+            let mark = self.push_scope();
+            let reg = match param {
+                Some(Pattern::Identifier(name)) => {
+                    let reg = self.alloc()?;
+                    self.declare(name, reg, false, true)?;
+                    reg
+                }
+                Some(_) => return unsupported(),
+                None => NO_REG,
+            };
+            let result = self.stmt_list(body);
+            self.pop_scope(mark);
+            result?;
+            to_after.push(self.emit(Op::Jump(0)));
+            self.f().handlers.push(Handler {
+                start: try_start,
+                end: try_end,
+                target,
+                reg,
+            });
+        }
+        let covered_end = self.here();
+        let Some(finalizer) = finalizer else {
+            for at in to_after {
+                self.patch_here(at);
+            }
+            return Ok(());
+        };
+        // An exception that nothing caught parks itself and runs the finally block.
+        let entry = self.here();
+        self.f().handlers.push(Handler {
+            start: try_start,
+            end: covered_end,
+            target: entry,
+            reg: value_reg,
+        });
+        self.emit(Op::LoadInt(kind_reg, 1));
+        let finally_start = self.here();
+        for at in to_after {
+            self.patch(at, finally_start);
+        }
+        let ctx = self.f().finallys.pop().expect("finally context");
+        for at in ctx.entries {
+            self.patch(at, finally_start);
+        }
+        self.block_scope(finalizer)?;
+        // After the block, carry on with whatever was pending.
+        let one = self.alloc()?;
+        let cmp = self.alloc()?;
+        self.emit(Op::LoadInt(one, 1));
+        self.emit(Op::Binary(BinOp::StrictEq, cmp, kind_reg, one));
+        let skip = self.emit(Op::JumpIfFalse(cmp, 0));
+        self.emit(Op::Throw(value_reg));
+        self.patch_here(skip);
+        for (code, action) in ctx.actions {
+            let c = self.alloc()?;
+            self.emit(Op::LoadInt(c, code));
+            self.emit(Op::Binary(BinOp::StrictEq, cmp, kind_reg, c));
+            let skip = self.emit(Op::JumpIfFalse(cmp, 0));
+            let action = match action {
+                JumpAction::Return(_) => JumpAction::Return(value_reg),
+                other => other,
+            };
+            self.jump_out(action);
+            self.patch_here(skip);
+        }
+        Ok(())
+    }
+
     fn begin_loop(&mut self, is_loop: bool) {
         let f = self.f();
         let labels = core::mem::take(&mut f.pending_labels);
+        let finally_depth = f.finallys.len();
         f.loops.push(LoopCtx {
             labels,
             is_loop,
+            finally_depth,
             breaks: Vec::new(),
             continues: Vec::new(),
         });
@@ -1740,6 +1921,25 @@ fn static_key(key: &PropKey) -> String {
         PropKey::Number(n) => crate::number::to_string(*n),
         PropKey::Computed(_) => String::new(),
     }
+}
+
+/// A jump that may have to run `finally` blocks on its way out.
+#[derive(Clone, Copy)]
+enum JumpAction {
+    Return(Reg),
+    ReturnUndefined,
+    Break(usize),
+    Continue(usize),
+}
+
+/// A `finally` block that is being compiled around other code.
+struct FinallyCtx {
+    kind_reg: Reg,
+    value_reg: Reg,
+    /// Jumps from inside the protected code that must land at the start of the block.
+    entries: Vec<usize>,
+    /// Pending completions: the code stored in the kind register and what to do after the block.
+    actions: Vec<(i32, JumpAction)>,
 }
 
 /// Where an assignment stores its value.

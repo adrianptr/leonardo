@@ -97,6 +97,8 @@ pub enum Op {
     New(Reg, Reg, u16),
     Return(Reg),
     ReturnUndefined,
+    /// Throws the value in the register.
+    Throw(Reg),
     /// Replaces the plain value in a register with a heap box holding it.
     BoxWrap(Reg),
     /// `BoxGet(dst, box)`
@@ -116,6 +118,20 @@ pub enum Op {
     /// `Call(dst, first, argc)`. The callee is in `first`, `this` in `first + 1`
     /// and the arguments follow.
     Call(Reg, Reg, u16),
+}
+
+/// Marks a handler that does not store the exception.
+pub const NO_REG: Reg = Reg::MAX;
+
+/// A protected range of instructions. When an exception is thrown with the
+/// program counter inside `start..end`, execution continues at `target` and the
+/// exception is stored in `reg`. Inner ranges come before the ranges around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    pub reg: Reg,
 }
 
 /// Where a closure finds a captured variable when it is created.
@@ -141,6 +157,7 @@ pub struct Chunk {
     pub code: Vec<Op>,
     pub constants: Vec<Constant>,
     pub num_regs: u16,
+    pub handlers: Vec<Handler>,
     pub functions: Vec<Chunk>,
     pub upvalues: Vec<UpvalueDesc>,
     pub num_params: u16,
@@ -156,6 +173,7 @@ pub struct Proto {
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
     pub num_regs: u16,
+    pub handlers: Vec<Handler>,
     pub functions: Vec<Rc<Proto>>,
     pub upvalues: Vec<UpvalueDesc>,
     pub num_params: u16,

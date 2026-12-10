@@ -18,9 +18,16 @@ use core::fmt;
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
     Type(&'static str),
+    Range(&'static str),
+    Reference(String),
     Unsupported(&'static str),
     StackOverflow,
-    Reference(String),
+    /// A broken internal invariant. It is reported to the script as an error, never as a panic.
+    Internal(&'static str),
+    /// A thrown script value on its way to the nearest handler.
+    Thrown(Value),
+    /// The instruction budget ran out. Scripts cannot catch this.
+    Terminated,
 }
 
 /// Any error produced while evaluating source text.
@@ -28,6 +35,10 @@ pub enum RuntimeError {
 pub enum Error {
     Parse(ParseError),
     Compile(CompileError),
+    /// A script threw a value that nothing caught, already turned into text.
+    Uncaught(String),
+    /// The script ran out of its instruction budget.
+    Terminated,
     Runtime(RuntimeError),
 }
 
@@ -36,12 +47,9 @@ impl fmt::Display for Error {
         match self {
             Error::Parse(e) => write!(f, "SyntaxError {e}"),
             Error::Compile(e) => write!(f, "SyntaxError {e}"),
-            Error::Runtime(RuntimeError::Type(m)) => write!(f, "TypeError {m}"),
-            Error::Runtime(RuntimeError::Unsupported(m)) => write!(f, "Unsupported {m}"),
-            Error::Runtime(RuntimeError::Reference(m)) => write!(f, "ReferenceError {m}"),
-            Error::Runtime(RuntimeError::StackOverflow) => {
-                write!(f, "RangeError maximum call stack size exceeded")
-            }
+            Error::Uncaught(text) => write!(f, "Uncaught {text}"),
+            Error::Terminated => write!(f, "Terminated, the instruction budget is exhausted"),
+            Error::Runtime(e) => write!(f, "{e:?}"),
         }
     }
 }
@@ -71,7 +79,9 @@ const MAX_FRAMES: usize = 10_000;
 /// Maximum depth of native code calling back into scripts.
 const MAX_NATIVE_DEPTH: usize = 100;
 /// Largest array length the machine accepts.
-const MAX_ARRAY_LEN: usize = 1 << 26;
+const MAX_ARRAY_LEN: usize = 1 << 22;
+/// Longest string in UTF-16 units.
+const MAX_STRING_LEN: usize = 1 << 24;
 
 struct Frame {
     proto: Rc<Proto>,
@@ -107,7 +117,29 @@ struct Realm {
     length: Handle,
     prototype: Handle,
     constructor: Handle,
+    to_string: Handle,
+    name: Handle,
+    message: Handle,
+    /// Prototypes of the error types, indexed by `ErrorKind`.
+    errors: [Handle; 5],
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    Error,
+    Type,
+    Reference,
+    Range,
+    Syntax,
+}
+
+const ERROR_NAMES: [&str; 5] = [
+    "Error",
+    "TypeError",
+    "ReferenceError",
+    "RangeError",
+    "SyntaxError",
+];
 
 /// A virtual machine instance with its own heap.
 pub struct Vm {
@@ -118,6 +150,10 @@ pub struct Vm {
     pinned: Vec<Value>,
     realm: Realm,
     native_depth: usize,
+    /// Program counter of the instruction being executed, kept for exception handling.
+    cur_pc: usize,
+    /// Remaining budget of backward jumps and calls.
+    fuel: u64,
 }
 
 impl Default for Vm {
@@ -151,6 +187,14 @@ impl Vm {
         let number_prototype = plain(&mut heap);
         let boolean_prototype = plain(&mut heap);
         let global = plain(&mut heap);
+        let error_proto = plain(&mut heap);
+        let errors = [
+            error_proto,
+            heap.alloc_object(Some(error_proto)),
+            heap.alloc_object(Some(error_proto)),
+            heap.alloc_object(Some(error_proto)),
+            heap.alloc_object(Some(error_proto)),
+        ];
         let realm = Realm {
             object_prototype,
             function_prototype,
@@ -162,6 +206,10 @@ impl Vm {
             length: heap.intern("length"),
             prototype: heap.intern("prototype"),
             constructor: heap.intern("constructor"),
+            to_string: heap.intern("toString"),
+            name: heap.intern("name"),
+            message: heap.intern("message"),
+            errors,
         };
         let mut vm = Vm {
             heap,
@@ -170,6 +218,8 @@ impl Vm {
             pinned: Vec::new(),
             realm,
             native_depth: 0,
+            cur_pc: 0,
+            fuel: u64::MAX,
         };
         vm.install_builtins();
         vm
@@ -178,10 +228,38 @@ impl Vm {
     /// Parses, compiles and runs a script, returning its completion value.
     /// The value is only valid until the next collection, so callers that keep
     /// it must root it.
+    ///
+    /// A script error never stops the machine. An exception that nothing
+    /// caught comes back as `Error::Uncaught`, and the machine can run more code.
     pub fn eval(&mut self, source: &str) -> Result<Value, Error> {
         let program = parse(source)?;
         let chunk = compile(&program)?;
-        Ok(self.run(&chunk)?)
+        match self.run(&chunk) {
+            Ok(v) => Ok(v),
+            Err(RuntimeError::Thrown(v)) => Err(Error::Uncaught(self.describe_thrown(v))),
+            Err(RuntimeError::Terminated) => Err(Error::Terminated),
+            Err(e) => Err(Error::Runtime(e)),
+        }
+    }
+
+    /// Limits the work of the next scripts. Every backward jump and call spends
+    /// one unit, and when none is left the script ends with `Error::Terminated`,
+    /// which the script cannot catch. The default is practically unlimited.
+    pub fn set_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+    }
+
+    pub fn fuel(&self) -> u64 {
+        self.fuel
+    }
+
+    /// Text for a value that was thrown and never caught.
+    fn describe_thrown(&mut self, v: Value) -> String {
+        // Keep the value alive while its text is produced, because that may run scripts.
+        self.stack.push(v);
+        let text = self.display(v);
+        self.stack.clear();
+        text
     }
 
     /// Loads a compiled chunk: converts its constants to values, recursively.
@@ -201,6 +279,7 @@ impl Vm {
             code: chunk.code.clone(),
             consts,
             num_regs: chunk.num_regs,
+            handlers: chunk.handlers.clone(),
             functions,
             upvalues: chunk.upvalues.clone(),
             num_params: chunk.num_params,
@@ -237,8 +316,104 @@ impl Vm {
         result
     }
 
-    /// Runs the top frame until the frame count drops to `stop`.
+    /// Runs frames until the frame count drops to `stop`, turning every error
+    /// into an exception that the nearest handler can catch.
     fn dispatch(&mut self, stop: usize) -> RResult<Value> {
+        loop {
+            match self.run_frames(stop) {
+                Ok(v) => return Ok(v),
+                Err(RuntimeError::Terminated) => {
+                    // Not catchable, so drop the frames this call owns.
+                    self.unwind_all(stop);
+                    return Err(RuntimeError::Terminated);
+                }
+                Err(e) => {
+                    let exc = self.error_to_value(e);
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.pc = self.cur_pc;
+                    }
+                    if !self.unwind(exc, stop) {
+                        return Err(RuntimeError::Thrown(exc));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds a handler for `exc`, dropping frames until one is found.
+    /// Returns false when no frame above `stop` can handle it.
+    fn unwind(&mut self, exc: Value, stop: usize) -> bool {
+        while self.frames.len() > stop {
+            let frame = self.frames.last().expect("frame");
+            let at = frame.pc.saturating_sub(1) as u32;
+            let found = frame
+                .proto
+                .handlers
+                .iter()
+                .find(|h| h.start <= at && at < h.end)
+                .copied();
+            let (base, regs) = (frame.base, frame.proto.num_regs as usize);
+            if let Some(h) = found {
+                self.stack.truncate(base + regs);
+                if h.reg != NO_REG {
+                    self.stack[base + h.reg as usize] = exc;
+                }
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = h.target as usize;
+                }
+                return true;
+            }
+            self.frames.pop();
+            self.stack.truncate(base);
+        }
+        false
+    }
+
+    fn unwind_all(&mut self, stop: usize) {
+        while self.frames.len() > stop {
+            if let Some(f) = self.frames.pop() {
+                self.stack.truncate(f.base);
+            }
+        }
+    }
+
+    /// Converts a machine error into the script value that is thrown.
+    fn error_to_value(&mut self, e: RuntimeError) -> Value {
+        use alloc::string::ToString;
+        let (kind, message) = match e {
+            RuntimeError::Thrown(v) => return v,
+            RuntimeError::Type(m) => (ErrorKind::Type, m.to_string()),
+            RuntimeError::Range(m) => (ErrorKind::Range, m.to_string()),
+            RuntimeError::Reference(m) => (ErrorKind::Reference, m),
+            RuntimeError::StackOverflow => (
+                ErrorKind::Range,
+                "Maximum call stack size exceeded".to_string(),
+            ),
+            RuntimeError::Unsupported(m) => (ErrorKind::Error, alloc::format!("unsupported: {m}")),
+            RuntimeError::Internal(m) => (ErrorKind::Error, alloc::format!("internal error: {m}")),
+            RuntimeError::Terminated => (ErrorKind::Error, "terminated".to_string()),
+        };
+        self.new_error(kind, &message)
+    }
+
+    fn new_error(&mut self, kind: ErrorKind, message: &str) -> Value {
+        let object = self
+            .heap
+            .alloc_object(Some(self.realm.errors[kind as usize]));
+        let text = self.heap.alloc_string(message);
+        self.heap.define(
+            object,
+            PropertyKey::String(self.realm.message),
+            Property::Data {
+                value: text,
+                flags: WRITABLE | CONFIGURABLE,
+            },
+        );
+        Value::object(object)
+    }
+
+    /// Runs the top frame until the frame count drops to `stop`.
+    fn run_frames(&mut self, stop: usize) -> RResult<Value> {
         let top = self.frames.last().expect("frame to run");
         let mut proto = top.proto.clone();
         let mut base = top.base;
@@ -253,12 +428,21 @@ impl Vm {
             ($k:expr) => {
                 proto.consts[$k as usize]
                     .as_string()
-                    .expect("name constant")
+                    .ok_or(RuntimeError::Internal("name constant"))?
+            };
+        }
+        macro_rules! burn {
+            () => {
+                if self.fuel == 0 {
+                    return Err(RuntimeError::Terminated);
+                }
+                self.fuel -= 1;
             };
         }
         loop {
             let op = proto.code[pc];
             pc += 1;
+            self.cur_pc = pc;
             match op {
                 Op::LoadConst(d, i) => reg!(d) = proto.consts[i as usize],
                 Op::LoadInt(d, n) => reg!(d) = Value::int(n),
@@ -282,7 +466,12 @@ impl Vm {
                     let v = reg!(s);
                     reg!(d) = self.unary(uop, v)?;
                 }
-                Op::Jump(t) => pc = t as usize,
+                Op::Jump(t) => {
+                    if (t as usize) < pc {
+                        burn!();
+                    }
+                    pc = t as usize;
+                }
                 Op::JumpIfFalse(r, t) => {
                     if !self.to_boolean(reg!(r)) {
                         pc = t as usize;
@@ -290,6 +479,9 @@ impl Vm {
                 }
                 Op::JumpIfTrue(r, t) => {
                     if self.to_boolean(reg!(r)) {
+                        if (t as usize) < pc {
+                            burn!();
+                        }
                         pc = t as usize;
                     }
                 }
@@ -316,17 +508,23 @@ impl Vm {
                     reg!(r) = Value::object(handle);
                 }
                 Op::BoxGet(d, b) => {
-                    let handle = reg!(b).as_object().expect("box register");
+                    let handle = reg!(b)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("box register"))?;
                     reg!(d) = self.heap.box_get(handle);
                 }
                 Op::BoxSet(b, s) => {
-                    let handle = reg!(b).as_object().expect("box register");
+                    let handle = reg!(b)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("box register"))?;
                     let v = reg!(s);
                     self.heap.box_set(handle, v);
                 }
                 Op::RefreshBox(r) => {
                     self.maybe_collect();
-                    let handle = reg!(r).as_object().expect("box register");
+                    let handle = reg!(r)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("box register"))?;
                     let copy = self.heap.alloc_box(self.heap.box_get(handle));
                     reg!(r) = Value::object(copy);
                 }
@@ -336,9 +534,11 @@ impl Vm {
                     let mut upvalues = Vec::with_capacity(child.upvalues.len());
                     for desc in &child.upvalues {
                         upvalues.push(match *desc {
-                            UpvalueDesc::Local(r) => reg!(r).as_object().expect("box register"),
+                            UpvalueDesc::Local(r) => reg!(r)
+                                .as_object()
+                                .ok_or(RuntimeError::Internal("box register"))?,
                             UpvalueDesc::Upvalue(u) => {
-                                let h = closure.expect("closure of the running function");
+                                let h = closure.ok_or(RuntimeError::Internal("closure"))?;
                                 self.function_data(h).upvalues[u as usize]
                             }
                         });
@@ -363,18 +563,18 @@ impl Vm {
                     reg!(d) = Value::object(handle);
                 }
                 Op::GetUpvalue(d, u) => {
-                    let h = closure.expect("closure of the running function");
+                    let h = closure.ok_or(RuntimeError::Internal("closure"))?;
                     let boxed = self.function_data(h).upvalues[u as usize];
                     reg!(d) = self.heap.box_get(boxed);
                 }
                 Op::SetUpvalue(u, s) => {
-                    let h = closure.expect("closure of the running function");
+                    let h = closure.ok_or(RuntimeError::Internal("closure"))?;
                     let boxed = self.function_data(h).upvalues[u as usize];
                     let v = reg!(s);
                     self.heap.box_set(boxed, v);
                 }
                 Op::LoadCallee(d) => {
-                    reg!(d) = Value::object(closure.expect("closure of the running function"));
+                    reg!(d) = Value::object(closure.ok_or(RuntimeError::Internal("closure"))?);
                 }
                 Op::NewObject(d) => {
                     self.maybe_collect();
@@ -390,13 +590,25 @@ impl Vm {
                 }
                 Op::ArrayPush(a, s) => {
                     let v = reg!(s);
-                    let h = reg!(a).as_object().expect("array register");
-                    self.array_items_mut(h).push(v);
+                    let h = reg!(a)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("array register"))?;
+                    let items = self.array_items_mut(h)?;
+                    if items.len() >= MAX_ARRAY_LEN {
+                        return Err(RuntimeError::Range("invalid array length"));
+                    }
+                    items.push(v);
                 }
                 Op::ArraySpread(a, s) => {
                     let items = self.iterate(reg!(s))?;
-                    let h = reg!(a).as_object().expect("array register");
-                    self.array_items_mut(h).extend(items);
+                    let h = reg!(a)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("array register"))?;
+                    let target = self.array_items_mut(h)?;
+                    if target.len() + items.len() > MAX_ARRAY_LEN {
+                        return Err(RuntimeError::Range("invalid array length"));
+                    }
+                    target.extend(items);
                 }
                 Op::GetProp(d, o, k) => {
                     let (obj, key) = (reg!(o), Key::Name(name!(k)));
@@ -417,24 +629,32 @@ impl Vm {
                     self.set_value(obj, key, v)?;
                 }
                 Op::InitProp(o, k, s) => {
-                    let h = reg!(o).as_object().expect("object register");
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
                     let v = reg!(s);
                     self.define_data(h, Key::Name(name!(k)), v);
                 }
                 Op::InitElem(o, kr, s) => {
-                    let h = reg!(o).as_object().expect("object register");
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
                     let v = reg!(s);
                     let key = self.key_of(reg!(kr))?;
                     self.define_data(h, key, v);
                 }
                 Op::DefineAccessor(o, kr, f, is_setter) => {
-                    let h = reg!(o).as_object().expect("object register");
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
                     let func = reg!(f);
                     let key = self.key_of(reg!(kr))?;
                     self.define_accessor(h, key, func, is_setter);
                 }
                 Op::CopyProps(o, s) => {
-                    let h = reg!(o).as_object().expect("object register");
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
                     let src = reg!(s);
                     self.copy_props(h, src)?;
                 }
@@ -468,6 +688,7 @@ impl Vm {
                     reg!(d) = self.heap.alloc_string(name);
                 }
                 Op::Call(d, first, argc) => {
+                    burn!();
                     let callee = reg!(first);
                     let this = reg!(first + 1);
                     let args_at = base + first as usize + 2;
@@ -490,33 +711,61 @@ impl Vm {
                     }
                 }
                 Op::New(d, first, argc) => {
+                    burn!();
                     let callee = reg!(first);
-                    let Callable::Closure(handle) = self.callable(callee) else {
-                        return Err(RuntimeError::Type("value is not a constructor"));
-                    };
-                    if self.function_data(handle).proto.is_arrow {
-                        return Err(RuntimeError::Type("value is not a constructor"));
-                    }
-                    let protov =
-                        self.object_get(handle, Key::Name(self.realm.prototype), callee)?;
-                    let proto_obj = protov.as_object().unwrap_or(self.realm.object_prototype);
-                    self.maybe_collect();
-                    let object = self.heap.alloc_object(Some(proto_obj));
-                    self.frames.last_mut().expect("frame").pc = pc;
                     let args_at = base + first as usize + 2;
-                    let (p, b) = self.enter_closure(
-                        handle,
-                        Value::object(object),
-                        args_at,
-                        argc as usize,
-                        d,
-                        true,
-                    )?;
-                    proto = p;
-                    base = b;
-                    pc = 0;
-                    closure = Some(handle);
+                    match self.callable(callee) {
+                        Callable::Closure(handle) => {
+                            if self.function_data(handle).proto.is_arrow {
+                                return Err(RuntimeError::Type("value is not a constructor"));
+                            }
+                            let protov =
+                                self.object_get(handle, Key::Name(self.realm.prototype), callee)?;
+                            let proto_obj =
+                                protov.as_object().unwrap_or(self.realm.object_prototype);
+                            self.maybe_collect();
+                            let object = self.heap.alloc_object(Some(proto_obj));
+                            self.frames.last_mut().expect("frame").pc = pc;
+                            let (p, b) = self.enter_closure(
+                                handle,
+                                Value::object(object),
+                                args_at,
+                                argc as usize,
+                                d,
+                                true,
+                            )?;
+                            proto = p;
+                            base = b;
+                            pc = 0;
+                            closure = Some(handle);
+                        }
+                        Callable::Native(func) => {
+                            let Some(callee_obj) = callee.as_object() else {
+                                return Err(RuntimeError::Type("value is not a constructor"));
+                            };
+                            let protov = self.object_get(
+                                callee_obj,
+                                Key::Name(self.realm.prototype),
+                                callee,
+                            )?;
+                            let proto_obj =
+                                protov.as_object().unwrap_or(self.realm.object_prototype);
+                            self.maybe_collect();
+                            let object = Value::object(self.heap.alloc_object(Some(proto_obj)));
+                            // The new object lives in the result register while the native runs.
+                            reg!(d) = object;
+                            let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                            let result = func(self, object, &args)?;
+                            if result.as_object().is_some() {
+                                reg!(d) = result;
+                            }
+                        }
+                        Callable::No => {
+                            return Err(RuntimeError::Type("value is not a constructor"))
+                        }
+                    }
                 }
+                Op::Throw(r) => return Err(RuntimeError::Thrown(reg!(r))),
                 Op::Return(r) => {
                     let v = reg!(r);
                     if let Some(result) =
@@ -650,10 +899,15 @@ impl Vm {
                 let args_at = self.stack.len();
                 self.stack.extend_from_slice(args);
                 let stop = self.frames.len();
-                self.enter_closure(handle, this, args_at, args.len(), 0, false)?;
+                if let Err(e) = self.enter_closure(handle, this, args_at, args.len(), 0, false) {
+                    self.stack.truncate(args_at);
+                    return Err(e);
+                }
+                let saved_pc = self.cur_pc;
                 self.native_depth += 1;
                 let result = self.dispatch(stop);
                 self.native_depth -= 1;
+                self.cur_pc = saved_pc;
                 self.stack.truncate(args_at);
                 result
             }
@@ -683,17 +937,28 @@ impl Vm {
             ] {
                 roots.push(Value::object(h));
             }
-            roots.extend([r.length, r.prototype, r.constructor].map(Value::string));
+            roots.extend(
+                [
+                    r.length,
+                    r.prototype,
+                    r.constructor,
+                    r.to_string,
+                    r.name,
+                    r.message,
+                ]
+                .map(Value::string),
+            );
+            roots.extend(r.errors.map(Value::object));
             self.heap.collect(&roots);
         }
     }
 
     // Property access
 
-    fn array_items_mut(&mut self, h: Handle) -> &mut Vec<Value> {
+    fn array_items_mut(&mut self, h: Handle) -> RResult<&mut Vec<Value>> {
         match &mut self.heap.object_mut(h).kind {
-            ObjectKind::Array(items) => items,
-            _ => unreachable!("handle is not an array"),
+            ObjectKind::Array(items) => Ok(items),
+            _ => Err(RuntimeError::Internal("not an array")),
         }
     }
 
@@ -887,14 +1152,14 @@ impl Vm {
 
     fn set_array_index(&mut self, h: Handle, i: u32, value: Value) -> RResult<()> {
         let i = i as usize;
-        let items = self.array_items_mut(h);
+        let items = self.array_items_mut(h)?;
         if i < items.len() {
             items[i] = value;
         } else if i < MAX_ARRAY_LEN {
             items.resize(i, Value::UNDEFINED);
             items.push(value);
         } else {
-            return Err(RuntimeError::Unsupported("array index too large"));
+            return Err(RuntimeError::Range("invalid array length"));
         }
         Ok(())
     }
@@ -902,12 +1167,13 @@ impl Vm {
     fn set_array_length(&mut self, h: Handle, value: Value) -> RResult<()> {
         let n = self.to_number(value)?;
         if !(n >= 0.0 && number::trunc(n) == n && n < u32::MAX as f64) {
-            return Err(RuntimeError::Type("invalid array length"));
+            return Err(RuntimeError::Range("invalid array length"));
         }
         if n as usize > MAX_ARRAY_LEN {
-            return Err(RuntimeError::Unsupported("array too large"));
+            return Err(RuntimeError::Range("invalid array length"));
         }
-        self.array_items_mut(h).resize(n as usize, Value::UNDEFINED);
+        self.array_items_mut(h)?
+            .resize(n as usize, Value::UNDEFINED);
         Ok(())
     }
 
@@ -1104,6 +1370,9 @@ impl Vm {
                 if a.kind() == Some(Kind::String) || b.kind() == Some(Kind::String) {
                     let mut units = self.to_string_units(a)?;
                     units.extend(self.to_string_units(b)?);
+                    if units.len() > MAX_STRING_LEN {
+                        return Err(RuntimeError::Range("invalid string length"));
+                    }
                     self.maybe_collect();
                     return Ok(self.heap.alloc_string_utf16(units));
                 }
@@ -1228,6 +1497,29 @@ impl Vm {
         self.define_native(ap, "push", builtin_push);
         self.define_native(ap, "pop", builtin_pop);
         self.define_native(ap, "join", builtin_join);
+        self.define_native(ap, "toString", builtin_join);
+        self.define_native(op, "toString", builtin_object_to_string);
+        self.define_native(fp, "toString", builtin_function_to_string);
+
+        let error_proto = self.realm.errors[0];
+        self.define_native(error_proto, "toString", builtin_error_to_string);
+        let ctors: [NativeFn; 5] = [
+            builtin_error,
+            builtin_type_error,
+            builtin_reference_error,
+            builtin_range_error,
+            builtin_syntax_error,
+        ];
+        for (i, ctor) in ctors.into_iter().enumerate() {
+            let proto = self.realm.errors[i];
+            let f = self.define_native(global, ERROR_NAMES[i], ctor);
+            self.define_value(f, "prototype", Value::object(proto));
+            self.define_value(proto, "constructor", Value::object(f));
+            let name = self.heap.alloc_string(ERROR_NAMES[i]);
+            self.define_value(proto, "name", name);
+            let empty = self.heap.alloc_string("");
+            self.define_value(proto, "message", empty);
+        }
 
         let object_ctor = self.define_native(global, "Object", builtin_object);
         self.define_native(object_ctor, "keys", builtin_object_keys);
@@ -1276,11 +1568,28 @@ impl Vm {
     fn primitive_of(&mut self, v: Value) -> RResult<Value> {
         match v.as_object() {
             Some(_) => {
-                let units = self.to_string_units(v)?;
+                let units = self.string_of(v)?;
                 Ok(self.heap.alloc_string_utf16(units))
             }
             None => Ok(v),
         }
+    }
+
+    /// ToString that runs a `toString` method when the object has one.
+    pub fn string_of(&mut self, v: Value) -> RResult<JsString> {
+        if let Some(h) = v.as_object() {
+            let method = self.object_get(h, Key::Name(self.realm.to_string), v)?;
+            if matches!(
+                self.callable(method),
+                Callable::Closure(_) | Callable::Native(_)
+            ) {
+                let result = self.call_value(method, v, &[])?;
+                if result.as_object().is_none() {
+                    return self.to_string_units(result);
+                }
+            }
+        }
+        self.to_string_units(v)
     }
 
     pub fn to_number(&mut self, v: Value) -> RResult<f64> {
@@ -1348,8 +1657,9 @@ impl Vm {
     }
 
     /// Text of any value for display, never failing.
-    pub fn display(&self, v: Value) -> String {
-        match self.to_string_units(v) {
+    pub fn display(&mut self, v: Value) -> String {
+        let units = self.string_of(v).or_else(|_| self.to_string_units(v));
+        match units {
             Ok(units) => String::from_utf16_lossy(&units),
             Err(_) => String::from("Symbol()"),
         }
@@ -1444,9 +1754,9 @@ fn this_array(vm: &mut Vm, this: Value) -> RResult<Handle> {
 
 fn builtin_push(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let h = this_array(vm, this)?;
-    let items = vm.array_items_mut(h);
+    let items = vm.array_items_mut(h)?;
     if items.len() + args.len() > MAX_ARRAY_LEN {
-        return Err(RuntimeError::Unsupported("array too large"));
+        return Err(RuntimeError::Range("invalid array length"));
     }
     items.extend_from_slice(args);
     Ok(Value::number(items.len() as f64))
@@ -1454,7 +1764,7 @@ fn builtin_push(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 
 fn builtin_pop(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
     let h = this_array(vm, this)?;
-    Ok(vm.array_items_mut(h).pop().unwrap_or(Value::UNDEFINED))
+    Ok(vm.array_items_mut(h)?.pop().unwrap_or(Value::UNDEFINED))
 }
 
 fn builtin_join(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
@@ -1464,7 +1774,7 @@ fn builtin_join(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
         Some(v) if v.is_undefined() => alloc::vec![b',' as u16],
         Some(v) => vm.to_string_units(v)?,
     };
-    let items = vm.array_items_mut(h).clone();
+    let items = vm.array_items_mut(h)?.clone();
     let mut out = JsString::new();
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
@@ -1499,6 +1809,76 @@ fn builtin_is_array(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value>
     Ok(Value::bool(is_array))
 }
 
+fn builtin_object_to_string(vm: &mut Vm, _this: Value, _args: &[Value]) -> RResult<Value> {
+    Ok(vm.heap.alloc_string("[object Object]"))
+}
+
+fn builtin_function_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+    let units = vm.to_string_units(this)?;
+    Ok(vm.heap.alloc_string_utf16(units))
+}
+
+/// `Error.prototype.toString`: the name and the message separated by a colon.
+fn builtin_error_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+    let Some(h) = this.as_object() else {
+        return Err(RuntimeError::Type("this is not an object"));
+    };
+    let name = vm.object_get(h, Key::Name(vm.realm.name), this)?;
+    let message = vm.object_get(h, Key::Name(vm.realm.message), this)?;
+    let mut name = if name.is_undefined() {
+        "Error".encode_utf16().collect()
+    } else {
+        vm.string_of(name)?
+    };
+    let message = if message.is_undefined() {
+        JsString::new()
+    } else {
+        vm.string_of(message)?
+    };
+    if !message.is_empty() {
+        if !name.is_empty() {
+            name.extend(": ".encode_utf16());
+        }
+        name.extend(message);
+    }
+    Ok(vm.heap.alloc_string_utf16(name))
+}
+
+fn make_error(vm: &mut Vm, this: Value, args: &[Value], kind: ErrorKind) -> RResult<Value> {
+    let proto = vm.realm.errors[kind as usize];
+    let object = match this.as_object() {
+        Some(h) if vm.heap.object(h).proto == Some(proto) => h,
+        _ => vm.heap.alloc_object(Some(proto)),
+    };
+    if let Some(m) = args.first().copied().filter(|m| !m.is_undefined()) {
+        let units = vm.string_of(m)?;
+        let text = vm.heap.alloc_string_utf16(units);
+        vm.heap.define(
+            object,
+            PropertyKey::String(vm.realm.message),
+            Property::Data {
+                value: text,
+                flags: WRITABLE | CONFIGURABLE,
+            },
+        );
+    }
+    Ok(Value::object(object))
+}
+
+macro_rules! error_constructor {
+    ($name:ident, $kind:expr) => {
+        fn $name(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+            make_error(vm, this, args, $kind)
+        }
+    };
+}
+
+error_constructor!(builtin_error, ErrorKind::Error);
+error_constructor!(builtin_type_error, ErrorKind::Type);
+error_constructor!(builtin_reference_error, ErrorKind::Reference);
+error_constructor!(builtin_range_error, ErrorKind::Range);
+error_constructor!(builtin_syntax_error, ErrorKind::Syntax);
+
 /// `Object(value)` returns objects unchanged and makes an empty object otherwise.
 fn builtin_object(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     match args.first() {
@@ -1515,7 +1895,7 @@ fn builtin_array(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
         [n] if n.is_number() => {
             let len = n.as_number().unwrap();
             if !(len >= 0.0 && number::trunc(len) == len && len <= MAX_ARRAY_LEN as f64) {
-                return Err(RuntimeError::Type("invalid array length"));
+                return Err(RuntimeError::Range("invalid array length"));
             }
             alloc::vec![Value::UNDEFINED; len as usize]
         }
@@ -1593,7 +1973,10 @@ mod tests {
         assert_eq!(run("1 << 31"), "-2147483648");
         assert_eq!(run("-1 >> 1"), "-1");
         assert_eq!(run("-1 >>> 0"), "4294967295");
-        assert_eq!(run("2 ** 0.5"), "error: Unsupported non integer exponent");
+        assert_eq!(
+            run("2 ** 0.5"),
+            "error: Uncaught Error: unsupported: non integer exponent"
+        );
     }
 
     #[test]
@@ -1681,7 +2064,7 @@ mod tests {
         );
         assert_eq!(
             run("missing + 1"),
-            "error: ReferenceError missing is not defined"
+            "error: Uncaught ReferenceError: missing is not defined"
         );
     }
 
@@ -1783,7 +2166,7 @@ mod tests {
         );
         assert_eq!(
             run("function d(n) { return d(n + 1); } d(0)"),
-            "error: RangeError maximum call stack size exceeded"
+            "error: Uncaught RangeError: Maximum call stack size exceeded"
         );
     }
 
@@ -1874,7 +2257,7 @@ mod tests {
     fn call_errors() {
         assert_eq!(
             run("let x = 1; x()"),
-            "error: TypeError value is not a function"
+            "error: Uncaught TypeError: value is not a function"
         );
         assert_eq!(
             run("return 1;"),
@@ -1882,7 +2265,7 @@ mod tests {
         );
         assert_eq!(
             run("function f() { return missing; } f()"),
-            "error: ReferenceError missing is not defined"
+            "error: Uncaught ReferenceError: missing is not defined"
         );
         assert_eq!(run("undefined?.()"), "undefined");
         assert_eq!(run("function f() { return 1; } f?.()"), "1");
@@ -1969,17 +2352,17 @@ mod tests {
         assert_eq!(run("typeof {}"), "object");
         assert_eq!(
             run("String({})"),
-            "error: ReferenceError String is not defined"
+            "error: Uncaught ReferenceError: String is not defined"
         );
         assert_eq!(run("({}) + ''"), "[object Object]");
         assert_eq!(run("let o = {a: 1}; o.a ??= 5; o.b ??= 6; o.a + o.b"), "7");
         assert_eq!(
             run("let n = null; n.x"),
-            "error: TypeError cannot read properties of null or undefined"
+            "error: Uncaught TypeError: cannot read properties of null or undefined"
         );
         assert_eq!(
             run("let u; u.x = 1"),
-            "error: TypeError cannot set properties of null or undefined"
+            "error: Uncaught TypeError: cannot set properties of null or undefined"
         );
     }
 
@@ -2021,7 +2404,7 @@ mod tests {
         assert_eq!(run("'abc'.length + 'abc'[1]"), "3b");
         assert_eq!(
             run("let a = [3]; a.nope()"),
-            "error: TypeError value is not a function"
+            "error: Uncaught TypeError: value is not a function"
         );
     }
 
@@ -2095,9 +2478,12 @@ mod tests {
         assert_eq!(run("function P() { return 5; } typeof new P()"), "object");
         assert_eq!(
             run("let f = () => 1; new f()"),
-            "error: TypeError value is not a constructor"
+            "error: Uncaught TypeError: value is not a constructor"
         );
-        assert_eq!(run("new 5"), "error: TypeError value is not a constructor");
+        assert_eq!(
+            run("new 5"),
+            "error: Uncaught TypeError: value is not a constructor"
+        );
         assert_eq!(
             run("function A() {} A.prototype.k = 1; function B() {} B.prototype = new A(); new B().k"),
             "1"
@@ -2113,7 +2499,10 @@ mod tests {
         assert_eq!(run("g = 5; function f() { return g; } f()"), "5");
         assert_eq!(run("g = 1; g += 2; g++; g"), "4");
         assert_eq!(run("globalThis.q = 3; q"), "3");
-        assert_eq!(run("nope"), "error: ReferenceError nope is not defined");
+        assert_eq!(
+            run("nope"),
+            "error: Uncaught ReferenceError: nope is not defined"
+        );
     }
 
     #[test]
@@ -2147,6 +2536,342 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vm.display(v), "210");
+    }
+
+    #[test]
+    fn throw_and_catch() {
+        assert_eq!(run("try { throw 5; } catch (e) { e + 1 }"), "6");
+        assert_eq!(run("let r = 0; try { r = 1; } catch (e) { r = 2; } r"), "1");
+        assert_eq!(
+            run("let r = ''; try { r += 'a'; throw 1; r += 'b'; } catch { r += 'c'; } r"),
+            "ac"
+        );
+        assert_eq!(
+            run("function f() { throw 'boom'; } try { f(); } catch (e) { e }"),
+            "boom"
+        );
+        assert_eq!(
+            run("function a() { b(); } function b() { c(); } function c() { throw 7; } try { a(); } catch (e) { e }"),
+            "7"
+        );
+        assert_eq!(
+            run("try { try { throw 1; } catch (e) { throw e + 1; } } catch (e) { e }"),
+            "2"
+        );
+        assert_eq!(
+            run("let x = 0; try { x = 1; throw 0; } catch (e) {} x"),
+            "1"
+        );
+        assert_eq!(
+            run("throw 'nobody catches this'"),
+            "error: Uncaught nobody catches this"
+        );
+        assert_eq!(run("throw 42"), "error: Uncaught 42");
+    }
+
+    #[test]
+    fn error_objects() {
+        assert_eq!(
+            run("try { null.x } catch (e) { e.name + '|' + e.message }"),
+            "TypeError|cannot read properties of null or undefined"
+        );
+        assert_eq!(
+            run("try { nope } catch (e) { e.name + '|' + e.message }"),
+            "ReferenceError|nope is not defined"
+        );
+        assert_eq!(
+            run("try { (1)() } catch (e) { e instanceof TypeError }"),
+            "true"
+        );
+        assert_eq!(
+            run("try { nope } catch (e) { e instanceof ReferenceError && e instanceof Error }"),
+            "true"
+        );
+        assert_eq!(run("let e = new Error('x'); e.message + e.name"), "xError");
+        assert_eq!(
+            run("String(new RangeError('r'))"),
+            "error: Uncaught ReferenceError: String is not defined"
+        );
+        assert_eq!(run("'' + new TypeError('bad')"), "TypeError: bad");
+        assert_eq!(run("new Error('plain') + ''"), "Error: plain");
+        assert_eq!(run("Error('no new').message"), "no new");
+        assert_eq!(
+            run("throw new Error('oops')"),
+            "error: Uncaught Error: oops"
+        );
+        assert_eq!(
+            run("throw new TypeError('t')"),
+            "error: Uncaught TypeError: t"
+        );
+        assert_eq!(
+            run("function f() { return f(); } try { f(); } catch (e) { e instanceof RangeError }"),
+            "true"
+        );
+        assert_eq!(
+            run("class_ = 1; try { new Array(-1) } catch (e) { e.name }"),
+            "RangeError"
+        );
+        assert_eq!(
+            run("let e = new Error('m'); e.name = 'Custom'; e + ''"),
+            "Custom: m"
+        );
+        assert_eq!(
+            run("let o = {toString() { return 'custom'; }}; o + '!'"),
+            "custom!"
+        );
+        assert_eq!(run("[1, [2, 3]] + ''"), "1,2,3");
+    }
+
+    #[test]
+    fn finally_blocks() {
+        assert_eq!(
+            run("let r = ''; try { r += 'a'; } finally { r += 'f'; } r"),
+            "af"
+        );
+        assert_eq!(
+            run("let r = ''; try { try { throw 1; } finally { r += 'f'; } } catch (e) { r += 'c'; } r"),
+            "fc"
+        );
+        assert_eq!(
+            run("let r = ''; try { throw 1; } catch (e) { r += 'c'; } finally { r += 'f'; } r"),
+            "cf"
+        );
+        assert_eq!(
+            run("function f() { try { return 'try'; } finally { sink = 'ran'; } } f() + sink"),
+            "tryran"
+        );
+        assert_eq!(
+            run("function f() { try { return 'try'; } finally { return 'finally'; } } f()"),
+            "finally"
+        );
+        assert_eq!(
+            run("function f() { try { throw 1; } finally { return 'swallowed'; } } f()"),
+            "swallowed"
+        );
+        assert_eq!(
+            run("let r = ''; for (let i = 0; i < 4; i++) { try { if (i == 1) continue; if (i == 3) break; r += i; } finally { r += 'f'; } } r"),
+            "0ff2ff"
+        );
+        assert_eq!(
+            run("function f() { try { try { return 1; } finally { n = 'inner'; } } finally { n += 'outer'; } } f() + n"),
+            "1innerouter"
+        );
+        assert_eq!(
+            run("let r = ''; try { try { throw 'a'; } finally { r += '1'; } } catch (e) { r += e; } finally { r += '2'; } r"),
+            "1a2"
+        );
+        assert_eq!(
+            run("try { try { throw 1; } finally { } } catch (e) { 'outer ' + e }"),
+            "outer 1"
+        );
+        assert_eq!(run("try { throw 1; } finally { }"), "error: Uncaught 1");
+    }
+
+    #[test]
+    fn exceptions_cross_native_calls() {
+        assert_eq!(
+            run("function f() { throw 'inner'; } try { f.call(null); } catch (e) { e }"),
+            "inner"
+        );
+        assert_eq!(
+            run("let o = {get v() { throw 'from getter'; }}; try { o.v; } catch (e) { e }"),
+            "from getter"
+        );
+        assert_eq!(
+            run("let o = {set v(x) { throw 'from setter'; }}; try { o.v = 1; } catch (e) { e }"),
+            "from setter"
+        );
+        assert_eq!(
+            run("let n = 0; let o = {get v() { n++; throw 1; }}; for (let i = 0; i < 5; i++) { try { o.v; } catch (e) {} } n"),
+            "5"
+        );
+    }
+
+    #[test]
+    fn the_engine_survives_script_errors() {
+        let mut vm = Vm::new();
+        for bad in [
+            "throw 'x'",
+            "null.x",
+            "undefinedName",
+            "function f() { return f(); } f()",
+            "let a = []; a.length = -5",
+            "(1)()",
+            "new 3",
+            "x = ; ;",
+            "[].nope()",
+        ] {
+            assert!(vm.eval(bad).is_err(), "{bad} should fail");
+            // The machine keeps working after every failure.
+            let v = vm.eval("1 + 1").unwrap();
+            assert_eq!(vm.display(v), "2");
+        }
+        // Even an uncaught error deep inside nested calls leaves no state behind.
+        assert!(vm
+            .eval("function a() { b(); } function b() { throw new Error('deep'); } a()")
+            .is_err());
+        let v = vm.eval("let x = {a: [1, 2]}; x.a.length").unwrap();
+        assert_eq!(vm.display(v), "2");
+    }
+
+    #[test]
+    fn runaway_scripts_can_be_stopped() {
+        let mut vm = Vm::new();
+        vm.set_fuel(10_000);
+        assert_eq!(vm.eval("while (true) {}"), Err(Error::Terminated));
+        // The script cannot swallow the termination.
+        vm.set_fuel(10_000);
+        assert_eq!(
+            vm.eval("try { while (true) {} } catch (e) { 'caught' } finally { 'finally' }"),
+            Err(Error::Terminated)
+        );
+        vm.set_fuel(5_000);
+        assert_eq!(
+            vm.eval("function f() { f(); f(); } f()"),
+            Err(Error::Terminated)
+        );
+        // With a fresh budget the machine runs normally again.
+        vm.set_fuel(1_000_000);
+        let v = vm
+            .eval("let s = 0; for (let i = 0; i < 1000; i++) s += i; s")
+            .unwrap();
+        assert_eq!(vm.display(v), "499500");
+        assert!(vm.fuel() < 1_000_000);
+    }
+
+    #[test]
+    fn memory_hungry_scripts_get_an_error() {
+        let mut vm = Vm::new();
+        let v = vm
+            .eval("let s = 'x'; try { for (let i = 0; i < 40; i++) s += s; 'no error' } catch (e) { e.name }")
+            .unwrap();
+        assert_eq!(vm.display(v), "RangeError");
+        let v = vm
+            .eval("let a = [0]; try { for (let i = 0; i < 40; i++) a = [...a, ...a]; 'no error' } catch (e) { e.name }")
+            .unwrap();
+        assert_eq!(vm.display(v), "RangeError");
+    }
+
+    #[test]
+    fn random_programs_never_panic() {
+        random_programs(4000);
+    }
+
+    /// A much longer run, with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn random_programs_never_panic_long() {
+        random_programs(400_000);
+    }
+
+    /// Random token soup must never make the engine panic, whatever it does.
+    fn random_programs(rounds: u32) {
+        const PIECES: &[&str] = &[
+            "let ",
+            "const ",
+            "var ",
+            "function ",
+            "return ",
+            "if ",
+            "else ",
+            "while ",
+            "for ",
+            "do ",
+            "break ",
+            "continue ",
+            "try ",
+            "catch ",
+            "finally ",
+            "throw ",
+            "new ",
+            "typeof ",
+            "delete ",
+            "in ",
+            "instanceof ",
+            "this ",
+            "null ",
+            "undefined ",
+            "true ",
+            "x ",
+            "y ",
+            "f ",
+            "o ",
+            "a ",
+            "length ",
+            "push ",
+            "Object ",
+            "Array ",
+            "Error ",
+            "1 ",
+            "0 ",
+            "-1 ",
+            "2.5 ",
+            "'s' ",
+            "\"t\" ",
+            "( ",
+            ") ",
+            "{ ",
+            "} ",
+            "[ ",
+            "] ",
+            "; ",
+            ", ",
+            ". ",
+            "?. ",
+            ": ",
+            "? ",
+            "= ",
+            "+= ",
+            "++ ",
+            "-- ",
+            "+ ",
+            "- ",
+            "* ",
+            "/ ",
+            "% ",
+            "** ",
+            "== ",
+            "=== ",
+            "!= ",
+            "< ",
+            "> ",
+            "&& ",
+            "|| ",
+            "?? ",
+            "! ",
+            "~ ",
+            "=> ",
+            "... ",
+            "& ",
+            "| ",
+            "^ ",
+            "<< ",
+            ">>> ",
+        ];
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut vm = Vm::new();
+        let mut ran = 0;
+        for _ in 0..rounds {
+            let mut src = String::new();
+            for _ in 0..(next() % 24 + 1) {
+                src.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            vm.set_fuel(20_000);
+            if vm.eval(&src).is_ok() {
+                ran += 1;
+            }
+        }
+        // The soup is mostly invalid, but some programs do run to completion.
+        assert!(ran > 0);
+        vm.set_fuel(u64::MAX);
+        let v = vm.eval("1 + 2").unwrap();
+        assert_eq!(vm.display(v), "3");
     }
 
     #[test]
