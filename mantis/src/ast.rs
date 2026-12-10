@@ -103,6 +103,7 @@ pub struct Function {
     pub body: Vec<Stmt>,
     pub is_arrow: bool,
     pub is_generator: bool,
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +179,7 @@ pub enum Expr {
     Spread(Box<Expr>),
     /// `yield value` or, when the flag is set, `yield* iterable`.
     Yield(Option<Box<Expr>>, bool),
+    Await(Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Update {
         op: &'static str,

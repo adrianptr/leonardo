@@ -43,6 +43,8 @@ pub fn parse(source: &str) -> PResult<Program> {
         pos: 0,
         no_in: false,
         depth: 0,
+        in_async: false,
+        pending_async: false,
     };
     let mut body = Vec::new();
     while !parser.at_eof() {
@@ -57,6 +59,10 @@ struct Parser {
     /// True while parsing a for-loop head, where `in` is not an operator.
     no_in: bool,
     depth: u32,
+    /// True inside the body of an async function, where `await` is an operator.
+    in_async: bool,
+    /// Set just before parsing a function so its body knows it is async.
+    pending_async: bool,
 }
 
 const ASSIGN_OPS: &[&str] = &[
@@ -204,6 +210,19 @@ impl Parser {
     }
 
     fn statement_inner(&mut self) -> PResult<Stmt> {
+        if self.is_ident_named(0, "async")
+            && matches!(self.tok_at(1).kind, TokenKind::Keyword("function"))
+            && !self.tok_at(1).newline_before
+        {
+            self.advance();
+            self.advance();
+            if self.eat_punct("*") {
+                return self.error("async generators are not supported");
+            }
+            self.pending_async = true;
+            let f = self.function_rest(true)?;
+            return Ok(Stmt::Function(Box::new(f)));
+        }
         match self.tok().kind.clone() {
             TokenKind::Punctuator("{") => Ok(Stmt::Block(self.block()?)),
             TokenKind::Punctuator(";") => {
@@ -591,17 +610,23 @@ impl Parser {
     }
 
     fn function_tail(&mut self, name: Option<String>) -> PResult<Function> {
+        let is_async = core::mem::take(&mut self.pending_async);
+        let saved = core::mem::replace(&mut self.in_async, is_async);
         self.expect_punct("(")?;
-        let (params, rest) = self.params()?;
-        let body = self.function_body()?;
-        Ok(Function {
-            name,
-            params,
-            rest,
-            body,
-            is_arrow: false,
-            is_generator: false,
-        })
+        let result = self.params().and_then(|(params, rest)| {
+            let body = self.function_body()?;
+            Ok(Function {
+                name,
+                params,
+                rest,
+                body,
+                is_arrow: false,
+                is_generator: false,
+                is_async,
+            })
+        });
+        self.in_async = saved;
+        result
     }
 
     /// Parses parameters up to and including the closing parenthesis.
@@ -682,7 +707,11 @@ impl Parser {
                 kind = k;
             }
         }
+        let is_async = self.eat_async_modifier();
         let star = self.eat_punct("*");
+        if star && is_async {
+            return self.error("async generators are not supported");
+        }
         let key = self.property_key()?;
         if self.is_punct("(") {
             if kind == MemberKind::Method
@@ -691,6 +720,7 @@ impl Parser {
             {
                 kind = MemberKind::Constructor;
             }
+            self.pending_async = is_async;
             let mut function = self.function_tail(None)?;
             function.is_generator = star;
             return Ok(ClassMember {
@@ -712,6 +742,20 @@ impl Parser {
             kind: MemberKind::Field,
             value,
         })
+    }
+
+    /// Consumes `async` before a method name, when it is a modifier and not a name.
+    fn eat_async_modifier(&mut self) -> bool {
+        if self.is_ident_named(0, "async")
+            && !self.tok_at(1).newline_before
+            && !["(", "=", ";", "}", ",", ":"]
+                .iter()
+                .any(|p| self.is_punct_at(1, p))
+        {
+            self.advance();
+            return true;
+        }
+        false
     }
 
     fn property_key(&mut self) -> PResult<PropKey> {
@@ -750,14 +794,18 @@ impl Parser {
 
     /// Whether the tokens at the cursor form an arrow function head.
     fn is_arrow(&self) -> bool {
-        if matches!(self.tok().kind, TokenKind::Identifier(_)) {
-            return self.is_punct_at(1, "=>");
+        self.is_arrow_at(0)
+    }
+
+    fn is_arrow_at(&self, offset: usize) -> bool {
+        if matches!(self.tok_at(offset).kind, TokenKind::Identifier(_)) {
+            return self.is_punct_at(offset + 1, "=>");
         }
-        if !self.is_punct("(") {
+        if !self.is_punct_at(offset, "(") {
             return false;
         }
         let mut depth = 0usize;
-        let mut i = self.pos;
+        let mut i = self.pos + offset;
         while i < self.tokens.len() {
             match &self.tokens[i].kind {
                 TokenKind::Punctuator("(" | "[" | "{") => depth += 1,
@@ -779,6 +827,14 @@ impl Parser {
     }
 
     fn arrow(&mut self) -> PResult<Expr> {
+        let is_async = core::mem::take(&mut self.pending_async);
+        let saved = core::mem::replace(&mut self.in_async, is_async);
+        let result = self.arrow_inner(is_async);
+        self.in_async = saved;
+        result
+    }
+
+    fn arrow_inner(&mut self, is_async: bool) -> PResult<Expr> {
         let (params, rest) = if self.eat_punct("(") {
             self.params()?
         } else {
@@ -797,6 +853,7 @@ impl Parser {
             body,
             is_arrow: true,
             is_generator: false,
+            is_async,
         })))
     }
 
@@ -808,6 +865,12 @@ impl Parser {
     }
 
     fn assignment_inner(&mut self) -> PResult<Expr> {
+        if self.is_ident_named(0, "async") && !self.tok_at(1).newline_before && self.is_arrow_at(1)
+        {
+            self.advance();
+            self.pending_async = true;
+            return self.arrow();
+        }
         if self.is_kw("yield") {
             self.advance();
             let delegate = !self.tok().newline_before && self.eat_punct("*");
@@ -917,6 +980,10 @@ impl Parser {
     }
 
     fn unary_inner(&mut self) -> PResult<Expr> {
+        if self.in_async && self.is_ident_named(0, "await") {
+            self.advance();
+            return Ok(Expr::Await(Box::new(self.unary()?)));
+        }
         let op = match self.tok().kind {
             TokenKind::Punctuator(p @ ("!" | "~" | "+" | "-")) => Some(p),
             TokenKind::Keyword(k @ ("typeof" | "void" | "delete")) => Some(k),
@@ -1050,6 +1117,8 @@ impl Parser {
                         pos: 0,
                         no_in: false,
                         depth: self.depth,
+                        in_async: self.in_async,
+                        pending_async: false,
                     };
                     let e = sub.expression()?;
                     if !sub.at_eof() {
@@ -1058,6 +1127,19 @@ impl Parser {
                     exprs.push(e);
                 }
                 Ok(Expr::Template(strings, exprs))
+            }
+            TokenKind::Identifier(name)
+                if name == "async"
+                    && matches!(self.tok_at(1).kind, TokenKind::Keyword("function"))
+                    && !self.tok_at(1).newline_before =>
+            {
+                self.advance();
+                self.advance();
+                if self.eat_punct("*") {
+                    return self.error("async generators are not supported");
+                }
+                self.pending_async = true;
+                Ok(Expr::Function(Box::new(self.function_rest(false)?)))
             }
             TokenKind::Identifier(name) => {
                 self.advance();
@@ -1190,10 +1272,15 @@ impl Parser {
                 kind = k;
             }
         }
+        let is_async = self.eat_async_modifier();
         let star = self.eat_punct("*");
+        if star && is_async {
+            return self.error("async generators are not supported");
+        }
         let is_ident = matches!(self.tok().kind, TokenKind::Identifier(_));
         let key = self.property_key()?;
         if self.is_punct("(") {
+            self.pending_async = is_async;
             let mut function = self.function_tail(None)?;
             function.is_generator = star;
             return Ok(Property {

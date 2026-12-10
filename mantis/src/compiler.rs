@@ -113,6 +113,7 @@ struct FnState {
     class_ctx: Option<Rc<ClassCtx>>,
     uses_arguments: bool,
     is_generator: bool,
+    is_async: bool,
 }
 
 /// What a constructor needs to know about its class.
@@ -148,6 +149,7 @@ impl FnState {
             class_ctx: None,
             uses_arguments: false,
             is_generator: false,
+            is_async: false,
         }
     }
 
@@ -377,6 +379,7 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
                 walk_expr(v, out, inside);
             }
         }
+        Expr::Await(v) => walk_expr(v, out, inside),
         Expr::Template(_, exprs) => {
             for e in exprs {
                 walk_expr(e, out, inside);
@@ -519,7 +522,11 @@ fn has_side_effects(e: &Expr) -> bool {
         }
         Expr::Sequence(list) => list.iter().any(has_side_effects),
         Expr::Array(items) => items.iter().flatten().any(has_side_effects),
-        Expr::Object(_) | Expr::Member { .. } | Expr::Template(..) | Expr::Yield(..) => true,
+        Expr::Object(_)
+        | Expr::Member { .. }
+        | Expr::Template(..)
+        | Expr::Yield(..)
+        | Expr::Await(..) => true,
         _ => false,
     }
 }
@@ -1585,6 +1592,7 @@ impl Compiler {
         ));
         self.f().class_ctx = class_ctx;
         self.f().is_generator = func.is_generator;
+        self.f().is_async = func.is_async;
         let result = self.function_body(func, is_expression);
         let state = self.fns.pop().expect("function state");
         result?;
@@ -1666,9 +1674,13 @@ impl Compiler {
                 self.declare(name, reg, false, true)?;
             }
         }
-        if func.is_generator {
+        if func.is_generator || func.is_async {
             let g = self.alloc()?;
-            self.emit(Op::GeneratorStart(g));
+            self.emit(if func.is_async {
+                Op::AsyncStart(g)
+            } else {
+                Op::GeneratorStart(g)
+            });
             self.emit(Op::Return(g));
         }
         if let Some(ctx) = self.f().class_ctx.clone() {
@@ -1757,6 +1769,14 @@ impl Compiler {
                 self.emit(Op::GetProto(dst, dst));
             }
             Expr::Class(class) => self.class(class, dst)?,
+            Expr::Await(value) => {
+                if !self.f().is_async {
+                    return fail("await outside of an async function");
+                }
+                let v = self.alloc()?;
+                self.expr_to(value, v)?;
+                self.emit(Op::Yield(v, dst));
+            }
             Expr::Yield(value, delegate) => {
                 if !self.f().is_generator {
                     return fail("yield outside of a generator");
@@ -2237,6 +2257,7 @@ impl Compiler {
                 },
                 is_arrow: false,
                 is_generator: false,
+                is_async: false,
             },
         };
         let fields = class

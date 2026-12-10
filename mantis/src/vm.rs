@@ -4,12 +4,15 @@ use crate::bytecode::*;
 use crate::compiler::{compile, CompileError};
 use crate::heap::{
     FunctionData, GeneratorData, GeneratorState, Heap, JsString, NativeFn, NativeFunction,
-    ObjectKind, Property, PropertyKey, CONFIGURABLE, DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
+    ObjectKind, PromiseData, PromiseState, Property, PropertyKey, Reaction, CONFIGURABLE,
+    DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
 };
 use crate::number;
 use crate::parser::{parse, ParseError};
 use crate::value::Handle;
 use crate::value::{Kind, Value};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -128,8 +131,27 @@ struct Realm {
     /// The well known symbol `Symbol.iterator`.
     iterator_symbol: Value,
     generator_prototype: Handle,
+    promise_prototype: Handle,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
+}
+
+/// A unit of promise work that runs between scripts.
+#[derive(Debug, Clone, Copy)]
+enum Job {
+    /// Calls a handler with a value and settles the derived promise with the outcome.
+    Reaction {
+        handler: Value,
+        arg: Value,
+        derived: Option<Handle>,
+        reject: bool,
+    },
+    /// Calls `then` of a thenable with resolving functions for the promise.
+    Thenable {
+        promise: Handle,
+        thenable: Value,
+        then: Value,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +193,10 @@ pub struct Vm {
     fuel: u64,
     /// Set when a generator frame suspended instead of returning.
     yielded: bool,
+    /// The native function being called, for natives that carry data.
+    callee: Value,
+    /// Promise jobs waiting to run, see `run_jobs`.
+    jobs: VecDeque<Job>,
 }
 
 impl Default for Vm {
@@ -206,6 +232,7 @@ impl Vm {
         let global = plain(&mut heap);
         let error_proto = plain(&mut heap);
         let generator_prototype = plain(&mut heap);
+        let promise_prototype = plain(&mut heap);
         let errors = [
             error_proto,
             heap.alloc_object(Some(error_proto)),
@@ -234,6 +261,7 @@ impl Vm {
             value: heap.intern("value"),
             iterator_symbol,
             generator_prototype,
+            promise_prototype,
             errors,
         };
         let mut vm = Vm {
@@ -246,6 +274,8 @@ impl Vm {
             cur_pc: 0,
             fuel: u64::MAX,
             yielded: false,
+            callee: Value::UNDEFINED,
+            jobs: VecDeque::new(),
         };
         vm.install_builtins();
         vm
@@ -640,9 +670,34 @@ impl Vm {
                             pc: pc + 1,
                             resume_dst: 0,
                             state: GeneratorState::SuspendedStart,
+                            promise: None,
                         },
                     );
                     reg!(r) = Value::object(g);
+                }
+                Op::AsyncStart(r) => {
+                    let h = closure.ok_or(RuntimeError::Internal("closure"))?;
+                    let regs = self.stack[base..base + proto.num_regs as usize].to_vec();
+                    self.maybe_collect();
+                    let promise = self.heap.alloc_promise(Some(self.realm.promise_prototype));
+                    let g = self.heap.alloc_generator(
+                        None,
+                        GeneratorData {
+                            closure: h,
+                            regs,
+                            pc: pc + 1,
+                            resume_dst: 0,
+                            state: GeneratorState::SuspendedStart,
+                            promise: Some(promise),
+                        },
+                    );
+                    // Both objects stay reachable through the register while the body runs.
+                    reg!(r) = Value::object(promise);
+                    let pinned_at = self.pinned.len();
+                    self.pinned.push(Value::object(g));
+                    let step = self.async_step(g, Resume::Next, Value::UNDEFINED);
+                    self.pinned.truncate(pinned_at);
+                    step?;
                 }
                 Op::Yield(v, d) => {
                     let value = reg!(v);
@@ -913,6 +968,7 @@ impl Vm {
                         }
                         Callable::Native(func) => {
                             let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                            self.callee = callee;
                             let v = func(self, this, &args)?;
                             reg!(d) = v;
                         }
@@ -941,6 +997,7 @@ impl Vm {
                         }
                         Callable::Native(func) => {
                             let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                            self.callee = callee;
                             let v = func(self, this, &args)?;
                             reg!(d) = v;
                         }
@@ -994,6 +1051,7 @@ impl Vm {
                             // The new object lives in the result register while the native runs.
                             reg!(d) = object;
                             let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                            self.callee = callee;
                             let result = func(self, object, &args)?;
                             if result.as_object().is_some() {
                                 reg!(d) = result;
@@ -1155,7 +1213,10 @@ impl Vm {
     ) -> RResult<Value> {
         match self.callable(f) {
             Callable::No => Err(RuntimeError::Type("value is not a function")),
-            Callable::Native(func) => func(self, this, args),
+            Callable::Native(func) => {
+                self.callee = f;
+                func(self, this, args)
+            }
             Callable::Closure(handle) => {
                 if self.native_depth >= MAX_NATIVE_DEPTH {
                     return Err(RuntimeError::StackOverflow);
@@ -1185,6 +1246,30 @@ impl Vm {
         if self.heap.should_collect() {
             let mut roots: Vec<Value> = self.stack.clone();
             roots.extend(self.pinned.iter().copied());
+            roots.push(self.callee);
+            for job in &self.jobs {
+                match *job {
+                    Job::Reaction {
+                        handler,
+                        arg,
+                        derived,
+                        ..
+                    } => {
+                        roots.push(handler);
+                        roots.push(arg);
+                        roots.extend(derived.map(Value::object));
+                    }
+                    Job::Thenable {
+                        promise,
+                        thenable,
+                        then,
+                    } => {
+                        roots.push(Value::object(promise));
+                        roots.push(thenable);
+                        roots.push(then);
+                    }
+                }
+            }
             roots.extend(
                 self.frames
                     .iter()
@@ -1199,6 +1284,7 @@ impl Vm {
                 r.number_prototype,
                 r.boolean_prototype,
                 r.generator_prototype,
+                r.promise_prototype,
                 r.global,
             ] {
                 roots.push(Value::object(h));
@@ -1623,6 +1709,17 @@ impl Vm {
     /// The elements of an iterable value, for spread. Arrays and strings so far.
     /// Resumes a generator for `next`, `return` or `throw`.
     fn generator_resume(&mut self, this: Value, mode: Resume, arg: Value) -> RResult<Value> {
+        let (value, done) = self.generator_resume_raw(this, mode, arg)?;
+        Ok(self.iter_result(value, done))
+    }
+
+    /// Resumes a generator and returns the value and whether it finished.
+    fn generator_resume_raw(
+        &mut self,
+        this: Value,
+        mode: Resume,
+        arg: Value,
+    ) -> RResult<(Value, bool)> {
         let g = this
             .as_object()
             .filter(|h| matches!(self.heap.object(*h).kind, ObjectKind::Generator(_)))
@@ -1635,15 +1732,13 @@ impl Vm {
             (GeneratorState::Running, _) => {
                 return Err(RuntimeError::Type("generator is already running"))
             }
-            (GeneratorState::Done, Resume::Next) => {
-                return Ok(self.iter_result(Value::UNDEFINED, true))
-            }
-            (GeneratorState::Done, Resume::Return) => return Ok(self.iter_result(arg, true)),
+            (GeneratorState::Done, Resume::Next) => return Ok((Value::UNDEFINED, true)),
+            (GeneratorState::Done, Resume::Return) => return Ok((arg, true)),
             (GeneratorState::Done, Resume::Throw) => return Err(RuntimeError::Thrown(arg)),
             (GeneratorState::SuspendedStart | GeneratorState::SuspendedYield, Resume::Return) => {
                 data.state = GeneratorState::Done;
                 data.regs = Vec::new();
-                return Ok(self.iter_result(arg, true));
+                return Ok((arg, true));
             }
             (GeneratorState::SuspendedStart, Resume::Throw) => {
                 data.state = GeneratorState::Done;
@@ -1695,7 +1790,7 @@ impl Vm {
                         data.regs = Vec::new();
                     }
                 }
-                Ok(self.iter_result(v, !yielded))
+                Ok((v, !yielded))
             }
             Err(e) => {
                 if let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind {
@@ -1966,7 +2061,7 @@ impl Vm {
     fn define_native(&mut self, target: Handle, name: &'static str, func: NativeFn) -> Handle {
         let f = self.heap.alloc_native(
             Some(self.realm.function_prototype),
-            NativeFunction { name, func },
+            NativeFunction::new(name, func),
         );
         let key = self.heap.key(name);
         self.heap.define(
@@ -2046,10 +2141,7 @@ impl Vm {
         self.define_native(gp, "throw", generator_throw);
         let iter_fn = self.heap.alloc_native(
             Some(self.realm.function_prototype),
-            NativeFunction {
-                name: "[Symbol.iterator]",
-                func: return_this,
-            },
+            NativeFunction::new("[Symbol.iterator]", return_this),
         );
         let sym = self.realm.iterator_symbol.heap_handle().unwrap();
         self.heap.define(
@@ -2060,6 +2152,20 @@ impl Vm {
                 flags: WRITABLE | CONFIGURABLE,
             },
         );
+
+        let pp = self.realm.promise_prototype;
+        let promise_ctor = self.define_native(global, "Promise", promise_constructor);
+        self.define_native(pp, "then", promise_then);
+        self.define_native(pp, "catch", promise_catch);
+        self.define_native(pp, "finally", promise_finally);
+        self.define_native(promise_ctor, "resolve", promise_resolve_static);
+        self.define_native(promise_ctor, "reject", promise_reject_static);
+        self.define_native(promise_ctor, "all", promise_all);
+        self.define_native(promise_ctor, "allSettled", promise_all_settled);
+        self.define_native(promise_ctor, "race", promise_race);
+        self.define_value(promise_ctor, "prototype", Value::object(pp));
+        self.define_value(pp, "constructor", Value::object(promise_ctor));
+        self.define_native(global, "queueMicrotask", queue_microtask);
 
         let symbol_ctor = self.define_native(global, "Symbol", builtin_symbol);
         let iterator = self.realm.iterator_symbol;
@@ -2179,6 +2285,7 @@ impl Vm {
                     ObjectKind::Array(_) => Ok(JsString::new()),
                     ObjectKind::Ordinary => text("[object Object]"),
                     ObjectKind::Generator(_) => text("[object Generator]"),
+                    ObjectKind::Promise(_) => text("[object Promise]"),
                     ObjectKind::Native(n) => {
                         text(&alloc::format!("function {}() {{ [native code] }}", n.name))
                     }
@@ -2414,8 +2521,612 @@ error_constructor!(builtin_reference_error, ErrorKind::Reference);
 error_constructor!(builtin_range_error, ErrorKind::Range);
 error_constructor!(builtin_syntax_error, ErrorKind::Syntax);
 
-/// `Object(value)` returns objects unchanged and makes an empty object otherwise.
-/// `Symbol(description)` makes a new unique symbol.
+// Promises and async functions
+impl Vm {
+    /// Runs the queued promise jobs until none is left. The host calls this after
+    /// a script ran, and whenever it wants pending callbacks to continue.
+    /// Only a terminated script (see `set_fuel`) stops it early, leaving the
+    /// remaining jobs queued.
+    pub fn run_jobs(&mut self) -> Result<(), Error> {
+        while let Some(job) = self.jobs.pop_front() {
+            match self.run_job(job) {
+                Ok(()) => {}
+                Err(RuntimeError::Terminated) => return Err(Error::Terminated),
+                // Anything else was turned into a rejection or is not worth stopping for.
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// True while promise jobs are waiting.
+    pub fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    fn run_job(&mut self, job: Job) -> RResult<()> {
+        let at = self.pinned.len();
+        let result = self.run_job_inner(job);
+        self.pinned.truncate(at);
+        result
+    }
+
+    fn run_job_inner(&mut self, job: Job) -> RResult<()> {
+        match job {
+            Job::Reaction {
+                handler,
+                arg,
+                derived,
+                reject,
+            } => {
+                self.pinned.extend([handler, arg]);
+                self.pinned.extend(derived.map(Value::object));
+                let outcome: Result<Value, Value> =
+                    if matches!(self.callable(handler), Callable::No) {
+                        if reject {
+                            Err(arg)
+                        } else {
+                            Ok(arg)
+                        }
+                    } else {
+                        match self.call_value(handler, Value::UNDEFINED, &[arg]) {
+                            Ok(v) => Ok(v),
+                            Err(RuntimeError::Terminated) => return Err(RuntimeError::Terminated),
+                            Err(e) => Err(self.error_to_value(e)),
+                        }
+                    };
+                if let Some(d) = derived {
+                    match outcome {
+                        Ok(v) => self.resolve_promise(d, v)?,
+                        Err(e) => self.reject_promise(d, e),
+                    }
+                }
+                Ok(())
+            }
+            Job::Thenable {
+                promise,
+                thenable,
+                then,
+            } => {
+                self.pinned.extend([Value::object(promise), thenable, then]);
+                let (resolve, reject) = self.make_resolvers(promise);
+                self.pinned.extend([resolve, reject]);
+                match self.call_value(then, thenable, &[resolve, reject]) {
+                    Ok(_) => Ok(()),
+                    Err(RuntimeError::Terminated) => Err(RuntimeError::Terminated),
+                    Err(e) => {
+                        let v = self.error_to_value(e);
+                        self.call_value(reject, Value::UNDEFINED, &[v]).map(|_| ())
+                    }
+                }
+            }
+        }
+    }
+
+    fn new_promise(&mut self) -> Handle {
+        self.heap.alloc_promise(Some(self.realm.promise_prototype))
+    }
+
+    fn promise_data(&self, h: Handle) -> Option<&PromiseData> {
+        match &self.heap.object(h).kind {
+            ObjectKind::Promise(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn as_promise(&self, v: Value) -> Option<Handle> {
+        v.as_object().filter(|h| self.promise_data(*h).is_some())
+    }
+
+    /// Settles a pending promise and queues the jobs of its reactions.
+    fn settle(&mut self, p: Handle, state: PromiseState, value: Value) {
+        let ObjectKind::Promise(data) = &mut self.heap.object_mut(p).kind else {
+            return;
+        };
+        if data.state != PromiseState::Pending {
+            return;
+        }
+        data.state = state;
+        data.value = value;
+        let reactions = core::mem::take(&mut data.reactions);
+        for r in reactions {
+            let (handler, reject) = match state {
+                PromiseState::Fulfilled => (r.on_fulfilled, false),
+                _ => (r.on_rejected, true),
+            };
+            self.jobs.push_back(Job::Reaction {
+                handler,
+                arg: value,
+                derived: r.derived,
+                reject,
+            });
+        }
+    }
+
+    fn reject_promise(&mut self, p: Handle, reason: Value) {
+        self.settle(p, PromiseState::Rejected, reason);
+    }
+
+    /// The promise resolution procedure: adopts thenables, fulfills with anything else.
+    fn resolve_promise(&mut self, p: Handle, value: Value) -> RResult<()> {
+        let pending = self
+            .promise_data(p)
+            .is_some_and(|d| d.state == PromiseState::Pending);
+        if !pending {
+            return Ok(());
+        }
+        if value.as_object() == Some(p) {
+            let e = self.new_error(ErrorKind::Type, "a promise cannot be resolved with itself");
+            self.reject_promise(p, e);
+            return Ok(());
+        }
+        if value.as_object().is_none() {
+            self.settle(p, PromiseState::Fulfilled, value);
+            return Ok(());
+        }
+        let at = self.pinned.len();
+        self.pinned.extend([Value::object(p), value]);
+        let then_key = self.heap.intern("then");
+        let then = self.get_value(value, Key::Name(then_key));
+        self.pinned.truncate(at);
+        match then {
+            Err(RuntimeError::Terminated) => return Err(RuntimeError::Terminated),
+            Err(e) => {
+                let v = self.error_to_value(e);
+                self.reject_promise(p, v);
+            }
+            Ok(then) if !matches!(self.callable(then), Callable::No) => {
+                self.jobs.push_back(Job::Thenable {
+                    promise: p,
+                    thenable: value,
+                    then,
+                });
+            }
+            Ok(_) => self.settle(p, PromiseState::Fulfilled, value),
+        }
+        Ok(())
+    }
+
+    /// Registers handlers on a promise. `derived` is settled with what they return.
+    fn perform_then(
+        &mut self,
+        p: Handle,
+        on_fulfilled: Value,
+        on_rejected: Value,
+        derived: Option<Handle>,
+    ) {
+        let ObjectKind::Promise(data) = &mut self.heap.object_mut(p).kind else {
+            return;
+        };
+        match data.state {
+            PromiseState::Pending => data.reactions.push(Reaction {
+                on_fulfilled,
+                on_rejected,
+                derived,
+            }),
+            state => {
+                let value = data.value;
+                let (handler, reject) = if state == PromiseState::Fulfilled {
+                    (on_fulfilled, false)
+                } else {
+                    (on_rejected, true)
+                };
+                self.jobs.push_back(Job::Reaction {
+                    handler,
+                    arg: value,
+                    derived,
+                    reject,
+                });
+            }
+        }
+    }
+
+    /// `Promise.resolve(value)`: the value itself when it is a promise.
+    fn coerce_promise(&mut self, value: Value) -> RResult<Handle> {
+        if let Some(p) = self.as_promise(value) {
+            return Ok(p);
+        }
+        let at = self.pinned.len();
+        self.pinned.push(value);
+        let p = self.new_promise();
+        self.pinned.push(Value::object(p));
+        let result = self.resolve_promise(p, value);
+        self.pinned.truncate(at);
+        result.map(|()| p)
+    }
+
+    /// A native function that carries up to four values.
+    fn native_with_data(&mut self, name: &'static str, func: NativeFn, data: [Value; 4]) -> Value {
+        let mut native = NativeFunction::new(name, func);
+        native.data = data;
+        Value::object(
+            self.heap
+                .alloc_native(Some(self.realm.function_prototype), native),
+        )
+    }
+
+    /// The values the running native function carries.
+    fn native_data(&self) -> [Value; 4] {
+        match self.callee.as_object().map(|h| &self.heap.object(h).kind) {
+            Some(ObjectKind::Native(n)) => n.data,
+            _ => [Value::UNDEFINED; 4],
+        }
+    }
+
+    /// Resolving functions for a promise. Only the first call of either has an effect.
+    fn make_resolvers(&mut self, p: Handle) -> (Value, Value) {
+        let flag = Value::object(self.heap.alloc_box(Value::bool(false)));
+        let promise = Value::object(p);
+        let data = [promise, flag, Value::UNDEFINED, Value::UNDEFINED];
+        let resolve = self.native_with_data("resolve", resolving_function, data);
+        let reject = self.native_with_data("reject", rejecting_function, data);
+        (resolve, reject)
+    }
+
+    /// Takes the one-shot flag of a resolving function pair.
+    fn take_resolving_flag(&mut self, flag: Value) -> bool {
+        let Some(b) = flag.as_object() else {
+            return false;
+        };
+        if self.heap.box_get(b).as_bool() == Some(true) {
+            return false;
+        }
+        self.heap.box_set(b, Value::bool(true));
+        true
+    }
+
+    /// Runs an async function body up to its next `await` or its end.
+    fn async_step(&mut self, g: Handle, mode: Resume, arg: Value) -> RResult<()> {
+        let promise = match &self.heap.object(g).kind {
+            ObjectKind::Generator(d) => d.promise,
+            _ => None,
+        }
+        .ok_or(RuntimeError::Internal("async step without promise"))?;
+        let at = self.pinned.len();
+        self.pinned
+            .extend([Value::object(g), Value::object(promise), arg]);
+        let result = self.async_step_inner(g, promise, mode, arg);
+        self.pinned.truncate(at);
+        result
+    }
+
+    fn async_step_inner(
+        &mut self,
+        g: Handle,
+        promise: Handle,
+        mode: Resume,
+        arg: Value,
+    ) -> RResult<()> {
+        match self.generator_resume_raw(Value::object(g), mode, arg) {
+            Ok((value, true)) => self.resolve_promise(promise, value),
+            Ok((value, false)) => {
+                // `await value`: continue when the value, as a promise, settles.
+                let awaited = self.coerce_promise(value)?;
+                self.pinned.push(Value::object(awaited));
+                let data = [
+                    Value::object(g),
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                ];
+                let on_fulfilled = self.native_with_data("await", async_fulfilled, data);
+                self.pinned.push(on_fulfilled);
+                let on_rejected = self.native_with_data("await", async_rejected, data);
+                self.perform_then(awaited, on_fulfilled, on_rejected, None);
+                Ok(())
+            }
+            Err(RuntimeError::Terminated) => Err(RuntimeError::Terminated),
+            Err(e) => {
+                let v = self.error_to_value(e);
+                self.reject_promise(promise, v);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn resolving_function(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let data = vm.native_data();
+    if let (Some(p), true) = (data[0].as_object(), vm.take_resolving_flag(data[1])) {
+        vm.resolve_promise(p, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn rejecting_function(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let data = vm.native_data();
+    if let (Some(p), true) = (data[0].as_object(), vm.take_resolving_flag(data[1])) {
+        vm.reject_promise(p, args.first().copied().unwrap_or(Value::UNDEFINED));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn async_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let data = vm.native_data();
+    if let Some(g) = data[0].as_object() {
+        vm.async_step(
+            g,
+            Resume::Next,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+        )?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn async_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let data = vm.native_data();
+    if let Some(g) = data[0].as_object() {
+        vm.async_step(
+            g,
+            Resume::Throw,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+        )?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn arg(args: &[Value], i: usize) -> Value {
+    args.get(i).copied().unwrap_or(Value::UNDEFINED)
+}
+
+/// `new Promise(executor)`
+fn promise_constructor(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let fresh = this
+        .as_object()
+        .filter(|h| matches!(vm.heap.object(*h).kind, ObjectKind::Ordinary))
+        .ok_or(RuntimeError::Type(
+            "Promise constructor cannot be invoked without new",
+        ))?;
+    let executor = arg(args, 0);
+    if matches!(vm.callable(executor), Callable::No) {
+        return Err(RuntimeError::Type("Promise resolver is not a function"));
+    }
+    vm.heap.object_mut(fresh).kind = ObjectKind::Promise(Box::new(PromiseData {
+        state: PromiseState::Pending,
+        value: Value::UNDEFINED,
+        reactions: Vec::new(),
+    }));
+    let (resolve, reject) = vm.make_resolvers(fresh);
+    match vm.call_value(executor, Value::UNDEFINED, &[resolve, reject]) {
+        Ok(_) => {}
+        Err(RuntimeError::Terminated) => return Err(RuntimeError::Terminated),
+        Err(e) => {
+            let v = vm.error_to_value(e);
+            vm.call_value(reject, Value::UNDEFINED, &[v])?;
+        }
+    }
+    Ok(this)
+}
+
+fn this_promise(vm: &Vm, this: Value) -> RResult<Handle> {
+    vm.as_promise(this)
+        .ok_or(RuntimeError::Type("receiver is not a promise"))
+}
+
+fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let p = this_promise(vm, this)?;
+    let derived = vm.new_promise();
+    vm.perform_then(p, arg(args, 0), arg(args, 1), Some(derived));
+    Ok(Value::object(derived))
+}
+
+fn promise_catch(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    promise_then(vm, this, &[Value::UNDEFINED, arg(args, 0)])
+}
+
+fn promise_finally(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let f = arg(args, 0);
+    if matches!(vm.callable(f), Callable::No) {
+        return promise_then(vm, this, &[f, f]);
+    }
+    let data = [f, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED];
+    let on_fulfilled = vm.native_with_data("finally", finally_fulfilled, data);
+    vm.pinned.push(on_fulfilled);
+    let on_rejected = vm.native_with_data("finally", finally_rejected, data);
+    vm.pinned.pop();
+    promise_then(vm, this, &[on_fulfilled, on_rejected])
+}
+
+fn finally_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let f = vm.native_data()[0];
+    vm.call_value(f, Value::UNDEFINED, &[])?;
+    Ok(arg(args, 0))
+}
+
+fn finally_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let f = vm.native_data()[0];
+    vm.call_value(f, Value::UNDEFINED, &[])?;
+    Err(RuntimeError::Thrown(arg(args, 0)))
+}
+
+fn promise_resolve_static(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    Ok(Value::object(vm.coerce_promise(arg(args, 0))?))
+}
+
+fn promise_reject_static(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let p = vm.new_promise();
+    vm.reject_promise(p, arg(args, 0));
+    Ok(Value::object(p))
+}
+
+/// Shared start of `all` and `allSettled`: the items, or a rejected promise.
+fn combinator_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Value> {
+    match vm.iterate(iterable) {
+        Ok(items) => Ok(items),
+        Err(RuntimeError::Thrown(e)) => {
+            let p = vm.new_promise();
+            vm.reject_promise(p, e);
+            Err(Value::object(p))
+        }
+        Err(e) => {
+            let v = vm.error_to_value(e);
+            let p = vm.new_promise();
+            vm.reject_promise(p, v);
+            Err(Value::object(p))
+        }
+    }
+}
+
+fn promise_combinator(
+    vm: &mut Vm,
+    args: &[Value],
+    on_fulfilled: NativeFn,
+    on_rejected: Option<NativeFn>,
+) -> RResult<Value> {
+    let items = match combinator_items(vm, arg(args, 0)) {
+        Ok(items) => items,
+        Err(rejected) => return Ok(rejected),
+    };
+    let result = vm.new_promise();
+    let at = vm.pinned.len();
+    vm.pinned.push(Value::object(result));
+    vm.pinned.extend(items.iter().copied());
+    let outcome = promise_combinator_inner(vm, &items, result, on_fulfilled, on_rejected);
+    vm.pinned.truncate(at);
+    outcome?;
+    Ok(Value::object(result))
+}
+
+fn promise_combinator_inner(
+    vm: &mut Vm,
+    items: &[Value],
+    result: Handle,
+    on_fulfilled: NativeFn,
+    on_rejected: Option<NativeFn>,
+) -> RResult<()> {
+    let values = vm.heap.alloc_array(
+        Some(vm.realm.array_prototype),
+        alloc::vec![Value::UNDEFINED; items.len()],
+    );
+    let remaining = vm.heap.alloc_box(Value::int(items.len() as i32));
+    vm.pinned.push(Value::object(values));
+    vm.pinned.push(Value::object(remaining));
+    if items.is_empty() {
+        return vm.resolve_promise(result, Value::object(values));
+    }
+    let (_, reject_all) = vm.make_resolvers(result);
+    vm.pinned.push(reject_all);
+    for (i, item) in items.iter().enumerate() {
+        let p = vm.coerce_promise(*item)?;
+        vm.pinned.push(Value::object(p));
+        let data = [
+            Value::object(values),
+            Value::int(i as i32),
+            Value::object(remaining),
+            Value::object(result),
+        ];
+        let fulfilled = vm.native_with_data("element", on_fulfilled, data);
+        vm.pinned.push(fulfilled);
+        let rejected = match on_rejected {
+            Some(f) => {
+                let r = vm.native_with_data("element", f, data);
+                vm.pinned.push(r);
+                r
+            }
+            None => reject_all,
+        };
+        vm.perform_then(p, fulfilled, rejected, None);
+    }
+    Ok(())
+}
+
+/// Stores one result of `all` or `allSettled` and resolves when the last one is in.
+fn store_element(vm: &mut Vm, value: Value) -> RResult<Value> {
+    let [values, index, remaining, result] = vm.native_data();
+    let (Some(values_h), Some(remaining_h), Some(result_h)) = (
+        values.as_object(),
+        remaining.as_object(),
+        result.as_object(),
+    ) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let i = index.as_number().unwrap_or(0.0) as usize;
+    if let Ok(items) = vm.array_items_mut(values_h) {
+        if let Some(slot) = items.get_mut(i) {
+            *slot = value;
+        }
+    }
+    let left = vm.heap.box_get(remaining_h).as_number().unwrap_or(1.0) - 1.0;
+    vm.heap.box_set(remaining_h, Value::int(left as i32));
+    if left <= 0.0 {
+        vm.resolve_promise(result_h, values)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn all_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    store_element(vm, arg(args, 0))
+}
+
+fn settled_record(vm: &mut Vm, status: &str, key: &str, value: Value) -> Value {
+    let object = vm.heap.alloc_object(Some(vm.realm.object_prototype));
+    let status_key = vm.heap.intern("status");
+    let status_value = vm.heap.alloc_string(status);
+    vm.define_data(object, Key::Name(status_key), status_value);
+    let value_key = vm.heap.intern(key);
+    vm.define_data(object, Key::Name(value_key), value);
+    Value::object(object)
+}
+
+fn settled_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let record = settled_record(vm, "fulfilled", "value", arg(args, 0));
+    store_element(vm, record)
+}
+
+fn settled_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let record = settled_record(vm, "rejected", "reason", arg(args, 0));
+    store_element(vm, record)
+}
+
+fn promise_all(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    promise_combinator(vm, args, all_fulfilled, None)
+}
+
+fn promise_all_settled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    promise_combinator(vm, args, settled_fulfilled, Some(settled_rejected))
+}
+
+fn promise_race(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let items = match combinator_items(vm, arg(args, 0)) {
+        Ok(items) => items,
+        Err(rejected) => return Ok(rejected),
+    };
+    let result = vm.new_promise();
+    let at = vm.pinned.len();
+    vm.pinned.push(Value::object(result));
+    vm.pinned.extend(items.iter().copied());
+    let (resolve, reject) = vm.make_resolvers(result);
+    vm.pinned.extend([resolve, reject]);
+    let mut outcome = Ok(());
+    for item in items {
+        match vm.coerce_promise(item) {
+            Ok(p) => vm.perform_then(p, resolve, reject, None),
+            Err(e) => {
+                outcome = Err(e);
+                break;
+            }
+        }
+    }
+    vm.pinned.truncate(at);
+    outcome?;
+    Ok(Value::object(result))
+}
+
+/// `queueMicrotask(callback)`
+fn queue_microtask(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let callback = arg(args, 0);
+    if matches!(vm.callable(callback), Callable::No) {
+        return Err(RuntimeError::Type("callback is not a function"));
+    }
+    vm.jobs.push_back(Job::Reaction {
+        handler: callback,
+        arg: Value::UNDEFINED,
+        derived: None,
+        reject: false,
+    });
+    Ok(Value::UNDEFINED)
+}
+
 fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     vm.generator_resume(
         this,
@@ -2444,6 +3155,7 @@ fn return_this(_vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
     Ok(this)
 }
 
+/// `Symbol(description)` makes a new unique symbol.
 fn builtin_symbol(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let description = match args.first().copied().filter(|d| !d.is_undefined()) {
         Some(d) => {
@@ -2455,6 +3167,7 @@ fn builtin_symbol(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     Ok(vm.heap.alloc_symbol(description))
 }
 
+/// `Object(value)` returns objects unchanged and makes an empty object otherwise.
 fn builtin_object(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     match args.first() {
         Some(v) if v.as_object().is_some() => Ok(*v),
@@ -3025,6 +3738,132 @@ mod tests {
             Ok(v) => std::println!("=> {}", vm.display(v)),
             Err(e) => std::println!("!! {e:?}"),
         }
+    }
+
+    /// Runs `source`, then the promise jobs, then reads `globalThis.out.join()`.
+    fn run_async(source: &str) -> String {
+        let mut vm = Vm::new();
+        if let Err(e) = vm.eval(&format!("globalThis.out = []; {source}")) {
+            return format!("error: {e}");
+        }
+        if let Err(e) = vm.run_jobs() {
+            return format!("error: {e:?}");
+        }
+        match vm.eval("out.join()") {
+            Ok(v) => vm.display(v),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    #[test]
+    fn promises() {
+        assert_eq!(
+            run_async("out.push(1); Promise.resolve(2).then(v => out.push(v)); out.push(3);"),
+            "1,3,2"
+        );
+        assert_eq!(
+            run_async("new Promise((res) => res(5)).then(v => v + 1).then(v => out.push(v));"),
+            "6"
+        );
+        assert_eq!(
+            run_async("Promise.reject('e').catch(e => out.push('c' + e));"),
+            "ce"
+        );
+        assert_eq!(
+            run_async("new Promise(() => { throw 'x'; }).catch(e => out.push(e));"),
+            "x"
+        );
+        assert_eq!(run_async("Promise.resolve(1).then(v => { throw 'bad'; }).then(() => out.push('no'), e => out.push(e));"), "bad");
+        assert_eq!(
+            run_async("Promise.resolve(1).finally(() => out.push('f')).then(v => out.push(v));"),
+            "f,1"
+        );
+        assert_eq!(
+            run_async("Promise.resolve(1).then(() => Promise.resolve(7)).then(v => out.push(v));"),
+            "7"
+        );
+        assert_eq!(run_async("let t = { then(res) { res('thenable'); } }; Promise.resolve(t).then(v => out.push(v));"), "thenable");
+        assert_eq!(run_async("Promise.all([1, Promise.resolve(2), new Promise(r => r(3))]).then(v => out.push(v.join('+')));"), "1+2+3");
+        assert_eq!(
+            run_async("Promise.all([1, Promise.reject('no')]).catch(e => out.push(e));"),
+            "no"
+        );
+        assert_eq!(
+            run_async("Promise.all([]).then(v => out.push(v.length));"),
+            "0"
+        );
+        assert_eq!(run_async("Promise.race([new Promise(() => {}), Promise.resolve('first')]).then(v => out.push(v));"), "first");
+        assert_eq!(run_async("Promise.allSettled([1, Promise.reject('r')]).then(v => out.push(v[0].status + v[1].reason));"), "fulfilledr");
+        assert_eq!(
+            run_async("queueMicrotask(() => out.push('m')); out.push('s');"),
+            "s,m"
+        );
+        assert_eq!(run_async("let p = new Promise(r => r(1)); p.then(v => out.push('a' + v)); p.then(v => out.push('b' + v));"), "a1,b1");
+        assert_eq!(
+            run_async(
+                "let r; new Promise((a, b) => { a(1); a(2); b(3); }).then(v => out.push(v));"
+            ),
+            "1"
+        );
+        assert_eq!(run_async("let p = new Promise(r => r()); let d = p.then(() => d); d.catch(e => out.push(e instanceof TypeError));"), "true");
+        assert_eq!(
+            run("Promise(function () {})"),
+            "error: Uncaught TypeError: Promise constructor cannot be invoked without new"
+        );
+    }
+
+    #[test]
+    fn promises_survive_collection() {
+        let mut vm = Vm::new();
+        vm.eval(
+            "globalThis.total = 0; async function f(i) { let s = 'x' + i; let o = {a: [i, s]}; await null; await new Promise(r => r(o)); return s + 'y'; } \
+             for (let i = 0; i < 20000; i++) { f(i).then(v => { total += v.length; }); } \
+             Promise.all([1, 2, 3].map ? [] : []).then(() => {});",
+        )
+        .unwrap();
+        vm.run_jobs().unwrap();
+        let v = vm.eval("total").unwrap();
+        assert_eq!(vm.display(v), "128890");
+    }
+
+    #[test]
+    fn async_functions() {
+        assert_eq!(
+            run_async("async function f() { return 4; } f().then(v => out.push(v));"),
+            "4"
+        );
+        assert_eq!(run_async("async function f() { out.push('in'); await null; out.push('after'); } f(); out.push('out');"), "in,out,after");
+        assert_eq!(run_async("async function f() { let a = await Promise.resolve(1); let b = await 2; return a + b; } f().then(v => out.push(v));"), "3");
+        assert_eq!(
+            run_async("async function f() { throw 'oops'; } f().catch(e => out.push(e));"),
+            "oops"
+        );
+        assert_eq!(run_async("async function f() { try { await Promise.reject('r'); } catch (e) { return 'caught ' + e; } } f().then(v => out.push(v));"), "caught r");
+        assert_eq!(run_async("async function g() { return 1; } async function f() { return (await g()) + (await g()); } f().then(v => out.push(v));"), "2");
+        assert_eq!(
+            run_async("let f = async (x) => x * 2; f(4).then(v => out.push(v));"),
+            "8"
+        );
+        assert_eq!(
+            run_async("let f = async x => await x + 1; f(1).then(v => out.push(v));"),
+            "2"
+        );
+        assert_eq!(run_async("let o = { async m(a) { return this.k + a; }, k: 10 }; o.m(1).then(v => out.push(v));"), "11");
+        assert_eq!(run_async("class C { async m() { return 'c'; } static async s() { return 's'; } } new C().m().then(v => out.push(v)); C.s().then(v => out.push(v));"), "c,s");
+        assert_eq!(
+            run_async(
+                "async function f() { for (const p of [1, 2, 3]) { out.push(await p); } } f();"
+            ),
+            "1,2,3"
+        );
+        assert_eq!(run_async("async function f(n) { if (n == 0) return 0; return n + await f(n - 1); } f(5).then(v => out.push(v));"), "15");
+        assert_eq!(run_async("let async = 5; out.push(async);"), "5");
+        assert_eq!(
+            run_async("function f() { let await = 3; return await; } out.push(f());"),
+            "3"
+        );
+        assert!(run("function f() { await 1; }").starts_with("error"));
+        assert_eq!(run_async("async function f() { await new Promise(() => {}); out.push('never'); } f(); out.push('done');"), "done");
     }
 
     #[test]

@@ -66,6 +66,31 @@ pub struct GeneratorData {
     /// Register that receives the value passed to `next`.
     pub resume_dst: u16,
     pub state: GeneratorState,
+    /// The promise of an async function that this generator drives.
+    pub promise: Option<Handle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+/// What to do when a promise settles.
+#[derive(Debug, Clone, Copy)]
+pub struct Reaction {
+    pub on_fulfilled: Value,
+    pub on_rejected: Value,
+    /// The promise that `then` returned, settled with the outcome of the handler.
+    pub derived: Option<Handle>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub value: Value,
+    pub reactions: Vec<Reaction>,
 }
 
 /// A function implemented in Rust: `(machine, this, arguments)`.
@@ -75,6 +100,19 @@ pub type NativeFn = fn(&mut Vm, Value, &[Value]) -> Result<Value, RuntimeError>;
 pub struct NativeFunction {
     pub name: &'static str,
     pub func: NativeFn,
+    /// Values that a native created at run time carries, such as the promise a
+    /// resolving function belongs to. Read through `Vm::native_data`.
+    pub data: [Value; 4],
+}
+
+impl NativeFunction {
+    pub fn new(name: &'static str, func: NativeFn) -> NativeFunction {
+        NativeFunction {
+            name,
+            func,
+            data: [Value::UNDEFINED; 4],
+        }
+    }
 }
 
 impl core::fmt::Debug for NativeFunction {
@@ -88,8 +126,9 @@ pub enum ObjectKind {
     Ordinary,
     Array(Vec<Value>),
     Function(Box<FunctionData>),
-    Native(NativeFunction),
+    Native(Box<NativeFunction>),
     Generator(Box<GeneratorData>),
+    Promise(Box<PromiseData>),
 }
 
 /// Objects with more own properties than this get a lookup index.
@@ -302,7 +341,10 @@ impl Heap {
     }
 
     pub fn alloc_native(&mut self, proto: Option<Handle>, native: NativeFunction) -> Handle {
-        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Native(native))))
+        self.alloc(Cell::Object(Object::new(
+            proto,
+            ObjectKind::Native(Box::new(native)),
+        )))
     }
 
     /// A property key for `name`, interning the string.
@@ -320,6 +362,17 @@ impl Heap {
         self.alloc(Cell::Object(Object::new(
             proto,
             ObjectKind::Generator(Box::new(data)),
+        )))
+    }
+
+    pub fn alloc_promise(&mut self, proto: Option<Handle>) -> Handle {
+        self.alloc(Cell::Object(Object::new(
+            proto,
+            ObjectKind::Promise(Box::new(PromiseData {
+                state: PromiseState::Pending,
+                value: Value::UNDEFINED,
+                reactions: Vec::new(),
+            })),
         )))
     }
 
@@ -462,9 +515,21 @@ impl Heap {
                 Cell::Object(object) => {
                     work.extend(object.proto);
                     match &object.kind {
-                        ObjectKind::Ordinary | ObjectKind::Native(_) => {}
+                        ObjectKind::Ordinary => {}
+                        ObjectKind::Native(n) => {
+                            work.extend(n.data.iter().filter_map(|v| v.heap_handle()));
+                        }
+                        ObjectKind::Promise(p) => {
+                            work.extend(p.value.heap_handle());
+                            for r in &p.reactions {
+                                work.extend(r.on_fulfilled.heap_handle());
+                                work.extend(r.on_rejected.heap_handle());
+                                work.extend(r.derived);
+                            }
+                        }
                         ObjectKind::Generator(g) => {
                             work.push(g.closure);
+                            work.extend(g.promise);
                             work.extend(g.regs.iter().filter_map(|v| v.heap_handle()));
                         }
                         ObjectKind::Array(items) => {

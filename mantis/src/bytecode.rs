@@ -92,6 +92,9 @@ pub enum Op {
     /// At the start of a generator function: wraps the frame in a generator
     /// object, stored in the register. The next instruction returns it.
     GeneratorStart(Reg),
+    /// At the start of an async function: wraps the frame like `GeneratorStart`,
+    /// runs it up to the first `await` and stores the result promise in the register.
+    AsyncStart(Reg),
     /// `Yield(value, dst)`: suspends the generator. The value sent on resume goes to `dst`.
     Yield(Reg, Reg),
     Jump(u32),

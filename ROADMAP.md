@@ -34,7 +34,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Closing iterators on early exit (return method), Symbol.for, well known symbols besides iterator, destructuring in catch clauses, releasing pinned constants of finished chunks
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [ ] Generator gaps: return does not run finally blocks, yield* ignores sent values and the inner return value
-- [ ] Compiler and VM next slices: async functions and promises (needs a job queue provided by the host)
+- [x] Promises (constructor, then, catch, finally, resolve, reject, all, allSettled, race), queueMicrotask, async functions and await. The host runs the job queue with run_jobs
+- [ ] Promise gaps: Promise.any, unhandled rejection reporting to the host, async generators, for await, top level await, subclassing Promise
+- [ ] Compiler and VM next slices: standard library (String, Number, Boolean, Math, JSON, Map, Set, WeakMap, Date, RegExp, more Array and Object methods)
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
