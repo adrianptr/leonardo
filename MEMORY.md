@@ -16,9 +16,16 @@ Choices and conventions of the project. Update this file whenever a new decision
 - Motto: Beyond Imagination. The project is experimental research, aiming at something relatively impossible.
 - Documentation: all docs go in the docs folder. README keeps build instructions and everything other developers need, and ends with the copyright of Adriano Patrizio.
 - Logo: assets/logo, black and white versions with transparent background, symbol only and full logo with wordmark. The full logo is the official one shown centered in the README.
+- Native layer: Rust (no_std) plus assembly. Engine written from scratch, no external engines. Boot UEFI first, MBR for backward compatibility later. Layout in docs/architecture.md.
+- Engine: bytecode compiler and VM, performance critical, multipurpose (kernel, apps, later a standalone CLI runtime for Windows, macOS and Linux). Core is no_std with a host interface. JS support is a growing ES2015+ subset.
+- Isolation: one realm per process, message passing.
+- Build orchestration: cargo xtask, no external dependencies.
 - Graphics rules: spacing in multiples of 4, limited palette, no glow, minimal gradients, no emoji, at most two font weights, no uppercase text, keyboard-reproducible characters only, avoid colons in content, friendly and professional tone.
 
 ## Decisions
 
 - 2026-12-10 Project initialized. AGENTS.md translated into English.
 - 2026-12-10 Logo, motto, README and docs folder added.
+- 2026-12-10 Chose engine from scratch, Rust plus assembly, UEFI first then MBR.
+- 2026-12-10 Pull requests are not considered at this stage.
+- 2026-12-10 Chose bytecode VM, multipurpose engine core, ES2015+ subset, realm per process, cargo xtask.

@@ -37,7 +37,7 @@ All documentation lives in the [docs](docs) folder. Project conventions and deci
 
 ## Contributing
 
-Read [docs/contributing.md](docs/contributing.md) before opening any change.
+Pull requests are not taken into consideration at this stage of the project. See [docs/contributing.md](docs/contributing.md) for the project conventions.
 
 ## Branding
 

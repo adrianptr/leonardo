@@ -8,12 +8,14 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Add GPL 3.0 license
 - [x] Create README, MEMORY, ROADMAP and .gitignore
 - [x] Add logo assets, motto and docs folder
-- [ ] Choose repository layout and toolchain
+- [x] Choose repository layout and toolchain decisions
+- [ ] Install Rust toolchain and verify the dev environment (QEMU, OVMF)
 
 ## Phase 1 - Boot and engine
 
-- [ ] Choose the JavaScript engine approach (embed an existing engine or write one)
-- [ ] Minimal bootloader for x64 (UEFI and BIOS)
+- [x] Choose the JavaScript engine approach (written from scratch)
+- [ ] Cargo workspace and xtask build and run commands
+- [ ] Minimal bootloader for x64 (UEFI first, then MBR)
 - [ ] Serial console output from the engine
 - [ ] Run in an emulator (QEMU) with a reproducible script
 
@@ -54,7 +56,11 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] ARM real hardware
 - [ ] Mobile devices
 
-## Phase 8 - Distribution and release
+## Phase 8 - Standalone runtime
+
+- [ ] Standalone engine executable with CLI shell for Windows, macOS and Linux, once the engine is stable
+
+## Phase 9 - Distribution and release
 
 - [ ] Propose distribution method for each platform
 - [ ] Release 1.0.0-beta
