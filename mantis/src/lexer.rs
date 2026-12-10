@@ -60,6 +60,8 @@ pub enum TokenKind {
     Keyword(&'static str),
     Number(f64),
     String(String),
+    /// A template literal: the text parts and the source of each `${}` part.
+    Template(Vec<String>, Vec<String>),
     Punctuator(&'static str),
     Eof,
 }
@@ -208,6 +210,9 @@ impl<'a> Lexer<'a> {
         if c == '"' || c == '\'' {
             return self.string(c);
         }
+        if c == '`' {
+            return self.template();
+        }
         for punctuator in PUNCTUATORS {
             if self.rest.starts_with(punctuator) {
                 // `?.` followed by a digit is a conditional and a number, not optional chaining.
@@ -331,6 +336,94 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn template(&mut self) -> Result<TokenKind, LexError> {
+        self.bump();
+        let mut strings = Vec::new();
+        let mut sources = Vec::new();
+        let mut text = String::new();
+        loop {
+            match self.bump() {
+                None => return self.error("unterminated template"),
+                Some('`') => {
+                    strings.push(text);
+                    return Ok(TokenKind::Template(strings, sources));
+                }
+                Some('\\') => text.push(self.escape()?),
+                Some('$') if self.peek() == Some('{') => {
+                    self.bump();
+                    strings.push(core::mem::take(&mut text));
+                    let mut source = String::new();
+                    self.copy_braced(&mut source, 0)?;
+                    sources.push(source);
+                }
+                Some(c) => text.push(c),
+            }
+        }
+    }
+
+    /// Copies the source of a `${}` part, up to its closing brace.
+    fn copy_braced(&mut self, out: &mut String, nesting: u32) -> Result<(), LexError> {
+        if nesting > MAX_TEMPLATE_NESTING {
+            return self.error("templates nested too deeply");
+        }
+        let mut depth = 0u32;
+        loop {
+            match self.bump() {
+                None => return self.error("unterminated template"),
+                Some('}') if depth == 0 => return Ok(()),
+                Some(c @ ('{' | '}')) => {
+                    depth = if c == '{' { depth + 1 } else { depth - 1 };
+                    out.push(c);
+                }
+                Some(q @ ('\'' | '"')) => {
+                    out.push(q);
+                    loop {
+                        match self.bump() {
+                            None | Some('\n') => return self.error("unterminated string"),
+                            Some(c) => {
+                                out.push(c);
+                                if c == '\\' {
+                                    out.extend(self.bump());
+                                } else if c == q {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some('`') => {
+                    out.push('`');
+                    self.copy_template(out, nesting + 1)?;
+                }
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    /// Copies a nested template, after its opening backtick, through its closing one.
+    fn copy_template(&mut self, out: &mut String, nesting: u32) -> Result<(), LexError> {
+        loop {
+            match self.bump() {
+                None => return self.error("unterminated template"),
+                Some('`') => {
+                    out.push('`');
+                    return Ok(());
+                }
+                Some('\\') => {
+                    out.push('\\');
+                    out.extend(self.bump());
+                }
+                Some('$') if self.peek() == Some('{') => {
+                    self.bump();
+                    out.push_str("${");
+                    self.copy_braced(out, nesting)?;
+                    out.push('}');
+                }
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
     fn escape(&mut self) -> Result<char, LexError> {
         match self.bump() {
             Some('n') => Ok('\n'),
@@ -400,6 +493,9 @@ pub(crate) fn parse_decimal(text: &str) -> Option<f64> {
         value * pow10(scale as u32)
     })
 }
+
+/// How deep templates may nest inside each other.
+const MAX_TEMPLATE_NESTING: u32 = 50;
 
 fn parse_f64(text: &str) -> Option<f64> {
     parse_decimal(text)

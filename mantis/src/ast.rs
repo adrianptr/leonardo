@@ -172,6 +172,8 @@ pub enum Expr {
     Object(Vec<Property>),
     Function(Box<Function>),
     Class(Box<Class>),
+    /// Text parts around the expressions, always one more part than expressions.
+    Template(Vec<String>, Vec<Expr>),
     Spread(Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Update {

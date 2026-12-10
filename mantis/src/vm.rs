@@ -2606,6 +2606,27 @@ mod tests {
     }
 
     #[test]
+    fn template_literals() {
+        assert_eq!(run("`abc`"), "abc");
+        assert_eq!(run("let a = 2; `a=${a} b=${a + 1}!`"), "a=2 b=3!");
+        assert_eq!(run("`${1}${2}${3}`"), "123");
+        assert_eq!(run("`x${`y${1 + 1}z`}w`"), "xy2zw");
+        assert_eq!(run("let o = {a: 'q'}; `${o.a}${{}.x}`"), "qundefined");
+        assert_eq!(run("let s = 'a'; s = `${s}${s}`; s"), "aa");
+        assert_eq!(run("`line1\nline2`.length"), "11");
+        assert_eq!(run("`${'}'}`"), "}");
+        assert_eq!(run("function f() { return `n${[1,2].length}`; } f()"), "n2");
+    }
+
+    #[test]
+    fn deeply_nested_templates_are_an_error() {
+        let source = format!("{}1{}", "`${".repeat(5000), "}`".repeat(5000));
+        assert!(run(&source).starts_with("error"));
+        let unterminated = "`${".repeat(5000);
+        assert!(run(&unterminated).starts_with("error"));
+    }
+
+    #[test]
     fn switch_statements() {
         let f = "function f(x) { let r = ''; switch (x) { case 1: r += 'a'; case 2: r += 'b'; break; case 3: { r += 'c'; break; } default: r += 'd'; case 9: r += 'e'; } return r; } ";
         assert_eq!(run(&format!("{f} f(1)")), "ab");

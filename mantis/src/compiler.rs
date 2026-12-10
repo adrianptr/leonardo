@@ -366,6 +366,11 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
         }
         Expr::Function(f) => walk_function(f, out),
         Expr::Class(c) => walk_class(c, out),
+        Expr::Template(_, exprs) => {
+            for e in exprs {
+                walk_expr(e, out, inside);
+            }
+        }
         Expr::Spread(a) | Expr::Unary(_, a) => walk_expr(a, out, inside),
         Expr::Update { arg, .. } => walk_expr(arg, out, inside),
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
@@ -474,7 +479,7 @@ fn has_side_effects(e: &Expr) -> bool {
         }
         Expr::Sequence(list) => list.iter().any(has_side_effects),
         Expr::Array(items) => items.iter().flatten().any(has_side_effects),
-        Expr::Object(_) | Expr::Member { .. } => true,
+        Expr::Object(_) | Expr::Member { .. } | Expr::Template(..) => true,
         _ => false,
     }
 }
@@ -1519,6 +1524,24 @@ impl Compiler {
                 self.emit(Op::GetProto(dst, dst));
             }
             Expr::Class(class) => self.class(class, dst)?,
+            Expr::Template(strings, exprs) => {
+                let acc = self.alloc()?;
+                let k = self.constant(Constant::String(strings[0].clone()));
+                self.emit(Op::LoadConst(acc, k));
+                for (e, text) in exprs.iter().zip(&strings[1..]) {
+                    let mark = self.f().next_reg;
+                    let r = self.expr(e)?;
+                    self.emit(Op::Binary(BinOp::Add, acc, acc, r));
+                    if !text.is_empty() {
+                        let t = self.alloc()?;
+                        let k = self.constant(Constant::String(text.clone()));
+                        self.emit(Op::LoadConst(t, k));
+                        self.emit(Op::Binary(BinOp::Add, acc, acc, t));
+                    }
+                    self.f().next_reg = mark;
+                }
+                self.emit(Op::Move(dst, acc));
+            }
             Expr::Ident(name) => match self.resolve(name)? {
                 Some(b) => self.read_binding(b, dst),
                 None => match name.as_str() {

@@ -1019,6 +1019,24 @@ impl Parser {
                 self.advance();
                 Ok(Expr::String(s))
             }
+            TokenKind::Template(strings, sources) => {
+                self.advance();
+                let mut exprs = Vec::with_capacity(sources.len());
+                for source in &sources {
+                    let mut sub = Parser {
+                        tokens: tokenize(source)?,
+                        pos: 0,
+                        no_in: false,
+                        depth: self.depth,
+                    };
+                    let e = sub.expression()?;
+                    if !sub.at_eof() {
+                        return self.error("unexpected token in template");
+                    }
+                    exprs.push(e);
+                }
+                Ok(Expr::Template(strings, exprs))
+            }
             TokenKind::Identifier(name) => {
                 self.advance();
                 Ok(Expr::Ident(name))
