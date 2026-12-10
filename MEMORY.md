@@ -30,3 +30,4 @@ Choices and conventions of the project. Update this file whenever a new decision
 - 2026-12-10 Pull requests are not considered at this stage.
 - 2026-12-10 Chose bytecode VM, multipurpose engine core, ES2015+ subset, realm per process, cargo xtask.
 - 2026-12-10 Cargo workspace, xtask and a minimal UEFI boot app are working in QEMU (rust nightly pinned in rust-toolchain.toml).
+- 2026-12-10 Engine crate created (no_std plus alloc). Lexer done. Host tests run with cargo xtask test.

@@ -18,9 +18,10 @@ fn main() {
         "build" => build().map(|_| ()),
         "run" => build().and_then(|esp| run(&esp, &rest)),
         "check" => check(),
+        "test" => test(),
         _ => {
             eprintln!(
-                "Usage: cargo xtask <build|run|check>\n  run [--headless]  start QEMU with OVMF"
+                "Usage: cargo xtask <build|run|check|test>\n  run [--headless]  start QEMU with OVMF"
             );
             exit(2);
         }
@@ -94,5 +95,24 @@ fn check() -> Result<(), String> {
     )?;
     status(Command::new(&cargo).current_dir(root()).args([
         "clippy", "-p", BOOT_CRATE, "--target", TARGET, "--", "-D", "warnings",
+    ]))?;
+    status(Command::new(&cargo).current_dir(root()).args([
+        "clippy",
+        "-p",
+        "leonardo-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
     ]))
+}
+
+/// Runs the unit tests of the crates that can be tested on the host.
+fn test() -> Result<(), String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    status(
+        Command::new(cargo)
+            .current_dir(root())
+            .args(["test", "-p", "leonardo-engine"]),
+    )
 }

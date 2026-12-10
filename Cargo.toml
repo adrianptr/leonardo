@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xtask", "boot/uefi"]
+members = ["xtask", "boot/uefi", "engine"]
 
 [workspace.package]
 version = "0.0.0"

@@ -17,7 +17,12 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Cargo workspace and xtask build and run commands
 - [x] Minimal UEFI boot application for x64 with console and serial output
 - [ ] MBR boot for backward compatibility
-- [ ] Serial console output from the engine
+- [x] Engine crate (no_std) with lexer and unit tests
+- [ ] Parser and AST for the ES2015+ subset
+- [ ] Bytecode compiler
+- [ ] Bytecode virtual machine and core objects
+- [ ] Garbage collector
+- [ ] Host interface and serial console output from the engine on bare metal
 - [x] Run in an emulator (QEMU) with a reproducible script
 
 ## Phase 2 - Kernel core in JavaScript

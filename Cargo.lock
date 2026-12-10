@@ -7,5 +7,9 @@ name = "leonardo-boot-uefi"
 version = "0.0.0"
 
 [[package]]
+name = "leonardo-engine"
+version = "0.0.0"
+
+[[package]]
 name = "xtask"
 version = "0.0.0"

@@ -41,6 +41,7 @@ Commands
 cargo xtask build            # build the UEFI boot application and lay out target/esp
 cargo xtask run              # start Leonardo in QEMU, serial output on the terminal
 cargo xtask run --headless   # same, without a window
+cargo xtask test             # engine unit tests on the host
 cargo xtask check            # formatting and lint checks
 ```
 
