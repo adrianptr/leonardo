@@ -2606,6 +2606,30 @@ mod tests {
     }
 
     #[test]
+    fn switch_statements() {
+        let f = "function f(x) { let r = ''; switch (x) { case 1: r += 'a'; case 2: r += 'b'; break; case 3: { r += 'c'; break; } default: r += 'd'; case 9: r += 'e'; } return r; } ";
+        assert_eq!(run(&format!("{f} f(1)")), "ab");
+        assert_eq!(run(&format!("{f} f(2)")), "b");
+        assert_eq!(run(&format!("{f} f(3)")), "c");
+        assert_eq!(run(&format!("{f} f(4)")), "de");
+        assert_eq!(run(&format!("{f} f(9)")), "e");
+        assert_eq!(
+            run("switch ('1') { case 1: 'num'; break; default: 'dflt' }"),
+            "dflt"
+        );
+        assert_eq!(
+            run("let n = 0; for (let i = 0; i < 5; i++) { switch (i) { case 1: continue; case 3: break; default: n += 10; } n += 1; } n"),
+            "34"
+        );
+        assert_eq!(
+            run("let r = 0; out: for (;;) { switch (1) { case 1: break out; } r = 1; } r"),
+            "0"
+        );
+        assert_eq!(run("function g(x) { switch (x) { case 1: let y = 5; return y; } return 0; } g(1) + g(2)"), "5");
+        assert_eq!(run("switch (3) {}  7"), "7");
+    }
+
+    #[test]
     fn class_constructor_needs_new() {
         assert_eq!(
             run("class A {} let r; try { A(); } catch (e) { r = e instanceof TypeError; } r"),

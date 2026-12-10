@@ -67,6 +67,8 @@ struct Scope {
 struct LoopCtx {
     labels: Vec<String>,
     is_loop: bool,
+    /// A switch statement, which `break` leaves but `continue` skips.
+    is_switch: bool,
     /// How many `finally` blocks were active when the loop began.
     finally_depth: usize,
     breaks: Vec<usize>,
@@ -425,6 +427,11 @@ fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>) {
             }
             Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) => {
                 collect_vars(core::slice::from_ref(body), out)
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    collect_vars(&c.body, out);
+                }
             }
             Stmt::Try {
                 block,
@@ -946,6 +953,7 @@ impl Compiler {
                 handler,
                 finalizer,
             } => self.try_statement(block, param, handler, finalizer),
+            Stmt::Switch(disc, cases) => self.switch(disc, cases),
             Stmt::Labeled(label, body) => {
                 self.f().pending_labels.push(label.clone());
                 if matches!(
@@ -1131,10 +1139,48 @@ impl Compiler {
         f.loops.push(LoopCtx {
             labels,
             is_loop,
+            is_switch: false,
             finally_depth,
             breaks: Vec::new(),
             continues: Vec::new(),
         });
+    }
+
+    fn switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> CResult<()> {
+        self.begin_loop(false);
+        if let Some(ctx) = self.f().loops.last_mut() {
+            ctx.is_switch = true;
+        }
+        let d = self.alloc()?;
+        self.expr_to(disc, d)?;
+        let mut hits = Vec::new();
+        for (i, case) in cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                let mark = self.f().next_reg;
+                let t = self.alloc()?;
+                self.expr_to(test, t)?;
+                self.emit(Op::Binary(BinOp::StrictEq, t, d, t));
+                hits.push((i, self.emit(Op::JumpIfTrue(t, 0))));
+                self.f().next_reg = mark;
+            }
+        }
+        let no_match = self.emit(Op::Jump(0));
+        let mut starts = Vec::new();
+        for case in cases {
+            starts.push(self.here());
+            let mark = self.push_scope();
+            let result = self.stmt_list(&case.body);
+            self.pop_scope(mark);
+            result?;
+        }
+        let end = self.here();
+        for (i, at) in hits {
+            self.patch(at, starts[i]);
+        }
+        let default = cases.iter().position(|c| c.test.is_none());
+        self.patch(no_match, default.map_or(end, |i| starts[i]));
+        self.end_loop(end, end);
+        Ok(())
     }
 
     fn end_loop(&mut self, continue_target: u32, break_target: u32) {
@@ -1150,7 +1196,7 @@ impl Compiler {
     fn find_ctx(&mut self, label: Option<&str>, need_loop: bool) -> Option<usize> {
         self.f().loops.iter().rposition(|ctx| match label {
             Some(l) => ctx.labels.iter().any(|x| x == l) && (!need_loop || ctx.is_loop),
-            None => ctx.is_loop,
+            None => ctx.is_loop || (!need_loop && ctx.is_switch),
         })
     }
 
