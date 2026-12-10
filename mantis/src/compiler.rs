@@ -111,6 +111,7 @@ struct FnState {
     finallys: Vec<FinallyCtx>,
     /// Set while compiling a class constructor.
     class_ctx: Option<Rc<ClassCtx>>,
+    uses_arguments: bool,
 }
 
 /// What a constructor needs to know about its class.
@@ -144,6 +145,7 @@ impl FnState {
             handlers: Vec::new(),
             finallys: Vec::new(),
             class_ctx: None,
+            uses_arguments: false,
         }
     }
 
@@ -159,6 +161,7 @@ impl FnState {
             has_rest,
             is_arrow: self.is_arrow,
             is_class: self.class_ctx.is_some(),
+            uses_arguments: self.uses_arguments,
             is_script: self.is_script,
             name: self.name,
         }
@@ -1611,6 +1614,20 @@ impl Compiler {
             self.declare(name, reg, false, false)?;
             self.set_boxed(name, false);
             params.push((name.clone(), reg));
+        }
+        if !func.is_arrow && !self.f().is_script {
+            let mut names = BTreeSet::new();
+            walk_stmts(&func.body, &mut names, true);
+            for p in &func.params {
+                walk_pattern(p, &mut names, true);
+            }
+            if names.contains("arguments") && !params.iter().any(|(n, _)| n == "arguments") {
+                let reg = self.alloc()?;
+                self.declare("arguments", reg, false, false)?;
+                self.set_boxed("arguments", false);
+                params.push(("arguments".into(), reg));
+                self.f().uses_arguments = true;
+            }
         }
         for (i, p) in func.params.iter().enumerate() {
             if let Pattern::Default(_, default) = p {

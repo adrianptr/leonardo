@@ -120,6 +120,11 @@ struct Realm {
     to_string: Handle,
     name: Handle,
     message: Handle,
+    next: Handle,
+    done: Handle,
+    value: Handle,
+    /// The well known symbol `Symbol.iterator`.
+    iterator_symbol: Value,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
 }
@@ -195,6 +200,8 @@ impl Vm {
             heap.alloc_object(Some(error_proto)),
             heap.alloc_object(Some(error_proto)),
         ];
+        let iterator_description = heap.intern("Symbol.iterator");
+        let iterator_symbol = heap.alloc_symbol(Some(iterator_description));
         let realm = Realm {
             object_prototype,
             function_prototype,
@@ -209,13 +216,17 @@ impl Vm {
             to_string: heap.intern("toString"),
             name: heap.intern("name"),
             message: heap.intern("message"),
+            next: heap.intern("next"),
+            done: heap.intern("done"),
+            value: heap.intern("value"),
+            iterator_symbol,
             errors,
         };
         let mut vm = Vm {
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
-            pinned: Vec::new(),
+            pinned: alloc::vec![iterator_symbol],
             realm,
             native_depth: 0,
             cur_pc: 0,
@@ -286,6 +297,7 @@ impl Vm {
             has_rest: chunk.has_rest,
             is_arrow: chunk.is_arrow,
             is_class: chunk.is_class,
+            uses_arguments: chunk.uses_arguments,
             is_script: chunk.is_script,
             name: chunk.name.clone(),
         })
@@ -565,35 +577,36 @@ impl Vm {
                 }
                 Op::IterStart(r) => {
                     let v = reg!(r);
-                    let iterable = v.as_string().is_some()
+                    let simple = v.as_string().is_some()
                         || v.as_object().is_some_and(|h| {
                             matches!(self.heap.object(h).kind, ObjectKind::Array(_))
                         });
-                    if !iterable {
-                        return Err(RuntimeError::Type("value is not iterable"));
+                    if simple {
+                        reg!(r + 1) = Value::int(0);
+                    } else {
+                        let (it, next) = self.open_iterator(v)?;
+                        reg!(r) = it;
+                        reg!(r + 1) = next;
                     }
-                    reg!(r + 1) = Value::int(0);
                 }
-                Op::IterNext(r, target) => {
-                    let (src, pos) = (reg!(r), reg!(r + 1).as_number().unwrap_or(0.0) as usize);
-                    match self.iter_step(src, pos) {
-                        Some((item, next)) => {
-                            reg!(r + 2) = item;
-                            reg!(r + 1) = Value::int(next as i32);
+                Op::IterNext(r, target) => match self.iter_advance(reg!(r), reg!(r + 1))? {
+                    Some((item, next)) => {
+                        reg!(r + 2) = item;
+                        if let Some(n) = next {
+                            reg!(r + 1) = n;
                         }
-                        None => pc = target as usize,
                     }
-                }
-                Op::IterStep(r) => {
-                    let (src, pos) = (reg!(r), reg!(r + 1).as_number().unwrap_or(0.0) as usize);
-                    match self.iter_step(src, pos) {
-                        Some((item, next)) => {
-                            reg!(r + 2) = item;
-                            reg!(r + 1) = Value::int(next as i32);
+                    None => pc = target as usize,
+                },
+                Op::IterStep(r) => match self.iter_advance(reg!(r), reg!(r + 1))? {
+                    Some((item, next)) => {
+                        reg!(r + 2) = item;
+                        if let Some(n) = next {
+                            reg!(r + 1) = n;
                         }
-                        None => reg!(r + 2) = Value::UNDEFINED,
                     }
-                }
+                    None => reg!(r + 2) = Value::UNDEFINED,
+                },
                 Op::Unary(uop, d, s) => {
                     let v = reg!(s);
                     reg!(d) = self.unary(uop, v)?;
@@ -1045,6 +1058,13 @@ impl Vm {
                 .heap
                 .alloc_array(Some(self.realm.array_prototype), extra);
             self.stack[new_base + 1 + params] = Value::object(array);
+        }
+        if callee_proto.uses_arguments {
+            let all = self.stack[args_at..args_at + argc].to_vec();
+            self.maybe_collect();
+            let array = self.heap.alloc_array(Some(self.realm.array_prototype), all);
+            let slot = new_base + 1 + params + usize::from(callee_proto.has_rest);
+            self.stack[slot] = Value::object(array);
         }
         self.frames.push(Frame {
             proto: callee_proto.clone(),
@@ -1527,6 +1547,56 @@ impl Vm {
     }
 
     /// The elements of an iterable value, for spread. Arrays and strings so far.
+    /// Gets an iterator from `value[Symbol.iterator]()`, with its `next` method.
+    fn open_iterator(&mut self, value: Value) -> RResult<(Value, Value)> {
+        let not_iterable = RuntimeError::Type("value is not iterable");
+        if value.as_object().is_none() {
+            return Err(not_iterable);
+        }
+        let method = self.get_value(
+            value,
+            Key::Symbol(self.realm.iterator_symbol.heap_handle().unwrap()),
+        )?;
+        if !matches!(
+            self.callable(method),
+            Callable::Closure(_) | Callable::Native(_)
+        ) {
+            return Err(not_iterable);
+        }
+        let it = self.call_value(method, value, &[])?;
+        if it.as_object().is_none() {
+            return Err(RuntimeError::Type("iterator is not an object"));
+        }
+        let next = self.get_value(it, Key::Name(self.realm.next))?;
+        Ok((it, next))
+    }
+
+    /// Advances an iteration started by `IterStart`. For arrays and strings the
+    /// second register is the position, for other iterators it is the `next`
+    /// method. Returns the item and the new value of the second register.
+    fn iter_advance(
+        &mut self,
+        src: Value,
+        state: Value,
+    ) -> RResult<Option<(Value, Option<Value>)>> {
+        if state.as_object().is_none() {
+            let pos = state.as_number().unwrap_or(0.0) as usize;
+            return Ok(self
+                .iter_step(src, pos)
+                .map(|(item, next)| (item, Some(Value::int(next as i32)))));
+        }
+        let result = self.call_value(state, src, &[])?;
+        if result.as_object().is_none() {
+            return Err(RuntimeError::Type("iterator result is not an object"));
+        }
+        let done = self.get_value(result, Key::Name(self.realm.done))?;
+        if self.to_boolean(done) {
+            return Ok(None);
+        }
+        let item = self.get_value(result, Key::Name(self.realm.value))?;
+        Ok(Some((item, None)))
+    }
+
     /// The item at `pos` of an array or string and the position after it.
     fn iter_step(&mut self, src: Value, pos: usize) -> Option<(Value, usize)> {
         if let Some(h) = src.as_object() {
@@ -1592,7 +1662,26 @@ impl Vm {
             }
             return Ok(out);
         }
-        Err(RuntimeError::Type("value is not iterable"))
+        let (it, next) = self.open_iterator(v)?;
+        // The items are kept in the pinned list so a collection cannot free them.
+        let base = self.pinned.len();
+        self.pinned.push(it);
+        self.pinned.push(next);
+        let result = loop {
+            match self.iter_advance(it, next) {
+                Ok(Some((item, _))) => {
+                    if self.pinned.len() - base > MAX_ARRAY_LEN {
+                        break Err(RuntimeError::Range("iterator produced too many items"));
+                    }
+                    self.pinned.push(item);
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        let items = self.pinned.split_off(base + 2);
+        self.pinned.truncate(base);
+        result.map(|()| items)
     }
 
     fn global_get(&mut self, name: Handle) -> RResult<Option<Value>> {
@@ -1781,6 +1870,10 @@ impl Vm {
         self.define_native(array_ctor, "isArray", builtin_is_array);
         self.define_value(array_ctor, "prototype", Value::object(ap));
         self.define_value(ap, "constructor", Value::object(array_ctor));
+
+        let symbol_ctor = self.define_native(global, "Symbol", builtin_symbol);
+        let iterator = self.realm.iterator_symbol;
+        self.define_value(symbol_ctor, "iterator", iterator);
 
         self.define_value(global, "globalThis", Value::object(global));
     }
@@ -2131,6 +2224,18 @@ error_constructor!(builtin_range_error, ErrorKind::Range);
 error_constructor!(builtin_syntax_error, ErrorKind::Syntax);
 
 /// `Object(value)` returns objects unchanged and makes an empty object otherwise.
+/// `Symbol(description)` makes a new unique symbol.
+fn builtin_symbol(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let description = match args.first().copied().filter(|d| !d.is_undefined()) {
+        Some(d) => {
+            let units = vm.string_of(d)?;
+            vm.heap.alloc_string_utf16(units).as_string()
+        }
+        None => None,
+    };
+    Ok(vm.heap.alloc_symbol(description))
+}
+
 fn builtin_object(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     match args.first() {
         Some(v) if v.as_object().is_some() => Ok(*v),
@@ -2701,6 +2806,69 @@ mod tests {
             Ok(v) => std::println!("=> {}", vm.display(v)),
             Err(e) => std::println!("!! {e:?}"),
         }
+    }
+
+    #[test]
+    fn arguments_object() {
+        assert_eq!(
+            run("function f() { return arguments.length; } f(1, 2, 3)"),
+            "3"
+        );
+        assert_eq!(
+            run("function f(a) { return arguments[1] + a; } f(1, 2)"),
+            "3"
+        );
+        assert_eq!(
+            run("function f(a, ...r) { return arguments.length + r.length; } f(1, 2, 3)"),
+            "5"
+        );
+        assert_eq!(run("function f() { let s = 0; for (const v of arguments) s += v; return s; } f(1, 2, 3)"), "6");
+        assert_eq!(
+            run("function f() { return (() => arguments.length)(); } f(4, 5)"),
+            "2"
+        );
+        assert_eq!(
+            run("function f({a}, b) { return arguments.length + a + b; } f({a: 1}, 2)"),
+            "5"
+        );
+        assert_eq!(
+            run("function f() { return typeof arguments; } f()"),
+            "object"
+        );
+    }
+
+    #[test]
+    fn symbols_and_iterators() {
+        assert_eq!(run("typeof Symbol()"), "symbol");
+        assert_eq!(
+            run("let a = Symbol('x'), b = Symbol('x'); a === b"),
+            "false"
+        );
+        assert_eq!(run("let s = Symbol(); let o = {[s]: 5}; o[s]"), "5");
+        assert_eq!(
+            run("let it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return i > 3 ? {done: true} : {value: i * 10, done: false}; } }; } }; let s = 0; for (const v of it) s += v; s"),
+            "60"
+        );
+        assert_eq!(
+            run("let it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return {value: i, done: i > 3}; } }; } }; [...it].join()"),
+            "1,2,3"
+        );
+        assert_eq!(
+            run("let it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return {value: i, done: i > 5}; } }; } }; let [a, b, ...r] = it; a + b + r.length"),
+            "6"
+        );
+        assert_eq!(
+            run("class R { constructor(n) { this.n = n; } [Symbol.iterator]() { let i = 0, n = this.n; return { next: () => ({ value: i, done: i++ >= n }) }; } } let t = 0; for (const v of new R(4)) t += v; t"),
+            "6"
+        );
+        assert_eq!(
+            run("for (const v of {}) ;"),
+            "error: Uncaught TypeError: value is not iterable"
+        );
+        assert_eq!(
+            run("let it = { [Symbol.iterator]() { return { next() { throw new Error('stop'); } }; } }; let r; try { for (const v of it) ; } catch (e) { r = e.message; } r"),
+            "stop"
+        );
     }
 
     #[test]

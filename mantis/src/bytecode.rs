@@ -199,6 +199,8 @@ pub struct Chunk {
     pub is_arrow: bool,
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
+    /// The function reads `arguments`: the register after the parameters holds them.
+    pub uses_arguments: bool,
     pub is_script: bool,
     pub name: Option<String>,
 }
@@ -217,6 +219,8 @@ pub struct Proto {
     pub is_arrow: bool,
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
+    /// The function reads `arguments`: the register after the parameters holds them.
+    pub uses_arguments: bool,
     pub is_script: bool,
     pub name: Option<String>,
 }
