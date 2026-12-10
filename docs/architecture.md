@@ -3,11 +3,11 @@
 ## Decisions
 
 - Native layer: Rust (no_std) and assembly, used only for the boot phase, the JavaScript engine and the minimal kernel glue.
-- JavaScript engine: written from scratch, no external engines or crates.
-- Everything above the engine is JavaScript: drivers, scheduler and all other core components.
+- JavaScript engine: named Mantis, written from scratch, no external engines or crates.
+- Everything above Mantis is JavaScript: drivers, scheduler and all other core components.
 - Boot: UEFI first (x64, later ARM64), then MBR/BIOS for backward compatibility.
-- Engine design: parser, bytecode compiler and a fast bytecode virtual machine, built for performance and with a later JIT in mind, since the whole system depends on it.
-- The engine is multipurpose. It runs the kernel, runs applications, and later ships as a standalone executable with a CLI shell for Windows, macOS and Linux, once it is stable. For this reason the engine core is no_std and talks to the outside world only through a small host interface, so the bare metal kernel and the standalone runtime are two hosts of the same core.
+- Mantis design: parser, bytecode compiler and a fast bytecode virtual machine, built for performance and with a later JIT in mind, since the whole system depends on it.
+- Mantis is multipurpose. It runs the kernel, runs applications, and later ships as a standalone executable with a CLI shell for Windows, macOS and Linux, once it is stable. For this reason the Mantis core is no_std and talks to the outside world only through a small host interface, so the bare metal kernel and the standalone runtime are two hosts of the same core.
 - Language support: a growing subset of ES2015 and later (variables, functions, objects, classes, modules), then completion toward the ECMAScript standard, driven by conformance tests.
 - Process isolation: one realm per process, each with its own heap and context. Processes communicate by messages and the small native kernel acts as arbiter. Details are refined in Phase 2.
 - Bytecode: register based virtual machine.
@@ -20,8 +20,8 @@
 | Folder | Content |
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
-| engine | The JavaScript engine (Rust) |
-| kernel | Minimal native glue that hosts the engine on bare metal |
+| mantis | Mantis, the JavaScript engine (Rust) |
+| kernel | Minimal native glue that hosts Mantis on bare metal |
 | system | The operating system itself, written in JavaScript |
 | tools | Build and run scripts |
 | docs | Documentation |

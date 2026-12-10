@@ -17,7 +17,7 @@ Choices and conventions of the project. Update this file whenever a new decision
 - Documentation: all docs go in the docs folder. README keeps build instructions and everything other developers need, and ends with the copyright of Adriano Patrizio.
 - Logo: assets/logo, black and white versions with transparent background, symbol only and full logo with wordmark. The full logo is the official one shown centered in the README.
 - Native layer: Rust (no_std) plus assembly. Engine written from scratch, no external engines. Boot UEFI first, MBR for backward compatibility later. Layout in docs/architecture.md.
-- Engine: bytecode compiler and VM, performance critical, multipurpose (kernel, apps, later a standalone CLI runtime for Windows, macOS and Linux). Core is no_std with a host interface. JS support is a growing ES2015+ subset.
+- Mantis (the JavaScript engine, crate and folder mantis): bytecode compiler and VM, performance critical, multipurpose (kernel, apps, later a standalone CLI runtime for Windows, macOS and Linux). Core is no_std with a host interface. JS support is a growing ES2015+ subset.
 - Isolation: one realm per process, message passing.
 - Build orchestration: cargo xtask, no external dependencies.
 - Graphics rules: spacing in multiples of 4, limited palette, no glow, minimal gradients, no emoji, at most two font weights, no uppercase text, keyboard-reproducible characters only, avoid colons in content, friendly and professional tone.
@@ -36,3 +36,4 @@ Choices and conventions of the project. Update this file whenever a new decision
 - 2026-12-10 Heap done. Strings are UTF-16, property keys are interned handles, GC roots are passed explicitly by the caller (the VM), interned strings are weak. Hidden classes and generational GC are possible later optimizations.
 - 2026-12-10 First compiler and VM slice done. Top level variables are registers for now (no global object yet). Register 0 is the script completion value. f64 math helpers (trunc, pow) are hand written because core has no libm.
 - 2026-12-10 Functions and closures done. Captured variables live in heap boxes (decided by name analysis, conservative), others stay in registers. Calls use an explicit frame stack (max 10000 frames) so recursion never uses the native stack. In a function register 0 is this, parameters follow. Arrow functions fix this at creation.
+- 2026-12-10 The JavaScript engine is named Mantis. Crate renamed from leonardo-engine to mantis and folder engine renamed to mantis.

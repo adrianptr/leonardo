@@ -7,7 +7,7 @@ name = "leonardo-boot-uefi"
 version = "0.0.0"
 
 [[package]]
-name = "leonardo-engine"
+name = "mantis"
 version = "0.0.0"
 
 [[package]]

@@ -11,13 +11,13 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Choose repository layout and toolchain decisions
 - [x] Install Rust toolchain and verify the dev environment (QEMU, OVMF)
 
-## Phase 1 - Boot and engine
+## Phase 1 - Boot and Mantis engine
 
 - [x] Choose the JavaScript engine approach (written from scratch)
 - [x] Cargo workspace and xtask build and run commands
 - [x] Minimal UEFI boot application for x64 with console and serial output
 - [ ] MBR boot for backward compatibility
-- [x] Engine crate (no_std) with lexer and unit tests
+- [x] Mantis crate (no_std) with lexer and unit tests
 - [x] Parser and AST for the ES2015+ subset (statements, destructuring, arrows, classes, optional chaining)
 - [ ] Lexer and parser gaps to close later (template literals, regular expressions, modules, generators, async, private class fields, getters in classes edge cases)
 - [x] Value representation (NaN boxing)
@@ -28,7 +28,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (first measure, release build: fib(30) about 230 ms, 10M iteration loop about 0.9 s; the compiler still emits redundant moves for statements whose value is unused): specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
-- [ ] Host interface and serial console output from the engine on bare metal
+- [ ] Host interface and serial console output from Mantis on bare metal
 - [x] Run in an emulator (QEMU) with a reproducible script
 
 ## Phase 2 - Kernel core in JavaScript
@@ -70,7 +70,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 
 ## Phase 8 - Standalone runtime
 
-- [ ] Standalone engine executable with CLI shell for Windows, macOS and Linux, once the engine is stable
+- [ ] Standalone Mantis executable with CLI shell for Windows, macOS and Linux, once Mantis is stable
 
 ## Phase 9 - Distribution and release
 

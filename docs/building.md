@@ -18,7 +18,7 @@ All commands are run through cargo xtask (see .cargo/config.toml).
 | cargo xtask build | Builds the UEFI application and creates target/esp/EFI/BOOT/BOOTX64.EFI |
 | cargo xtask run | Builds and starts QEMU with OVMF. Serial output is shown in the terminal |
 | cargo xtask run --headless | Same, without a graphical window |
-| cargo xtask test | Runs the engine unit tests on the host |
+| cargo xtask test | Runs the Mantis unit tests on the host |
 | cargo xtask check | Runs rustfmt and clippy with warnings as errors |
 
 ## Expected result

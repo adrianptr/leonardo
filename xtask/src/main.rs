@@ -99,7 +99,7 @@ fn check() -> Result<(), String> {
     status(Command::new(&cargo).current_dir(root()).args([
         "clippy",
         "-p",
-        "leonardo-engine",
+        "mantis",
         "--all-targets",
         "--",
         "-D",
@@ -113,6 +113,6 @@ fn test() -> Result<(), String> {
     status(
         Command::new(cargo)
             .current_dir(root())
-            .args(["test", "-p", "leonardo-engine"]),
+            .args(["test", "-p", "mantis"]),
     )
 }

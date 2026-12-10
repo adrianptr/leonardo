@@ -14,7 +14,7 @@
 
 ## About
 
-Leonardo is an experimental research project that aims to create something relatively impossible: a complete operating system where drivers, scheduler and every core component are written in JavaScript, running on a bootable JavaScript engine. Rust or assembly are used only for the engine and the boot phase.
+Leonardo is an experimental research project that aims to create something relatively impossible: a complete operating system where drivers, scheduler and every core component are written in JavaScript, running on Mantis, a bootable JavaScript engine written from scratch. Rust or assembly are used only for the engine and the boot phase.
 
 ## Goals
 
@@ -41,7 +41,7 @@ Commands
 cargo xtask build            # build the UEFI boot application and lay out target/esp
 cargo xtask run              # start Leonardo in QEMU, serial output on the terminal
 cargo xtask run --headless   # same, without a window
-cargo xtask test             # engine unit tests on the host
+cargo xtask test             # Mantis unit tests on the host
 cargo xtask check            # formatting and lint checks
 ```
 

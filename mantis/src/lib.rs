@@ -1,4 +1,4 @@
-//! Leonardo JavaScript engine core.
+//! Mantis, the JavaScript engine of Leonardo.
 //!
 //! The core is `no_std` and depends only on `alloc`, so the same code runs
 //! inside the bare metal kernel and inside a standalone runtime.
