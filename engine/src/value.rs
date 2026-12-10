@@ -26,7 +26,7 @@ pub enum Kind {
 }
 
 /// A handle to a heap cell, managed by the garbage collector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Handle(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

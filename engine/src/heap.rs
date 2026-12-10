@@ -1,0 +1,530 @@
+//! The garbage collected heap: strings, symbols and objects.
+//!
+//! Cells live in a slot vector and are addressed by [`Handle`]. A mark and
+//! sweep collector frees every cell that cannot be reached from the roots
+//! given by the caller. Marking uses an explicit work list, so deeply nested
+//! object graphs never overflow the native stack.
+
+use crate::value::{Handle, Value};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A JavaScript string, stored as UTF-16 code units as the language requires.
+pub type JsString = Vec<u16>;
+
+/// A property key. Strings used as keys are interned, so keys compare by handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PropertyKey {
+    String(Handle),
+    Symbol(Handle),
+}
+
+pub const WRITABLE: u8 = 1;
+pub const ENUMERABLE: u8 = 2;
+pub const CONFIGURABLE: u8 = 4;
+/// Flags of a property created by plain assignment.
+pub const DEFAULT_FLAGS: u8 = WRITABLE | ENUMERABLE | CONFIGURABLE;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Property {
+    Data { value: Value, flags: u8 },
+    Accessor { get: Value, set: Value, flags: u8 },
+}
+
+/// The internal kind of an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjectKind {
+    Ordinary,
+    Array(Vec<Value>),
+}
+
+/// Objects with more own properties than this get a lookup index.
+const INDEX_THRESHOLD: usize = 8;
+
+#[derive(Debug, Clone)]
+pub struct Object {
+    pub proto: Option<Handle>,
+    pub kind: ObjectKind,
+    pub extensible: bool,
+    entries: Vec<(PropertyKey, Property)>,
+    index: Option<BTreeMap<PropertyKey, usize>>,
+}
+
+impl Object {
+    fn new(proto: Option<Handle>, kind: ObjectKind) -> Object {
+        Object {
+            proto,
+            kind,
+            extensible: true,
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn position(&self, key: PropertyKey) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(&key).copied(),
+            None => self.entries.iter().position(|(k, _)| *k == key),
+        }
+    }
+
+    pub fn get_own(&self, key: PropertyKey) -> Option<&Property> {
+        self.position(key).map(|i| &self.entries[i].1)
+    }
+
+    fn set_own(&mut self, key: PropertyKey, property: Property) {
+        match self.position(key) {
+            Some(i) => self.entries[i].1 = property,
+            None => {
+                self.entries.push((key, property));
+                if let Some(index) = &mut self.index {
+                    index.insert(key, self.entries.len() - 1);
+                } else if self.entries.len() > INDEX_THRESHOLD {
+                    self.rebuild_index();
+                }
+            }
+        }
+    }
+
+    fn remove_own(&mut self, key: PropertyKey) -> bool {
+        match self.position(key) {
+            Some(i) => {
+                self.entries.remove(i);
+                if self.index.is_some() {
+                    self.rebuild_index();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        let map = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (*k, i))
+            .collect();
+        self.index = Some(map);
+    }
+
+    /// Own property keys in insertion order.
+    pub fn own_keys(&self) -> impl Iterator<Item = PropertyKey> + '_ {
+        self.entries.iter().map(|(k, _)| *k)
+    }
+}
+
+#[derive(Debug)]
+enum Cell {
+    Free(Option<u32>),
+    String(JsString),
+    Symbol(Option<Handle>),
+    Object(Object),
+}
+
+/// The heap with its collector state.
+pub struct Heap {
+    cells: Vec<Cell>,
+    marks: Vec<bool>,
+    free_head: Option<u32>,
+    interned: BTreeMap<JsString, Handle>,
+    live: usize,
+    allocated_since_gc: usize,
+    threshold: usize,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Heap::new()
+    }
+}
+
+impl Heap {
+    /// Allocations between collections before `should_collect` turns true.
+    const INITIAL_THRESHOLD: usize = 4096;
+
+    pub fn new() -> Heap {
+        Heap {
+            cells: Vec::new(),
+            marks: Vec::new(),
+            free_head: None,
+            interned: BTreeMap::new(),
+            live: 0,
+            allocated_since_gc: 0,
+            threshold: Self::INITIAL_THRESHOLD,
+        }
+    }
+
+    fn alloc(&mut self, cell: Cell) -> Handle {
+        self.live += 1;
+        self.allocated_since_gc += 1;
+        if let Some(slot) = self.free_head {
+            let Cell::Free(next) = self.cells[slot as usize] else {
+                unreachable!("free list points at a used cell")
+            };
+            self.free_head = next;
+            self.cells[slot as usize] = cell;
+            Handle(slot)
+        } else {
+            self.cells.push(cell);
+            self.marks.push(false);
+            Handle((self.cells.len() - 1) as u32)
+        }
+    }
+
+    /// Number of live cells, including garbage not yet collected.
+    pub fn live_cells(&self) -> usize {
+        self.live
+    }
+
+    /// True when enough was allocated since the last collection.
+    pub fn should_collect(&self) -> bool {
+        self.allocated_since_gc >= self.threshold
+    }
+
+    // Strings and symbols
+
+    pub fn alloc_string_utf16(&mut self, units: JsString) -> Value {
+        Value::string(self.alloc(Cell::String(units)))
+    }
+
+    pub fn alloc_string(&mut self, text: &str) -> Value {
+        self.alloc_string_utf16(text.encode_utf16().collect())
+    }
+
+    /// Returns the unique string cell for `text`, creating it if needed.
+    pub fn intern(&mut self, text: &str) -> Handle {
+        self.intern_utf16(text.encode_utf16().collect())
+    }
+
+    pub fn intern_utf16(&mut self, units: JsString) -> Handle {
+        if let Some(handle) = self.interned.get(&units) {
+            return *handle;
+        }
+        let handle = self.alloc(Cell::String(units.clone()));
+        self.interned.insert(units, handle);
+        handle
+    }
+
+    /// The code units of a string cell.
+    pub fn string(&self, handle: Handle) -> &[u16] {
+        match &self.cells[handle.0 as usize] {
+            Cell::String(s) => s,
+            _ => panic!("handle {} is not a string", handle.0),
+        }
+    }
+
+    /// Converts a string cell to a Rust string, replacing lone surrogates.
+    pub fn string_lossy(&self, handle: Handle) -> String {
+        char::decode_utf16(self.string(handle).iter().copied())
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
+
+    pub fn alloc_symbol(&mut self, description: Option<Handle>) -> Value {
+        Value::symbol(self.alloc(Cell::Symbol(description)))
+    }
+
+    /// A property key for `name`, interning the string.
+    pub fn key(&mut self, name: &str) -> PropertyKey {
+        PropertyKey::String(self.intern(name))
+    }
+
+    // Objects
+
+    pub fn alloc_object(&mut self, proto: Option<Handle>) -> Handle {
+        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Ordinary)))
+    }
+
+    pub fn alloc_array(&mut self, proto: Option<Handle>, items: Vec<Value>) -> Handle {
+        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Array(items))))
+    }
+
+    pub fn object(&self, handle: Handle) -> &Object {
+        match &self.cells[handle.0 as usize] {
+            Cell::Object(o) => o,
+            _ => panic!("handle {} is not an object", handle.0),
+        }
+    }
+
+    pub fn object_mut(&mut self, handle: Handle) -> &mut Object {
+        match &mut self.cells[handle.0 as usize] {
+            Cell::Object(o) => o,
+            _ => panic!("handle {} is not an object", handle.0),
+        }
+    }
+
+    /// Looks a property up along the prototype chain.
+    pub fn lookup(&self, object: Handle, key: PropertyKey) -> Option<&Property> {
+        let mut current = Some(object);
+        // The chain length is bounded by the cell count, which stops cycles in corrupt heaps.
+        let mut steps = self.cells.len();
+        while let Some(handle) = current {
+            let obj = self.object(handle);
+            if let Some(property) = obj.get_own(key) {
+                return Some(property);
+            }
+            current = obj.proto;
+            if steps == 0 {
+                return None;
+            }
+            steps -= 1;
+        }
+        None
+    }
+
+    /// Reads a data property along the prototype chain. Accessors return `None`
+    /// because calling them is the job of the virtual machine.
+    pub fn get_data(&self, object: Handle, key: PropertyKey) -> Option<Value> {
+        match self.lookup(object, key)? {
+            Property::Data { value, .. } => Some(*value),
+            Property::Accessor { .. } => None,
+        }
+    }
+
+    /// Defines or replaces an own property.
+    pub fn define(&mut self, object: Handle, key: PropertyKey, property: Property) {
+        self.object_mut(object).set_own(key, property);
+    }
+
+    /// Assigns a value like the `=` operator on an ordinary data property.
+    /// Returns false when the property is read only or the object is not extensible.
+    pub fn set(&mut self, object: Handle, key: PropertyKey, value: Value) -> bool {
+        if let Some(Property::Data { flags, .. }) = self.lookup(object, key).copied() {
+            if flags & WRITABLE == 0 {
+                return false;
+            }
+            if let Some(Property::Data { flags, .. }) = self.object(object).get_own(key).copied() {
+                self.define(object, key, Property::Data { value, flags });
+                return true;
+            }
+        } else if let Some(Property::Accessor { .. }) = self.lookup(object, key) {
+            return false;
+        }
+        if !self.object(object).extensible {
+            return false;
+        }
+        self.define(
+            object,
+            key,
+            Property::Data {
+                value,
+                flags: DEFAULT_FLAGS,
+            },
+        );
+        true
+    }
+
+    /// Removes an own property if it is configurable.
+    pub fn delete(&mut self, object: Handle, key: PropertyKey) -> bool {
+        match self.object(object).get_own(key) {
+            None => true,
+            Some(Property::Data { flags, .. }) | Some(Property::Accessor { flags, .. }) => {
+                if flags & CONFIGURABLE == 0 {
+                    return false;
+                }
+                self.object_mut(object).remove_own(key)
+            }
+        }
+    }
+
+    // Collection
+
+    /// Frees every cell that is not reachable from `roots`.
+    pub fn collect(&mut self, roots: &[Value]) {
+        for m in self.marks.iter_mut() {
+            *m = false;
+        }
+        let mut work: Vec<Handle> = roots.iter().filter_map(|v| v.heap_handle()).collect();
+        while let Some(handle) = work.pop() {
+            let slot = handle.0 as usize;
+            if self.marks[slot] {
+                continue;
+            }
+            self.marks[slot] = true;
+            match &self.cells[slot] {
+                Cell::Free(_) | Cell::String(_) => {}
+                Cell::Symbol(description) => work.extend(*description),
+                Cell::Object(object) => {
+                    work.extend(object.proto);
+                    if let ObjectKind::Array(items) = &object.kind {
+                        work.extend(items.iter().filter_map(|v| v.heap_handle()));
+                    }
+                    for (key, property) in &object.entries {
+                        match key {
+                            PropertyKey::String(h) | PropertyKey::Symbol(h) => work.push(*h),
+                        }
+                        match property {
+                            Property::Data { value, .. } => work.extend(value.heap_handle()),
+                            Property::Accessor { get, set, .. } => {
+                                work.extend(get.heap_handle());
+                                work.extend(set.heap_handle());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Interned strings are weak, so drop the entries whose cell died.
+        let marks = &self.marks;
+        self.interned.retain(|_, h| marks[h.0 as usize]);
+        for slot in 0..self.cells.len() {
+            if !self.marks[slot] && !matches!(self.cells[slot], Cell::Free(_)) {
+                self.cells[slot] = Cell::Free(self.free_head);
+                self.free_head = Some(slot as u32);
+                self.live -= 1;
+            }
+        }
+        self.allocated_since_gc = 0;
+        // Grow the threshold with the live set so collections stay amortized.
+        self.threshold = (self.live * 2).max(Self::INITIAL_THRESHOLD);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn strings_are_utf16() {
+        let mut heap = Heap::new();
+        let v = heap.alloc_string("a\u{1F600}");
+        let h = v.as_string().unwrap();
+        assert_eq!(heap.string(h).len(), 3);
+        assert_eq!(heap.string_lossy(h), "a\u{1F600}");
+    }
+
+    #[test]
+    fn interning_gives_one_handle() {
+        let mut heap = Heap::new();
+        let a = heap.intern("name");
+        let b = heap.intern("name");
+        let c = heap.intern("other");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn properties_and_prototype_chain() {
+        let mut heap = Heap::new();
+        let proto = heap.alloc_object(None);
+        let child = heap.alloc_object(Some(proto));
+        let x = heap.key("x");
+        let y = heap.key("y");
+        assert!(heap.set(proto, x, Value::int(1)));
+        assert_eq!(heap.get_data(child, x), Some(Value::int(1)));
+        assert!(heap.set(child, x, Value::int(2)));
+        assert_eq!(heap.get_data(child, x), Some(Value::int(2)));
+        assert_eq!(heap.get_data(proto, x), Some(Value::int(1)));
+        assert_eq!(heap.get_data(child, y), None);
+    }
+
+    #[test]
+    fn read_only_and_delete() {
+        let mut heap = Heap::new();
+        let o = heap.alloc_object(None);
+        let k = heap.key("k");
+        heap.define(
+            o,
+            k,
+            Property::Data {
+                value: Value::int(1),
+                flags: ENUMERABLE,
+            },
+        );
+        assert!(!heap.set(o, k, Value::int(2)));
+        assert!(!heap.delete(o, k));
+        let j = heap.key("j");
+        heap.set(o, j, Value::int(3));
+        assert!(heap.delete(o, j));
+        assert_eq!(heap.get_data(o, j), None);
+        heap.object_mut(o).extensible = false;
+        assert!(!heap.set(o, j, Value::int(4)));
+    }
+
+    #[test]
+    fn many_properties_use_the_index_and_keep_order() {
+        let mut heap = Heap::new();
+        let o = heap.alloc_object(None);
+        let mut keys = Vec::new();
+        for i in 0..40 {
+            let k = heap.key(&alloc::format!("p{i}"));
+            heap.set(o, k, Value::int(i));
+            keys.push(k);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(heap.get_data(o, *k), Some(Value::int(i as i32)));
+        }
+        assert!(heap.delete(o, keys[5]));
+        assert_eq!(heap.get_data(o, keys[6]), Some(Value::int(6)));
+        let order: Vec<_> = heap.object(o).own_keys().collect();
+        assert_eq!(order.len(), 39);
+        assert_eq!(order[5], keys[6]);
+    }
+
+    #[test]
+    fn collector_frees_unreachable_and_keeps_roots() {
+        let mut heap = Heap::new();
+        let keep = heap.alloc_object(None);
+        let child = heap.alloc_object(None);
+        let key = heap.key("child");
+        heap.set(keep, key, Value::object(child));
+        let garbage = heap.alloc_object(None);
+        heap.alloc_string("temporary");
+        let _ = garbage;
+        heap.collect(&[Value::object(keep)]);
+        // keep, child and the interned key survive.
+        assert_eq!(heap.live_cells(), 3);
+        assert_eq!(heap.get_data(keep, key), Some(Value::object(child)));
+    }
+
+    #[test]
+    fn collector_handles_cycles_and_reuses_slots() {
+        let mut heap = Heap::new();
+        let a = heap.alloc_object(None);
+        let b = heap.alloc_object(None);
+        let k = heap.key("other");
+        heap.set(a, k, Value::object(b));
+        heap.set(b, k, Value::object(a));
+        heap.collect(&[]);
+        assert_eq!(heap.live_cells(), 0);
+        let again = heap.alloc_object(None);
+        assert!(again.0 <= 2, "freed slots are reused");
+        // The interned key was collected too and is recreated on demand.
+        let k2 = heap.key("other");
+        assert_eq!(
+            heap.string_lossy(match k2 {
+                PropertyKey::String(h) => h,
+                _ => unreachable!(),
+            }),
+            "other"
+        );
+    }
+
+    #[test]
+    fn arrays_keep_their_items_alive() {
+        let mut heap = Heap::new();
+        let s = heap.alloc_string("kept");
+        let array = heap.alloc_array(None, vec![s, Value::int(1)]);
+        heap.collect(&[Value::object(array)]);
+        assert_eq!(heap.live_cells(), 2);
+        assert_eq!(heap.string_lossy(s.as_string().unwrap()), "kept");
+    }
+
+    #[test]
+    fn deep_chain_does_not_overflow_the_stack() {
+        let mut heap = Heap::new();
+        let mut head = heap.alloc_object(None);
+        let root = head;
+        for _ in 0..100_000 {
+            let next = heap.alloc_object(Some(head));
+            head = next;
+        }
+        heap.collect(&[Value::object(head)]);
+        assert_eq!(heap.live_cells(), 100_001);
+        let _ = root;
+    }
+}

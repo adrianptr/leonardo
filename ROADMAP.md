@@ -21,9 +21,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Parser and AST for the ES2015+ subset (statements, destructuring, arrows, classes, optional chaining)
 - [ ] Lexer and parser gaps to close later (template literals, regular expressions, modules, generators, async, private class fields, getters in classes edge cases)
 - [x] Value representation (NaN boxing)
-- [ ] Bytecode compiler
+- [ ] Bytecode compiler (register based)
 - [ ] Bytecode virtual machine and core objects
-- [ ] Garbage collector
+- [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
 - [ ] Host interface and serial console output from the engine on bare metal
 - [x] Run in an emulator (QEMU) with a reproducible script
 

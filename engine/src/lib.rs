@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod heap;
 pub mod lexer;
 pub mod parser;
 pub mod value;
