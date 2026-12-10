@@ -9,15 +9,16 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Create README, MEMORY, ROADMAP and .gitignore
 - [x] Add logo assets, motto and docs folder
 - [x] Choose repository layout and toolchain decisions
-- [ ] Install Rust toolchain and verify the dev environment (QEMU, OVMF)
+- [x] Install Rust toolchain and verify the dev environment (QEMU, OVMF)
 
 ## Phase 1 - Boot and engine
 
 - [x] Choose the JavaScript engine approach (written from scratch)
-- [ ] Cargo workspace and xtask build and run commands
-- [ ] Minimal bootloader for x64 (UEFI first, then MBR)
+- [x] Cargo workspace and xtask build and run commands
+- [x] Minimal UEFI boot application for x64 with console and serial output
+- [ ] MBR boot for backward compatibility
 - [ ] Serial console output from the engine
-- [ ] Run in an emulator (QEMU) with a reproducible script
+- [x] Run in an emulator (QEMU) with a reproducible script
 
 ## Phase 2 - Kernel core in JavaScript
 

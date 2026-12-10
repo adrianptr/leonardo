@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["xtask", "boot/uefi"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Adriano Patrizio"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[profile.dev]
+panic = "abort"

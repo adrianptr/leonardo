@@ -25,11 +25,26 @@ Leonardo is an experimental research project that aims to create something relat
 
 ## Status
 
-Version 0.0.0, project initialization. Nothing is bootable yet. See [ROADMAP.md](ROADMAP.md) for progress.
+Version 0.0.0. A minimal UEFI image boots in QEMU and prints the Leonardo banner. See [ROADMAP.md](ROADMAP.md) for progress.
 
 ## Building
 
-The toolchain has not been chosen yet, so there is nothing to build at the moment. This section will be updated with prerequisites, build and run instructions (including emulator usage) as soon as the first bootable image exists.
+Prerequisites on Linux
+
+- Rust nightly toolchain via rustup (the repository pins it in rust-toolchain.toml, with the x86_64 and aarch64 UEFI targets)
+- QEMU (qemu-system-x86_64)
+- OVMF firmware (on Debian based systems the package ovmf, files in /usr/share/OVMF)
+
+Commands
+
+```
+cargo xtask build            # build the UEFI boot application and lay out target/esp
+cargo xtask run              # start Leonardo in QEMU, serial output on the terminal
+cargo xtask run --headless   # same, without a window
+cargo xtask check            # formatting and lint checks
+```
+
+More details in [docs/building.md](docs/building.md).
 
 ## Documentation
 

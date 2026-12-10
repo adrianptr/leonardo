@@ -1,5 +1,32 @@
 # Building Leonardo
 
-The toolchain has not been chosen yet (see Phase 0 in [ROADMAP.md](../ROADMAP.md)). This page will list prerequisites, build steps, how to run the image in an emulator and how to write it to a physical medium.
+## Prerequisites
 
-Principle: the solution has no runtime dependencies. Dependencies are allowed only for development tooling.
+- Rust nightly with the UEFI targets. rust-toolchain.toml selects it automatically once rustup is installed:
+  `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- QEMU with x86_64 support
+- OVMF firmware. The xtask currently expects /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd (Debian layout)
+
+The solution has no runtime dependencies. Dependencies are allowed only for development tooling, and none are used so far.
+
+## Commands
+
+All commands are run through cargo xtask (see .cargo/config.toml).
+
+| Command | Effect |
+| --- | --- |
+| cargo xtask build | Builds the UEFI application and creates target/esp/EFI/BOOT/BOOTX64.EFI |
+| cargo xtask run | Builds and starts QEMU with OVMF. Serial output is shown in the terminal |
+| cargo xtask run --headless | Same, without a graphical window |
+| cargo xtask check | Runs rustfmt and clippy with warnings as errors |
+
+## Expected result
+
+The firmware console and the serial port show:
+
+```
+Leonardo 0.0.0 - Beyond Imagination
+Boot via UEFI OK
+```
+
+Close QEMU with Ctrl+A then X when using the serial console, or close its window.

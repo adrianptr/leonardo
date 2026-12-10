@@ -29,3 +29,4 @@ Choices and conventions of the project. Update this file whenever a new decision
 - 2026-12-10 Chose engine from scratch, Rust plus assembly, UEFI first then MBR.
 - 2026-12-10 Pull requests are not considered at this stage.
 - 2026-12-10 Chose bytecode VM, multipurpose engine core, ES2015+ subset, realm per process, cargo xtask.
+- 2026-12-10 Cargo workspace, xtask and a minimal UEFI boot app are working in QEMU (rust nightly pinned in rust-toolchain.toml).
