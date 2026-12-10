@@ -18,7 +18,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Minimal UEFI boot application for x64 with console and serial output
 - [ ] MBR boot for backward compatibility
 - [x] Engine crate (no_std) with lexer and unit tests
-- [ ] Parser and AST for the ES2015+ subset
+- [x] Parser and AST for the ES2015+ subset (statements, destructuring, arrows, classes, optional chaining)
+- [ ] Lexer and parser gaps to close later (template literals, regular expressions, modules, generators, async, private class fields, getters in classes edge cases)
 - [ ] Bytecode compiler
 - [ ] Bytecode virtual machine and core objects
 - [ ] Garbage collector

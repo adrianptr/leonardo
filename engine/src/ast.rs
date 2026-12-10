@@ -1,0 +1,198 @@
+//! Abstract syntax tree for the supported JavaScript subset.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A parsed script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VarKind {
+    Var,
+    Let,
+    Const,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declarator {
+    pub target: Pattern,
+    pub init: Option<Expr>,
+}
+
+/// Left side of a for-in or for-of loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForHead {
+    pub kind: Option<VarKind>,
+    pub target: Pattern,
+}
+
+/// Initializer of a classic for loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForInit {
+    Var(VarKind, Vec<Declarator>),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// `None` for the default clause.
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Empty,
+    Expr(Expr),
+    Var(VarKind, Vec<Declarator>),
+    Function(Box<Function>),
+    Class(Box<Class>),
+    Return(Option<Expr>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    Block(Vec<Stmt>),
+    For {
+        init: Option<ForInit>,
+        test: Option<Expr>,
+        update: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    ForIn(ForHead, Expr, Box<Stmt>),
+    ForOf(ForHead, Expr, Box<Stmt>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    Break(Option<String>),
+    Continue(Option<String>),
+    Throw(Expr),
+    Try {
+        block: Vec<Stmt>,
+        param: Option<Pattern>,
+        handler: Option<Vec<Stmt>>,
+        finalizer: Option<Vec<Stmt>>,
+    },
+    Switch(Expr, Vec<SwitchCase>),
+    Labeled(String, Box<Stmt>),
+}
+
+/// A binding or assignment target.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Identifier(String),
+    Array {
+        elements: Vec<Option<Pattern>>,
+        rest: Option<Box<Pattern>>,
+    },
+    Object {
+        props: Vec<(PropKey, Pattern)>,
+        rest: Option<Box<Pattern>>,
+    },
+    /// A pattern with a default value.
+    Default(Box<Pattern>, Box<Expr>),
+    /// A member expression used as an assignment target.
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: Option<String>,
+    pub params: Vec<Pattern>,
+    pub rest: Option<Pattern>,
+    pub body: Vec<Stmt>,
+    pub is_arrow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropKey {
+    Name(String),
+    Number(f64),
+    Computed(Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PropKind {
+    Init,
+    Method,
+    Get,
+    Set,
+    Spread,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Property {
+    pub key: PropKey,
+    pub value: Expr,
+    pub kind: PropKind,
+    pub shorthand: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MemberKind {
+    Constructor,
+    Method,
+    Get,
+    Set,
+    Field,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassMember {
+    pub key: PropKey,
+    pub is_static: bool,
+    pub kind: MemberKind,
+    /// A function expression for methods, the initializer for fields.
+    pub value: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Class {
+    pub name: Option<String>,
+    pub superclass: Option<Expr>,
+    pub members: Vec<ClassMember>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemberProp {
+    Name(String),
+    Computed(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Number(f64),
+    String(String),
+    Bool(bool),
+    Null,
+    Ident(String),
+    This,
+    Super,
+    Array(Vec<Option<Expr>>),
+    Object(Vec<Property>),
+    Function(Box<Function>),
+    Class(Box<Class>),
+    Spread(Box<Expr>),
+    Unary(&'static str, Box<Expr>),
+    Update {
+        op: &'static str,
+        prefix: bool,
+        arg: Box<Expr>,
+    },
+    Binary(&'static str, Box<Expr>, Box<Expr>),
+    Logical(&'static str, Box<Expr>, Box<Expr>),
+    Assign(&'static str, Box<Pattern>, Box<Expr>),
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        optional: bool,
+    },
+    New(Box<Expr>, Vec<Expr>),
+    Member {
+        object: Box<Expr>,
+        prop: MemberProp,
+        optional: bool,
+    },
+    Sequence(Vec<Expr>),
+}
