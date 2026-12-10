@@ -5,8 +5,10 @@
 //! given by the caller. Marking uses an explicit work list, so deeply nested
 //! object graphs never overflow the native stack.
 
+use crate::bytecode::Proto;
 use crate::value::{Handle, Value};
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -33,10 +35,21 @@ pub enum Property {
 }
 
 /// The internal kind of an object.
-#[derive(Debug, Clone, PartialEq)]
+/// The data of a function object.
+#[derive(Debug, Clone)]
+pub struct FunctionData {
+    pub proto: Rc<Proto>,
+    /// Handles of the boxes holding the captured variables.
+    pub upvalues: Vec<Handle>,
+    /// The `this` value fixed at creation, for arrow functions.
+    pub this: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<Value>),
+    Function(FunctionData),
 }
 
 /// Objects with more own properties than this get a lookup index.
@@ -122,6 +135,8 @@ enum Cell {
     String(JsString),
     Symbol(Option<Handle>),
     Object(Object),
+    /// A mutable variable shared between closures.
+    Box(Value),
 }
 
 /// The heap with its collector state.
@@ -238,6 +253,29 @@ impl Heap {
         self.alloc(Cell::Object(Object::new(proto, ObjectKind::Ordinary)))
     }
 
+    pub fn alloc_function(&mut self, proto: Option<Handle>, data: FunctionData) -> Handle {
+        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Function(data))))
+    }
+
+    /// Allocates a box for a captured variable. The handle is never exposed to scripts.
+    pub fn alloc_box(&mut self, value: Value) -> Handle {
+        self.alloc(Cell::Box(value))
+    }
+
+    pub fn box_get(&self, handle: Handle) -> Value {
+        match &self.cells[handle.0 as usize] {
+            Cell::Box(v) => *v,
+            _ => panic!("handle {} is not a box", handle.0),
+        }
+    }
+
+    pub fn box_set(&mut self, handle: Handle, value: Value) {
+        match &mut self.cells[handle.0 as usize] {
+            Cell::Box(v) => *v = value,
+            _ => panic!("handle {} is not a box", handle.0),
+        }
+    }
+
     pub fn alloc_array(&mut self, proto: Option<Handle>, items: Vec<Value>) -> Handle {
         self.alloc(Cell::Object(Object::new(proto, ObjectKind::Array(items))))
     }
@@ -347,10 +385,18 @@ impl Heap {
             match &self.cells[slot] {
                 Cell::Free(_) | Cell::String(_) => {}
                 Cell::Symbol(description) => work.extend(*description),
+                Cell::Box(value) => work.extend(value.heap_handle()),
                 Cell::Object(object) => {
                     work.extend(object.proto);
-                    if let ObjectKind::Array(items) = &object.kind {
-                        work.extend(items.iter().filter_map(|v| v.heap_handle()));
+                    match &object.kind {
+                        ObjectKind::Ordinary => {}
+                        ObjectKind::Array(items) => {
+                            work.extend(items.iter().filter_map(|v| v.heap_handle()));
+                        }
+                        ObjectKind::Function(f) => {
+                            work.extend(f.upvalues.iter().copied());
+                            work.extend(f.this.and_then(|v| v.heap_handle()));
+                        }
                     }
                     for (key, property) in &object.entries {
                         match key {

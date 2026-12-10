@@ -1,10 +1,13 @@
 //! Compiles the AST into register bytecode.
 //!
-//! Register 0 holds the completion value of the script, which is what
-//! `eval` returns. Local variables live in registers above it.
+//! In a script, register 0 holds the completion value, which is what `eval`
+//! returns. In a function, register 0 holds `this`, followed by the parameters.
+//! Local variables live in registers. A variable that a nested function may
+//! use is kept in a heap box instead, so that closures can share it.
 
 use crate::ast::*;
 use crate::bytecode::*;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -32,47 +35,31 @@ fn unsupported<T>() -> CResult<T> {
 
 /// Compiles a parsed script.
 pub fn compile(program: &Program) -> CResult<Chunk> {
-    let mut c = Compiler {
-        code: Vec::new(),
-        constants: Vec::new(),
-        scopes: alloc::vec![Scope::default()],
-        next_reg: 1,
-        max_reg: 1,
-        loops: Vec::new(),
-        pending_labels: Vec::new(),
-    };
-    let mut names = Vec::new();
-    collect_vars(&program.body, &mut names);
-    for name in names {
-        if c.lookup(&name).is_none() {
-            let reg = c.alloc()?;
-            c.scopes[0].vars.push(Var {
-                name,
-                reg,
-                is_const: false,
-            });
-        }
-    }
-    for stmt in &program.body {
-        c.stmt(stmt)?;
-    }
+    let mut c = Compiler { fns: Vec::new() };
+    c.fns.push(FnState::new(
+        true,
+        false,
+        None,
+        captured_names(&program.body, &[]),
+    ));
+    c.hoist_vars(&program.body)?;
+    c.stmt_list(&program.body)?;
     c.emit(Op::Return(0));
-    Ok(Chunk {
-        code: c.code,
-        constants: c.constants,
-        num_regs: c.max_reg as u16,
-    })
+    Ok(c.fns.pop().expect("script state").finish(0, false))
 }
 
+#[derive(Clone, Copy)]
 struct Var {
-    name: String,
     reg: Reg,
+    boxed: bool,
     is_const: bool,
+    /// Declared ahead of its statement so earlier functions can capture it.
+    pending: bool,
 }
 
 #[derive(Default)]
 struct Scope {
-    vars: Vec<Var>,
+    vars: Vec<(String, Var)>,
 }
 
 struct LoopCtx {
@@ -82,7 +69,14 @@ struct LoopCtx {
     continues: Vec<usize>,
 }
 
-struct Compiler {
+/// How a name resolves from the function being compiled.
+#[derive(Clone, Copy)]
+enum Binding {
+    Local(Var),
+    Upvalue { idx: u16, is_const: bool },
+}
+
+struct FnState {
     code: Vec<Op>,
     constants: Vec<Constant>,
     scopes: Vec<Scope>,
@@ -90,6 +84,295 @@ struct Compiler {
     max_reg: u32,
     loops: Vec<LoopCtx>,
     pending_labels: Vec<String>,
+    upvalues: Vec<(String, UpvalueDesc, bool)>,
+    functions: Vec<Chunk>,
+    /// Names that nested functions mention, so their variables must be boxed.
+    captured: BTreeSet<String>,
+    is_script: bool,
+    is_arrow: bool,
+    name: Option<String>,
+}
+
+impl FnState {
+    fn new(
+        is_script: bool,
+        is_arrow: bool,
+        name: Option<String>,
+        captured: BTreeSet<String>,
+    ) -> FnState {
+        FnState {
+            code: Vec::new(),
+            constants: Vec::new(),
+            scopes: alloc::vec![Scope::default()],
+            next_reg: 1,
+            max_reg: 1,
+            loops: Vec::new(),
+            pending_labels: Vec::new(),
+            upvalues: Vec::new(),
+            functions: Vec::new(),
+            captured,
+            is_script,
+            is_arrow,
+            name,
+        }
+    }
+
+    fn finish(self, num_params: u16, has_rest: bool) -> Chunk {
+        Chunk {
+            code: self.code,
+            constants: self.constants,
+            num_regs: self.max_reg as u16,
+            functions: self.functions,
+            upvalues: self.upvalues.into_iter().map(|(_, d, _)| d).collect(),
+            num_params,
+            has_rest,
+            is_arrow: self.is_arrow,
+            is_script: self.is_script,
+            name: self.name,
+        }
+    }
+}
+
+struct Compiler {
+    fns: Vec<FnState>,
+}
+
+// Name analysis
+
+/// Names mentioned inside function literals nested in `body` or in the parameters.
+fn captured_names(body: &[Stmt], params: &[&Pattern]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in body {
+        walk_stmt(s, &mut out, false);
+    }
+    for p in params {
+        walk_pattern(p, &mut out, false);
+    }
+    out
+}
+
+fn walk_stmts(list: &[Stmt], out: &mut BTreeSet<String>, inside: bool) {
+    for s in list {
+        walk_stmt(s, out, inside);
+    }
+}
+
+fn walk_stmt(s: &Stmt, out: &mut BTreeSet<String>, inside: bool) {
+    match s {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Expr(e) | Stmt::Throw(e) => walk_expr(e, out, inside),
+        Stmt::Var(_, decls) => walk_decls(decls, out, inside),
+        Stmt::Function(f) => walk_function(f, out),
+        Stmt::Class(c) => walk_class(c, out),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                walk_expr(e, out, inside)
+            }
+        }
+        Stmt::If(t, c, a) => {
+            walk_expr(t, out, inside);
+            walk_stmt(c, out, inside);
+            if let Some(a) = a {
+                walk_stmt(a, out, inside);
+            }
+        }
+        Stmt::Block(b) => walk_stmts(b, out, inside),
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            match init {
+                Some(ForInit::Var(_, d)) => walk_decls(d, out, inside),
+                Some(ForInit::Expr(e)) => walk_expr(e, out, inside),
+                None => {}
+            }
+            if let Some(t) = test {
+                walk_expr(t, out, inside);
+            }
+            if let Some(u) = update {
+                walk_expr(u, out, inside);
+            }
+            walk_stmt(body, out, inside);
+        }
+        Stmt::ForIn(h, e, b) | Stmt::ForOf(h, e, b) => {
+            walk_pattern(&h.target, out, inside);
+            walk_expr(e, out, inside);
+            walk_stmt(b, out, inside);
+        }
+        Stmt::While(e, b) => {
+            walk_expr(e, out, inside);
+            walk_stmt(b, out, inside);
+        }
+        Stmt::DoWhile(b, e) => {
+            walk_stmt(b, out, inside);
+            walk_expr(e, out, inside);
+        }
+        Stmt::Try {
+            block,
+            param,
+            handler,
+            finalizer,
+        } => {
+            walk_stmts(block, out, inside);
+            if let Some(p) = param {
+                walk_pattern(p, out, inside);
+            }
+            if let Some(h) = handler {
+                walk_stmts(h, out, inside);
+            }
+            if let Some(f) = finalizer {
+                walk_stmts(f, out, inside);
+            }
+        }
+        Stmt::Switch(e, cases) => {
+            walk_expr(e, out, inside);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    walk_expr(t, out, inside);
+                }
+                walk_stmts(&c.body, out, inside);
+            }
+        }
+        Stmt::Labeled(_, b) => walk_stmt(b, out, inside),
+    }
+}
+
+fn walk_decls(decls: &[Declarator], out: &mut BTreeSet<String>, inside: bool) {
+    for d in decls {
+        walk_pattern(&d.target, out, inside);
+        if let Some(i) = &d.init {
+            walk_expr(i, out, inside);
+        }
+    }
+}
+
+fn walk_pattern(p: &Pattern, out: &mut BTreeSet<String>, inside: bool) {
+    match p {
+        Pattern::Identifier(n) => {
+            if inside {
+                out.insert(n.clone());
+            }
+        }
+        Pattern::Array { elements, rest } => {
+            for e in elements.iter().flatten() {
+                walk_pattern(e, out, inside);
+            }
+            if let Some(r) = rest {
+                walk_pattern(r, out, inside);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (k, v) in props {
+                walk_key(k, out, inside);
+                walk_pattern(v, out, inside);
+            }
+            if let Some(r) = rest {
+                walk_pattern(r, out, inside);
+            }
+        }
+        Pattern::Default(t, d) => {
+            walk_pattern(t, out, inside);
+            walk_expr(d, out, inside);
+        }
+        Pattern::Expr(e) => walk_expr(e, out, inside),
+    }
+}
+
+fn walk_key(k: &PropKey, out: &mut BTreeSet<String>, inside: bool) {
+    if let PropKey::Computed(e) = k {
+        walk_expr(e, out, inside);
+    }
+}
+
+fn walk_function(f: &Function, out: &mut BTreeSet<String>) {
+    for p in &f.params {
+        walk_pattern(p, out, true);
+    }
+    if let Some(r) = &f.rest {
+        walk_pattern(r, out, true);
+    }
+    walk_stmts(&f.body, out, true);
+}
+
+fn walk_class(c: &Class, out: &mut BTreeSet<String>) {
+    if let Some(s) = &c.superclass {
+        walk_expr(s, out, true);
+    }
+    for m in &c.members {
+        walk_key(&m.key, out, true);
+        if let Some(v) = &m.value {
+            walk_expr(v, out, true);
+        }
+    }
+}
+
+fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
+    match e {
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super => {}
+        Expr::Ident(n) => {
+            if inside {
+                out.insert(n.clone());
+            }
+        }
+        Expr::Array(items) => {
+            for i in items.iter().flatten() {
+                walk_expr(i, out, inside);
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                walk_key(&p.key, out, inside);
+                walk_expr(&p.value, out, inside);
+            }
+        }
+        Expr::Function(f) => walk_function(f, out),
+        Expr::Class(c) => walk_class(c, out),
+        Expr::Spread(a) | Expr::Unary(_, a) => walk_expr(a, out, inside),
+        Expr::Update { arg, .. } => walk_expr(arg, out, inside),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            walk_expr(a, out, inside);
+            walk_expr(b, out, inside);
+        }
+        Expr::Assign(_, t, v) => {
+            walk_pattern(t, out, inside);
+            walk_expr(v, out, inside);
+        }
+        Expr::Conditional(a, b, c) => {
+            walk_expr(a, out, inside);
+            walk_expr(b, out, inside);
+            walk_expr(c, out, inside);
+        }
+        Expr::Call { callee, args, .. } => {
+            walk_expr(callee, out, inside);
+            for a in args {
+                walk_expr(a, out, inside);
+            }
+        }
+        Expr::New(c, args) => {
+            walk_expr(c, out, inside);
+            for a in args {
+                walk_expr(a, out, inside);
+            }
+        }
+        Expr::Member { object, prop, .. } => {
+            walk_expr(object, out, inside);
+            if let MemberProp::Computed(p) = prop {
+                walk_expr(p, out, inside);
+            }
+        }
+        Expr::Sequence(list) => {
+            for i in list {
+                walk_expr(i, out, inside);
+            }
+        }
+    }
 }
 
 /// Collects the names declared with `var`, which are hoisted to the top.
@@ -155,6 +438,7 @@ fn writes_late(e: &Expr) -> bool {
             | Expr::Bool(_)
             | Expr::Null
             | Expr::Ident(_)
+            | Expr::This
             | Expr::Binary(..)
             | Expr::Unary(..)
     )
@@ -186,38 +470,57 @@ fn bin_op(op: &str) -> Option<BinOp> {
     })
 }
 
+/// `f64::fract` and friends need a math library, so integrality is tested by hand.
+fn is_integral(n: f64) -> bool {
+    n.is_finite() && crate::number::trunc(n) == n
+}
+
 impl Compiler {
-    fn emit(&mut self, op: Op) -> usize {
-        self.code.push(op);
-        self.code.len() - 1
+    fn f(&mut self) -> &mut FnState {
+        self.fns.last_mut().expect("function state")
     }
 
-    fn here(&self) -> u32 {
-        self.code.len() as u32
+    fn emit(&mut self, op: Op) -> usize {
+        let f = self.f();
+        f.code.push(op);
+        f.code.len() - 1
+    }
+
+    fn here(&mut self) -> u32 {
+        self.f().code.len() as u32
     }
 
     fn patch(&mut self, at: usize, target: u32) {
-        self.code[at] = match self.code[at] {
+        let f = self.f();
+        f.code[at] = match f.code[at] {
             Op::Jump(_) => Op::Jump(target),
             Op::JumpIfFalse(r, _) => Op::JumpIfFalse(r, target),
             Op::JumpIfTrue(r, _) => Op::JumpIfTrue(r, target),
             Op::JumpIfNotNullish(r, _) => Op::JumpIfNotNullish(r, target),
+            Op::JumpIfNotUndefined(r, _) => Op::JumpIfNotUndefined(r, target),
             other => other,
         };
     }
 
+    fn patch_here(&mut self, at: usize) {
+        let here = self.here();
+        self.patch(at, here);
+    }
+
     fn alloc(&mut self) -> CResult<Reg> {
-        if self.next_reg > u16::MAX as u32 {
+        let f = self.f();
+        if f.next_reg > u16::MAX as u32 {
             return fail("too many registers");
         }
-        let reg = self.next_reg as Reg;
-        self.next_reg += 1;
-        self.max_reg = self.max_reg.max(self.next_reg);
+        let reg = f.next_reg as Reg;
+        f.next_reg += 1;
+        f.max_reg = f.max_reg.max(f.next_reg);
         Ok(reg)
     }
 
     fn constant(&mut self, c: Constant) -> u32 {
-        let existing = self.constants.iter().position(|k| match (k, &c) {
+        let f = self.f();
+        let existing = f.constants.iter().position(|k| match (k, &c) {
             (Constant::Number(a), Constant::Number(b)) => a.to_bits() == b.to_bits(),
             (Constant::String(a), Constant::String(b)) => a == b,
             _ => false,
@@ -225,65 +528,257 @@ impl Compiler {
         match existing {
             Some(i) => i as u32,
             None => {
-                self.constants.push(c);
-                (self.constants.len() - 1) as u32
+                f.constants.push(c);
+                (f.constants.len() - 1) as u32
             }
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<(Reg, bool)> {
-        self.scopes
-            .iter()
-            .rev()
-            .flat_map(|s| s.vars.iter().rev())
-            .find(|v| v.name == name)
-            .map(|v| (v.reg, v.is_const))
+    // Names and bindings
+
+    fn is_captured(&mut self, name: &str) -> bool {
+        self.f().captured.contains(name)
     }
 
-    fn declare_lexical(&mut self, name: &str, reg: Reg, is_const: bool) -> CResult<()> {
-        let scope = self.scopes.last_mut().unwrap();
-        if scope.vars.iter().any(|v| v.name == name) {
+    /// Declares a variable in the current scope, boxing it when needed.
+    /// The value must already be in `reg` when `wrap` is true.
+    fn declare(&mut self, name: &str, reg: Reg, is_const: bool, wrap: bool) -> CResult<()> {
+        let boxed = self.is_captured(name);
+        let scope = self.f().scopes.last_mut().expect("scope");
+        if scope.vars.iter().any(|(n, _)| n == name) {
             return fail("identifier already declared");
         }
-        scope.vars.push(Var {
-            name: name.into(),
-            reg,
-            is_const,
-        });
+        scope.vars.push((
+            name.into(),
+            Var {
+                reg,
+                boxed,
+                is_const,
+                pending: false,
+            },
+        ));
+        if boxed && wrap {
+            self.emit(Op::BoxWrap(reg));
+        }
         Ok(())
     }
 
+    /// Overrides the boxed flag of a variable of the outermost scope.
+    fn set_boxed(&mut self, name: &str, boxed: bool) {
+        if let Some((_, v)) = self.f().scopes[0].vars.iter_mut().find(|(n, _)| n == name) {
+            v.boxed = boxed;
+        }
+    }
+
+    fn resolve(&mut self, name: &str) -> CResult<Option<Binding>> {
+        let top = self.fns.len() - 1;
+        self.resolve_at(top, name)
+    }
+
+    fn resolve_at(&mut self, level: usize, name: &str) -> CResult<Option<Binding>> {
+        let f = &self.fns[level];
+        if let Some((_, v)) = f
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.vars.iter().rev())
+            .find(|(n, _)| n == name)
+        {
+            return Ok(Some(Binding::Local(*v)));
+        }
+        if let Some(i) = f.upvalues.iter().position(|(n, _, _)| n == name) {
+            return Ok(Some(Binding::Upvalue {
+                idx: i as u16,
+                is_const: f.upvalues[i].2,
+            }));
+        }
+        if level == 0 {
+            return Ok(None);
+        }
+        let (desc, is_const) = match self.resolve_at(level - 1, name)? {
+            None => return Ok(None),
+            Some(Binding::Local(v)) => {
+                if !v.boxed {
+                    return fail("captured variable is not boxed");
+                }
+                (UpvalueDesc::Local(v.reg), v.is_const)
+            }
+            Some(Binding::Upvalue { idx, is_const }) => (UpvalueDesc::Upvalue(idx), is_const),
+        };
+        let f = &mut self.fns[level];
+        f.upvalues.push((name.into(), desc, is_const));
+        Ok(Some(Binding::Upvalue {
+            idx: (f.upvalues.len() - 1) as u16,
+            is_const,
+        }))
+    }
+
+    fn read_binding(&mut self, b: Binding, dst: Reg) {
+        match b {
+            Binding::Local(v) if !v.boxed => {
+                if v.reg != dst {
+                    self.emit(Op::Move(dst, v.reg));
+                }
+            }
+            Binding::Local(v) => {
+                self.emit(Op::BoxGet(dst, v.reg));
+            }
+            Binding::Upvalue { idx, .. } => {
+                self.emit(Op::GetUpvalue(dst, idx));
+            }
+        }
+    }
+
+    fn write_binding(&mut self, b: Binding, src: Reg) {
+        match b {
+            Binding::Local(v) if !v.boxed => {
+                if v.reg != src {
+                    self.emit(Op::Move(v.reg, src));
+                }
+            }
+            Binding::Local(v) => {
+                self.emit(Op::BoxSet(v.reg, src));
+            }
+            Binding::Upvalue { idx, .. } => {
+                self.emit(Op::SetUpvalue(idx, src));
+            }
+        }
+    }
+
+    /// Resolves an assignment target, rejecting constants and unknown names.
+    fn write_target(&mut self, name: &str) -> CResult<Binding> {
+        match self.resolve(name)? {
+            None => fail("undeclared variable"),
+            Some(b @ Binding::Local(Var { is_const, .. }))
+            | Some(b @ Binding::Upvalue { is_const, .. }) => {
+                if is_const {
+                    fail("assignment to a constant")
+                } else {
+                    Ok(b)
+                }
+            }
+        }
+    }
+
     fn push_scope(&mut self) -> u32 {
-        self.scopes.push(Scope::default());
-        self.next_reg
+        let f = self.f();
+        f.scopes.push(Scope::default());
+        f.next_reg
     }
 
     fn pop_scope(&mut self, mark: u32) {
-        self.scopes.pop();
-        self.next_reg = mark;
+        let f = self.f();
+        f.scopes.pop();
+        f.next_reg = mark;
     }
 
     // Statements
 
+    /// Declares the hoisted `var` names of a function or script body.
+    fn hoist_vars(&mut self, body: &[Stmt]) -> CResult<()> {
+        let mut names = Vec::new();
+        collect_vars(body, &mut names);
+        for name in names {
+            let exists = self.f().scopes[0].vars.iter().any(|(n, _)| *n == name);
+            if !exists {
+                let reg = self.alloc()?;
+                self.declare(&name, reg, false, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles a statement list, creating its function declarations first.
+    fn stmt_list(&mut self, body: &[Stmt]) -> CResult<()> {
+        // Declare let and const names first, so functions compiled below can capture them.
+        for s in body {
+            let Stmt::Var(kind @ (VarKind::Let | VarKind::Const), decls) = s else {
+                continue;
+            };
+            for d in decls {
+                if let Pattern::Identifier(name) = &d.target {
+                    let reg = self.alloc()?;
+                    self.declare(name, reg, *kind == VarKind::Const, true)?;
+                    if let Some((_, v)) =
+                        self.f().scopes.last_mut().and_then(|sc| sc.vars.last_mut())
+                    {
+                        v.pending = true;
+                    }
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        for s in body {
+            let Stmt::Function(func) = s else { continue };
+            let Some(name) = &func.name else {
+                return fail("function name expected");
+            };
+            let existing = self
+                .f()
+                .scopes
+                .last()
+                .and_then(|sc| sc.vars.iter().find(|(n, _)| n == name))
+                .map(|(_, v)| *v);
+            let var = match existing {
+                Some(v) => v,
+                None => {
+                    let reg = self.alloc()?;
+                    self.declare(name, reg, false, true)?;
+                    self.f().scopes.last().unwrap().vars.last().unwrap().1
+                }
+            };
+            pending.push((func, var));
+        }
+        for (func, var) in pending {
+            let index = self.function(func, false)?;
+            let mark = self.f().next_reg;
+            let t = self.alloc()?;
+            self.emit(Op::Closure(t, index));
+            self.write_binding(Binding::Local(var), t);
+            self.f().next_reg = mark;
+        }
+        for s in body {
+            if !matches!(s, Stmt::Function(_)) {
+                self.stmt(s)?;
+            }
+        }
+        Ok(())
+    }
+
     fn stmt(&mut self, stmt: &Stmt) -> CResult<()> {
-        let mark = self.next_reg;
+        let mark = self.f().next_reg;
         let result = self.stmt_inner(stmt);
         if !matches!(stmt, Stmt::Var(..)) {
-            self.next_reg = mark;
+            self.f().next_reg = mark;
         }
         result
     }
 
     fn stmt_inner(&mut self, stmt: &Stmt) -> CResult<()> {
         match stmt {
-            Stmt::Empty => Ok(()),
+            Stmt::Empty | Stmt::Function(_) => Ok(()),
             Stmt::Expr(e) => self.expr_to(e, 0),
             Stmt::Var(kind, decls) => self.var_decl(*kind, decls),
             Stmt::Block(body) => {
                 let mark = self.push_scope();
-                let result = body.iter().try_for_each(|s| self.stmt(s));
+                let result = self.stmt_list(body);
                 self.pop_scope(mark);
                 result
+            }
+            Stmt::Return(value) => {
+                if self.f().is_script {
+                    return fail("return outside of a function");
+                }
+                match value {
+                    Some(e) => {
+                        let r = self.expr(e)?;
+                        self.emit(Op::Return(r));
+                    }
+                    None => {
+                        self.emit(Op::ReturnUndefined);
+                    }
+                }
+                Ok(())
             }
             Stmt::If(test, cons, alt) => {
                 let to_else = self.jump_if_false(test)?;
@@ -291,16 +786,11 @@ impl Compiler {
                 match alt {
                     Some(alt) => {
                         let to_end = self.emit(Op::Jump(0));
-                        let here = self.here();
-                        self.patch(to_else, here);
+                        self.patch_here(to_else);
                         self.stmt(alt)?;
-                        let here = self.here();
-                        self.patch(to_end, here);
+                        self.patch_here(to_end);
                     }
-                    None => {
-                        let here = self.here();
-                        self.patch(to_else, here);
-                    }
+                    None => self.patch_here(to_else),
                 }
                 Ok(())
             }
@@ -336,7 +826,7 @@ impl Compiler {
                 let at = self.emit(Op::Jump(0));
                 match self.find_ctx(label.as_deref(), false) {
                     Some(i) => {
-                        self.loops[i].breaks.push(at);
+                        self.f().loops[i].breaks.push(at);
                         Ok(())
                     }
                     None => fail("break outside of a loop or label"),
@@ -346,14 +836,14 @@ impl Compiler {
                 let at = self.emit(Op::Jump(0));
                 match self.find_ctx(label.as_deref(), true) {
                     Some(i) => {
-                        self.loops[i].continues.push(at);
+                        self.f().loops[i].continues.push(at);
                         Ok(())
                     }
                     None => fail("continue outside of a loop"),
                 }
             }
             Stmt::Labeled(label, body) => {
-                self.pending_labels.push(label.clone());
+                self.f().pending_labels.push(label.clone());
                 if matches!(
                     **body,
                     Stmt::While(..)
@@ -377,8 +867,9 @@ impl Compiler {
     }
 
     fn begin_loop(&mut self, is_loop: bool) {
-        let labels = core::mem::take(&mut self.pending_labels);
-        self.loops.push(LoopCtx {
+        let f = self.f();
+        let labels = core::mem::take(&mut f.pending_labels);
+        f.loops.push(LoopCtx {
             labels,
             is_loop,
             breaks: Vec::new(),
@@ -387,7 +878,7 @@ impl Compiler {
     }
 
     fn end_loop(&mut self, continue_target: u32, break_target: u32) {
-        let ctx = self.loops.pop().expect("loop context");
+        let ctx = self.f().loops.pop().expect("loop context");
         for at in ctx.breaks {
             self.patch(at, break_target);
         }
@@ -396,17 +887,17 @@ impl Compiler {
         }
     }
 
-    fn find_ctx(&self, label: Option<&str>, need_loop: bool) -> Option<usize> {
-        self.loops.iter().rposition(|ctx| match label {
+    fn find_ctx(&mut self, label: Option<&str>, need_loop: bool) -> Option<usize> {
+        self.f().loops.iter().rposition(|ctx| match label {
             Some(l) => ctx.labels.iter().any(|x| x == l) && (!need_loop || ctx.is_loop),
             None => ctx.is_loop,
         })
     }
 
     fn jump_if_false(&mut self, test: &Expr) -> CResult<usize> {
-        let mark = self.next_reg;
+        let mark = self.f().next_reg;
         let t = self.expr(test)?;
-        self.next_reg = mark;
+        self.f().next_reg = mark;
         Ok(self.emit(Op::JumpIfFalse(t, 0)))
     }
 
@@ -418,43 +909,68 @@ impl Compiler {
         body: &Stmt,
     ) -> CResult<()> {
         let outer = self.push_scope();
-        let labels = core::mem::take(&mut self.pending_labels);
-        let result = (|| {
-            match init {
-                Some(ForInit::Var(kind, decls)) => self.var_decl(*kind, decls)?,
-                Some(ForInit::Expr(e)) => {
-                    let mark = self.next_reg;
-                    let t = self.alloc()?;
-                    self.expr_to(e, t)?;
-                    self.next_reg = mark;
-                }
-                None => {}
-            }
-            self.pending_labels = labels;
-            self.begin_loop(true);
-            let start = self.here();
-            let exit = match test {
-                Some(t) => Some(self.jump_if_false(t)?),
-                None => None,
-            };
-            self.stmt(body)?;
-            let cont = self.here();
-            if let Some(u) = update {
-                let mark = self.next_reg;
-                let t = self.alloc()?;
-                self.expr_to(u, t)?;
-                self.next_reg = mark;
-            }
-            self.emit(Op::Jump(start));
-            let end = self.here();
-            if let Some(exit) = exit {
-                self.patch(exit, end);
-            }
-            self.end_loop(cont, end);
-            Ok(())
-        })();
+        let labels = core::mem::take(&mut self.f().pending_labels);
+        let result = self.for_loop_inner(init, test, update, body, labels);
         self.pop_scope(outer);
         result
+    }
+
+    fn for_loop_inner(
+        &mut self,
+        init: &Option<ForInit>,
+        test: &Option<Expr>,
+        update: &Option<Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> CResult<()> {
+        match init {
+            Some(ForInit::Var(kind, decls)) => self.var_decl(*kind, decls)?,
+            Some(ForInit::Expr(e)) => {
+                let mark = self.f().next_reg;
+                let t = self.alloc()?;
+                self.expr_to(e, t)?;
+                self.f().next_reg = mark;
+            }
+            None => {}
+        }
+        // Boxed loop variables get a fresh box on every iteration, so closures keep their own copy.
+        let per_iteration: Vec<Reg> = self
+            .f()
+            .scopes
+            .last()
+            .map(|s| {
+                s.vars
+                    .iter()
+                    .filter(|(_, v)| v.boxed && !v.is_const)
+                    .map(|(_, v)| v.reg)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.f().pending_labels = labels;
+        self.begin_loop(true);
+        let start = self.here();
+        let exit = match test {
+            Some(t) => Some(self.jump_if_false(t)?),
+            None => None,
+        };
+        self.stmt(body)?;
+        let cont = self.here();
+        for reg in per_iteration {
+            self.emit(Op::RefreshBox(reg));
+        }
+        if let Some(u) = update {
+            let mark = self.f().next_reg;
+            let t = self.alloc()?;
+            self.expr_to(u, t)?;
+            self.f().next_reg = mark;
+        }
+        self.emit(Op::Jump(start));
+        let end = self.here();
+        if let Some(exit) = exit {
+            self.patch(exit, end);
+        }
+        self.end_loop(cont, end);
+        Ok(())
     }
 
     fn var_decl(&mut self, kind: VarKind, decls: &[Declarator]) -> CResult<()> {
@@ -465,29 +981,145 @@ impl Compiler {
             match kind {
                 VarKind::Var => {
                     if let Some(init) = &d.init {
-                        let (reg, _) = self.lookup(name).expect("hoisted var");
-                        let mark = self.next_reg;
-                        self.assign_value(init, reg)?;
-                        self.next_reg = mark;
+                        let Some(binding) = self.resolve(name)? else {
+                            return fail("undeclared variable");
+                        };
+                        let mark = self.f().next_reg;
+                        let t = self.alloc()?;
+                        self.expr_to(init, t)?;
+                        self.write_binding(binding, t);
+                        self.f().next_reg = mark;
                     }
                 }
                 VarKind::Let | VarKind::Const => {
                     if kind == VarKind::Const && d.init.is_none() {
                         return fail("const needs an initializer");
                     }
+                    let ahead = self
+                        .f()
+                        .scopes
+                        .last_mut()
+                        .and_then(|sc| {
+                            sc.vars
+                                .iter_mut()
+                                .rev()
+                                .find(|(n, v)| n == name && v.pending)
+                        })
+                        .map(|(_, v)| {
+                            v.pending = false;
+                            *v
+                        });
+                    if let Some(var) = ahead {
+                        let mark = self.f().next_reg;
+                        match (&d.init, var.boxed) {
+                            (Some(init), false) => self.expr_to(init, var.reg)?,
+                            (init, _) => {
+                                let t = self.alloc()?;
+                                match init {
+                                    Some(init) => self.expr_to(init, t)?,
+                                    None => {
+                                        self.emit(Op::LoadUndefined(t));
+                                    }
+                                }
+                                self.write_binding(Binding::Local(var), t);
+                            }
+                        }
+                        self.f().next_reg = mark;
+                        continue;
+                    }
                     let reg = self.alloc()?;
-                    let mark = self.next_reg;
+                    let mark = self.f().next_reg;
                     match &d.init {
                         Some(init) => self.expr_to(init, reg)?,
                         None => {
                             self.emit(Op::LoadUndefined(reg));
                         }
                     }
-                    self.next_reg = mark;
-                    self.declare_lexical(name, reg, kind == VarKind::Const)?;
+                    self.f().next_reg = mark;
+                    self.declare(name, reg, kind == VarKind::Const, true)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    // Functions
+
+    /// Compiles a function and returns its index in the current function table.
+    fn function(&mut self, func: &Function, is_expression: bool) -> CResult<u32> {
+        let mut param_patterns: Vec<&Pattern> = func.params.iter().collect();
+        if let Some(r) = &func.rest {
+            param_patterns.push(r);
+        }
+        let captured = captured_names(&func.body, &param_patterns);
+        self.fns.push(FnState::new(
+            false,
+            func.is_arrow,
+            func.name.clone(),
+            captured,
+        ));
+        let result = self.function_body(func, is_expression);
+        let state = self.fns.pop().expect("function state");
+        result?;
+        let chunk = state.finish(func.params.len() as u16, func.rest.is_some());
+        let parent = self.f();
+        parent.functions.push(chunk);
+        Ok((parent.functions.len() - 1) as u32)
+    }
+
+    fn function_body(&mut self, func: &Function, is_expression: bool) -> CResult<()> {
+        // Parameters occupy the registers right after `this`.
+        let mut params: Vec<(String, Reg)> = Vec::new();
+        for p in &func.params {
+            let name = match p {
+                Pattern::Identifier(n) => n,
+                Pattern::Default(t, _) => match &**t {
+                    Pattern::Identifier(n) => n,
+                    _ => return unsupported(),
+                },
+                _ => return unsupported(),
+            };
+            let reg = self.alloc()?;
+            self.declare(name, reg, false, false)?;
+            self.set_boxed(name, false);
+            params.push((name.clone(), reg));
+        }
+        if let Some(rest) = &func.rest {
+            let Pattern::Identifier(name) = rest else {
+                return unsupported();
+            };
+            let reg = self.alloc()?;
+            self.declare(name, reg, false, false)?;
+            self.set_boxed(name, false);
+            params.push((name.clone(), reg));
+        }
+        for (p, (_, reg)) in func.params.iter().zip(&params) {
+            if let Pattern::Default(_, default) = p {
+                let skip = self.emit(Op::JumpIfNotUndefined(*reg, 0));
+                let mark = self.f().next_reg;
+                let t = self.alloc()?;
+                self.expr_to(default, t)?;
+                self.emit(Op::Move(*reg, t));
+                self.f().next_reg = mark;
+                self.patch_here(skip);
+            }
+        }
+        for (name, reg) in &params {
+            if self.is_captured(name) {
+                self.emit(Op::BoxWrap(*reg));
+                self.set_boxed(name, true);
+            }
+        }
+        if let (true, Some(name)) = (is_expression && !func.is_arrow, &func.name) {
+            if !params.iter().any(|(n, _)| n == name) {
+                let reg = self.alloc()?;
+                self.emit(Op::LoadCallee(reg));
+                self.declare(name, reg, false, true)?;
+            }
+        }
+        self.hoist_vars(&func.body)?;
+        self.stmt_list(&func.body)?;
+        self.emit(Op::ReturnUndefined);
         Ok(())
     }
 
@@ -498,9 +1130,11 @@ impl Compiler {
         if writes_late(value) {
             self.expr_to(value, target)
         } else {
+            let mark = self.f().next_reg;
             let t = self.alloc()?;
             self.expr_to(value, t)?;
             self.emit(Op::Move(target, t));
+            self.f().next_reg = mark;
             Ok(())
         }
     }
@@ -508,8 +1142,10 @@ impl Compiler {
     /// Evaluates into some register, reusing a variable's register when possible.
     fn expr(&mut self, e: &Expr) -> CResult<Reg> {
         if let Expr::Ident(name) = e {
-            if let Some((reg, _)) = self.lookup(name) {
-                return Ok(reg);
+            if let Some(Binding::Local(v)) = self.resolve(name)? {
+                if !v.boxed {
+                    return Ok(v.reg);
+                }
             }
         }
         let t = self.alloc()?;
@@ -518,7 +1154,7 @@ impl Compiler {
     }
 
     fn load_number(&mut self, dst: Reg, n: f64) {
-        if n.fract_is_zero()
+        if is_integral(n)
             && n >= i32::MIN as f64
             && n <= i32::MAX as f64
             && !(n == 0.0 && n.is_sign_negative())
@@ -531,9 +1167,9 @@ impl Compiler {
     }
 
     fn expr_to(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
-        let mark = self.next_reg;
+        let mark = self.f().next_reg;
         let result = self.expr_to_inner(e, dst);
-        self.next_reg = mark;
+        self.f().next_reg = mark;
         result
     }
 
@@ -550,12 +1186,15 @@ impl Compiler {
             Expr::Null => {
                 self.emit(Op::LoadNull(dst));
             }
-            Expr::Ident(name) => match self.lookup(name) {
-                Some((reg, _)) => {
-                    if reg != dst {
-                        self.emit(Op::Move(dst, reg));
-                    }
+            Expr::This => {
+                if self.f().is_script {
+                    self.emit(Op::LoadUndefined(dst));
+                } else if dst != 0 {
+                    self.emit(Op::Move(dst, 0));
                 }
+            }
+            Expr::Ident(name) => match self.resolve(name)? {
+                Some(b) => self.read_binding(b, dst),
                 None => match name.as_str() {
                     "undefined" => {
                         self.emit(Op::LoadUndefined(dst));
@@ -565,6 +1204,15 @@ impl Compiler {
                     _ => return fail("undeclared variable"),
                 },
             },
+            Expr::Function(func) => {
+                let index = self.function(func, true)?;
+                self.emit(Op::Closure(dst, index));
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => self.call(callee, args, *optional, dst)?,
             Expr::Unary(op, arg) => self.unary(op, arg, dst)?,
             Expr::Update { op, prefix, arg } => self.update(op, *prefix, arg, dst)?,
             Expr::Binary(op, left, right) => {
@@ -583,18 +1231,15 @@ impl Compiler {
                     _ => self.emit(Op::JumpIfNotNullish(dst, 0)),
                 };
                 self.expr_to(right, dst)?;
-                let here = self.here();
-                self.patch(skip, here);
+                self.patch_here(skip);
             }
             Expr::Conditional(test, cons, alt) => {
                 let to_else = self.jump_if_false(test)?;
                 self.expr_to(cons, dst)?;
                 let to_end = self.emit(Op::Jump(0));
-                let here = self.here();
-                self.patch(to_else, here);
+                self.patch_here(to_else);
                 self.expr_to(alt, dst)?;
-                let here = self.here();
-                self.patch(to_end, here);
+                self.patch_here(to_end);
             }
             Expr::Assign(op, target, value) => self.assign(op, target, value, dst)?,
             Expr::Sequence(list) => {
@@ -606,6 +1251,35 @@ impl Compiler {
                 self.expr_to(last, dst)?;
             }
             _ => return unsupported(),
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, callee: &Expr, args: &[Expr], optional: bool, dst: Reg) -> CResult<()> {
+        if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+            return unsupported();
+        }
+        let first = self.alloc()?;
+        self.expr_to(callee, first)?;
+        let mut short = None;
+        if optional {
+            let to_call = self.emit(Op::JumpIfNotNullish(first, 0));
+            self.emit(Op::LoadUndefined(dst));
+            short = Some(self.emit(Op::Jump(0)));
+            self.patch_here(to_call);
+        }
+        let this = self.alloc()?;
+        self.emit(Op::LoadUndefined(this));
+        for a in args {
+            let r = self.alloc()?;
+            self.expr_to(a, r)?;
+        }
+        if args.len() > u16::MAX as usize {
+            return fail("too many arguments");
+        }
+        self.emit(Op::Call(dst, first, args.len() as u16));
+        if let Some(short) = short {
+            self.patch_here(short);
         }
         Ok(())
     }
@@ -630,7 +1304,7 @@ impl Compiler {
             "~" => UnOp::BitNot,
             "typeof" => {
                 if let Expr::Ident(name) = arg {
-                    if self.lookup(name).is_none()
+                    if self.resolve(name)?.is_none()
                         && !matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
                     {
                         let k = self.constant(Constant::String("undefined".into()));
@@ -653,34 +1327,41 @@ impl Compiler {
         Ok(())
     }
 
-    fn local_target(&self, e: &Expr) -> CResult<Reg> {
-        let Expr::Ident(name) = e else {
+    fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Reg) -> CResult<()> {
+        let Expr::Ident(name) = arg else {
             return unsupported();
         };
-        match self.lookup(name) {
-            Some((_, true)) => fail("assignment to a constant"),
-            Some((reg, false)) => Ok(reg),
-            None => fail("undeclared variable"),
-        }
-    }
-
-    fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Reg) -> CResult<()> {
-        let var = self.local_target(arg)?;
+        let binding = self.write_target(name)?;
         let bop = if op == "++" { BinOp::Add } else { BinOp::Sub };
         let one = self.alloc()?;
         self.emit(Op::LoadInt(one, 1));
-        if prefix {
-            self.emit(Op::Unary(UnOp::ToNumber, var, var));
-            self.emit(Op::Binary(bop, var, var, one));
-            if dst != var {
-                self.emit(Op::Move(dst, var));
+        if let Binding::Local(Var {
+            reg: var,
+            boxed: false,
+            ..
+        }) = binding
+        {
+            if prefix {
+                self.emit(Op::Unary(UnOp::ToNumber, var, var));
+                self.emit(Op::Binary(bop, var, var, one));
+                if dst != var {
+                    self.emit(Op::Move(dst, var));
+                }
+            } else {
+                let old = self.alloc()?;
+                self.emit(Op::Unary(UnOp::ToNumber, old, var));
+                self.emit(Op::Binary(bop, var, old, one));
+                self.emit(Op::Move(dst, old));
             }
-        } else {
-            let old = self.alloc()?;
-            self.emit(Op::Unary(UnOp::ToNumber, old, var));
-            self.emit(Op::Binary(bop, var, old, one));
-            self.emit(Op::Move(dst, old));
+            return Ok(());
         }
+        let old = self.alloc()?;
+        self.read_binding(binding, old);
+        self.emit(Op::Unary(UnOp::ToNumber, old, old));
+        let new = self.alloc()?;
+        self.emit(Op::Binary(bop, new, old, one));
+        self.write_binding(binding, new);
+        self.emit(Op::Move(dst, if prefix { new } else { old }));
         Ok(())
     }
 
@@ -688,7 +1369,15 @@ impl Compiler {
         let Pattern::Identifier(name) = target else {
             return unsupported();
         };
-        let var = self.local_target(&Expr::Ident(name.clone()))?;
+        let binding = self.write_target(name)?;
+        let Binding::Local(Var {
+            reg: var,
+            boxed: false,
+            ..
+        }) = binding
+        else {
+            return self.assign_indirect(op, binding, value, dst);
+        };
         match op {
             "=" => self.assign_value(value, var)?,
             "&&=" | "||=" | "??=" => {
@@ -698,8 +1387,7 @@ impl Compiler {
                     _ => self.emit(Op::JumpIfNotNullish(var, 0)),
                 };
                 self.assign_value(value, var)?;
-                let here = self.here();
-                self.patch(skip, here);
+                self.patch_here(skip);
             }
             _ => {
                 let Some(bop) = bin_op(&op[..op.len() - 1]) else {
@@ -721,15 +1409,43 @@ impl Compiler {
         }
         Ok(())
     }
-}
 
-/// `f64::fract` and friends need a math library, so integrality is tested by hand.
-trait IsIntegral {
-    fn fract_is_zero(self) -> bool;
-}
-
-impl IsIntegral for f64 {
-    fn fract_is_zero(self) -> bool {
-        self.is_finite() && crate::number::trunc(self) == self
+    /// Assignment to a boxed variable or an upvalue, always through a temporary.
+    fn assign_indirect(
+        &mut self,
+        op: &str,
+        binding: Binding,
+        value: &Expr,
+        dst: Reg,
+    ) -> CResult<()> {
+        let t = self.alloc()?;
+        match op {
+            "=" => {
+                self.expr_to(value, t)?;
+                self.write_binding(binding, t);
+            }
+            "&&=" | "||=" | "??=" => {
+                self.read_binding(binding, t);
+                let skip = match op {
+                    "&&=" => self.emit(Op::JumpIfFalse(t, 0)),
+                    "||=" => self.emit(Op::JumpIfTrue(t, 0)),
+                    _ => self.emit(Op::JumpIfNotNullish(t, 0)),
+                };
+                self.expr_to(value, t)?;
+                self.write_binding(binding, t);
+                self.patch_here(skip);
+            }
+            _ => {
+                let Some(bop) = bin_op(&op[..op.len() - 1]) else {
+                    return unsupported();
+                };
+                self.read_binding(binding, t);
+                let r = self.expr(value)?;
+                self.emit(Op::Binary(bop, t, t, r));
+                self.write_binding(binding, t);
+            }
+        }
+        self.emit(Op::Move(dst, t));
+        Ok(())
     }
 }
