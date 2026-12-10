@@ -136,20 +136,24 @@ pub(super) fn install(vm: &mut Vm) {
     });
     vm.define_native(np, "toLocaleString", number_to_string);
 
-    let boolean_ctor = vm.define_native(global, "Boolean", |vm, _, a| {
-        Ok(Value::bool(vm.to_boolean(arg(a, 0))))
+    let boolean_ctor = vm.define_native(global, "Boolean", |vm, this, a| {
+        let b = Value::bool(vm.to_boolean(arg(a, 0)));
+        let proto = vm.realm.boolean_prototype;
+        Ok(vm.wrap_new(this, b, proto).unwrap_or(b))
     });
     let bp = vm.realm.boolean_prototype;
     vm.define_value(boolean_ctor, "prototype", Value::object(bp));
     vm.define_value(bp, "constructor", Value::object(boolean_ctor));
     vm.define_native(bp, "toString", |vm, this, _| {
-        let b = this
+        let b = vm
+            .unwrap_primitive(this)
             .as_bool()
             .ok_or(RuntimeError::Type("receiver is not a boolean"))?;
         Ok(vm.heap.alloc_string(if b { "true" } else { "false" }))
     });
-    vm.define_native(bp, "valueOf", |_, this, _| {
-        this.as_bool()
+    vm.define_native(bp, "valueOf", |vm, this, _| {
+        vm.unwrap_primitive(this)
+            .as_bool()
             .map(Value::bool)
             .ok_or(RuntimeError::Type("receiver is not a boolean"))
     });
@@ -208,15 +212,18 @@ fn math_random(vm: &mut Vm, _this: Value, _args: &[Value]) -> RResult<Value> {
     Ok(Value::number(bits as f64 / 9007199254740992.0))
 }
 
-fn number_function(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    match args.first() {
-        None => Ok(Value::int(0)),
-        Some(v) => Ok(Value::number(vm.to_number(*v)?)),
-    }
+fn number_function(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let n = match args.first() {
+        None => Value::int(0),
+        Some(v) => Value::number(vm.to_number(*v)?),
+    };
+    let proto = vm.realm.number_prototype;
+    Ok(vm.wrap_new(this, n, proto).unwrap_or(n))
 }
 
-fn this_number(_vm: &mut Vm, this: Value) -> RResult<f64> {
-    this.as_number()
+fn this_number(vm: &mut Vm, this: Value) -> RResult<f64> {
+    vm.unwrap_primitive(this)
+        .as_number()
         .ok_or(RuntimeError::Type("receiver is not a number"))
 }
 

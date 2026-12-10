@@ -1,7 +1,7 @@
 //! Map, Set, WeakMap and WeakSet, and the iterators over them.
 
 use super::*;
-use crate::heap::{CollectionData, CollectionIter, MapKey};
+use crate::heap::{CollectionData, CollectionIter, ListIter, MapKey};
 
 pub(super) fn install(vm: &mut Vm) {
     let global = vm.realm.global;
@@ -9,7 +9,7 @@ pub(super) fn install(vm: &mut Vm) {
 
     // The iterator prototype is shared by the Map and Set iterators. It is
     // reachable through the natives that create iterators, which carry it.
-    let iter_proto = vm.heap.alloc_object(Some(op));
+    let iter_proto = vm.realm.iterator_prototype;
     vm.define_native(iter_proto, "next", iterator_next);
     let self_fn = vm.native_with_data(
         "[Symbol.iterator]",
@@ -29,10 +29,9 @@ pub(super) fn install(vm: &mut Vm) {
     vm.define_native(map_proto, "clear", collection_clear);
     vm.define_native(map_proto, "forEach", collection_for_each);
     define_size(vm, map_proto);
-    let keys = vm.define_native(map_proto, "keys", |vm, t, _| make_iterator(vm, t, 0));
-    let values = vm.define_native(map_proto, "values", |vm, t, _| make_iterator(vm, t, 1));
+    vm.define_native(map_proto, "keys", |vm, t, _| make_iterator(vm, t, 0));
+    vm.define_native(map_proto, "values", |vm, t, _| make_iterator(vm, t, 1));
     let entries = vm.define_native(map_proto, "entries", |vm, t, _| make_iterator(vm, t, 2));
-    carry(vm, [keys, values, entries], iter_proto);
     define_symbol_method(vm, map_proto, Value::object(entries));
 
     // Set
@@ -46,8 +45,7 @@ pub(super) fn install(vm: &mut Vm) {
     vm.define_native(set_proto, "forEach", collection_for_each);
     define_size(vm, set_proto);
     let values = vm.define_native(set_proto, "values", |vm, t, _| make_iterator(vm, t, 0));
-    let entries = vm.define_native(set_proto, "entries", |vm, t, _| make_iterator(vm, t, 2));
-    carry(vm, [values, entries], iter_proto);
+    vm.define_native(set_proto, "entries", |vm, t, _| make_iterator(vm, t, 2));
     let keys = vm.heap.key("keys");
     vm.heap.define(
         set_proto,
@@ -58,6 +56,31 @@ pub(super) fn install(vm: &mut Vm) {
         },
     );
     define_symbol_method(vm, set_proto, Value::object(values));
+
+    // Arrays and strings
+    let ap = vm.realm.array_prototype;
+    let name = vm.heap.intern("values");
+    if let Some(Property::Data { value, .. }) =
+        vm.heap.lookup(ap, PropertyKey::String(name)).copied()
+    {
+        define_symbol_method(vm, ap, value);
+    }
+    let string_iter = vm.native_with_data(
+        "[Symbol.iterator]",
+        |vm, this, _| {
+            if this.is_undefined() || this.is_null() {
+                return Err(RuntimeError::Type(
+                    "string method called on null or undefined",
+                ));
+            }
+            let units = vm.string_of(this)?;
+            let text = vm.heap.alloc_string_utf16(units);
+            Ok(make_list_iterator(vm, text, 1))
+        },
+        [Value::UNDEFINED; 4],
+    );
+    let sp = vm.realm.string_prototype;
+    define_symbol_method(vm, sp, string_iter);
 
     // WeakMap and WeakSet
     let wm_proto = vm.heap.alloc_object(Some(op));
@@ -96,15 +119,6 @@ fn define_size(vm: &mut Vm, proto: Handle) {
     let getter = vm.native_with_data("size", size_getter, [Value::UNDEFINED; 4]);
     let name = vm.heap.intern("size");
     vm.define_accessor(proto, Key::Name(name), getter, false);
-}
-
-/// Hands the iterator prototype to the natives that create iterators.
-fn carry<const N: usize>(vm: &mut Vm, natives: [Handle; N], proto: Handle) {
-    for n in natives {
-        if let ObjectKind::Native(native) = &mut vm.heap.object_mut(n).kind {
-            native.data[0] = Value::object(proto);
-        }
-    }
 }
 
 fn map_key(vm: &Vm, v: Value) -> MapKey {
@@ -321,7 +335,7 @@ fn collection_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Valu
 
 fn make_iterator(vm: &mut Vm, this: Value, part: u8) -> RResult<Value> {
     let h = strong(vm, this)?;
-    let proto = vm.native_data()[0].as_object();
+    let proto = Some(vm.realm.iterator_prototype);
     let epoch = data(vm, h).epoch;
     let it = vm.heap.alloc_object(proto);
     vm.heap.object_mut(it).kind = ObjectKind::CollectionIter(Box::new(CollectionIter {
@@ -333,7 +347,78 @@ fn make_iterator(vm: &mut Vm, this: Value, part: u8) -> RResult<Value> {
     Ok(Value::object(it))
 }
 
-fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+fn iterator_next(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    if let Some(h) = this.as_object() {
+        if matches!(vm.heap.object(h).kind, ObjectKind::ListIter(_)) {
+            return list_next(vm, h);
+        }
+    }
+    collection_next(vm, this, args)
+}
+
+/// An iterator over the elements of an array or the characters of a string.
+pub(super) fn make_list_iterator(vm: &mut Vm, source: Value, part: u8) -> Value {
+    let it = vm.heap.alloc_object(Some(vm.realm.iterator_prototype));
+    vm.heap.object_mut(it).kind = ObjectKind::ListIter(Box::new(ListIter {
+        source,
+        pos: 0,
+        part,
+    }));
+    Value::object(it)
+}
+
+fn list_next(vm: &mut Vm, it: Handle) -> RResult<Value> {
+    let ObjectKind::ListIter(state) = &vm.heap.object(it).kind else {
+        unreachable!()
+    };
+    let state = **state;
+    let mut next = state.pos;
+    let item = if let Some(h) = state.source.as_string() {
+        let units = vm.heap.string(h);
+        match units.get(state.pos).copied() {
+            None => None,
+            Some(hi) => {
+                let pair = (0xD800..0xDC00).contains(&hi)
+                    && units
+                        .get(state.pos + 1)
+                        .is_some_and(|lo| (0xDC00..0xE000).contains(lo));
+                let end = state.pos + if pair { 2 } else { 1 };
+                let part = units[state.pos..end].to_vec();
+                next = end;
+                Some(vm.heap.alloc_string_utf16(part))
+            }
+        }
+    } else {
+        let value = state
+            .source
+            .as_object()
+            .and_then(|o| match &vm.heap.object(o).kind {
+                ObjectKind::Array(items) => items.get(state.pos).copied(),
+                _ => None,
+            });
+        next = state.pos + 1;
+        value.map(|v| match state.part {
+            0 => Value::number(state.pos as f64),
+            1 => v,
+            _ => {
+                let pair = alloc::vec![Value::number(state.pos as f64), v];
+                Value::object(vm.heap.alloc_array(Some(vm.realm.array_prototype), pair))
+            }
+        })
+    };
+    let Some(value) = item else {
+        if let ObjectKind::ListIter(s) = &mut vm.heap.object_mut(it).kind {
+            s.pos = usize::MAX;
+        }
+        return Ok(vm.iter_result(Value::UNDEFINED, true));
+    };
+    if let ObjectKind::ListIter(s) = &mut vm.heap.object_mut(it).kind {
+        s.pos = next;
+    }
+    Ok(vm.iter_result(value, false))
+}
+
+fn collection_next(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
     let it = this
         .as_object()
         .filter(|h| matches!(vm.heap.object(*h).kind, ObjectKind::CollectionIter(_)))

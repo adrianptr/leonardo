@@ -352,7 +352,7 @@ pub(super) fn string_match(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<
     ))
 }
 
-/// Returns an array of match arrays, which is iterable like the real iterator.
+/// Returns an iterator over the match arrays.
 pub(super) fn string_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (text, units) = subject(vm, this)?;
     let pattern = arg(args, 0);
@@ -370,9 +370,8 @@ pub(super) fn string_match_all(vm: &mut Vm, this: Value, args: &[Value]) -> RRes
         .iter()
         .map(|c| match_array(vm, h, text, &units, c))
         .collect();
-    Ok(Value::object(
-        vm.heap.alloc_array(Some(vm.realm.array_prototype), items),
-    ))
+    let list = Value::object(vm.heap.alloc_array(Some(vm.realm.array_prototype), items));
+    Ok(super::collections::make_list_iterator(vm, list, 1))
 }
 
 pub(super) fn string_search(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {

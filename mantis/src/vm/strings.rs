@@ -72,22 +72,25 @@ pub(super) fn install(vm: &mut Vm) {
     }
 }
 
-fn string_function(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    match args.first() {
-        None => Ok(vm.heap.alloc_string("")),
+fn string_function(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let text = match args.first() {
+        None => vm.heap.alloc_string(""),
         Some(v) if v.kind() == Some(Kind::Symbol) => {
             let text = vm.display(*v);
-            Ok(vm.heap.alloc_string(&text))
+            vm.heap.alloc_string(&text)
         }
         Some(v) => {
             let units = vm.string_of(*v)?;
-            Ok(vm.heap.alloc_string_utf16(units))
+            vm.heap.alloc_string_utf16(units)
         }
-    }
+    };
+    let proto = vm.realm.string_prototype;
+    Ok(vm.wrap_new(this, text, proto).unwrap_or(text))
 }
 
 /// The receiver as a string value and its code units.
 fn this_str(vm: &mut Vm, this: Value) -> RResult<(Value, JsString)> {
+    let this = vm.unwrap_primitive(this);
     if let Some(h) = this.as_string() {
         return Ok((this, vm.heap.string(h).to_vec()));
     }

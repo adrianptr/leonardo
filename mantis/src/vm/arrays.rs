@@ -567,27 +567,18 @@ fn at(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 }
 
 fn keys(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let (_, len) = items_of(vm, this)?;
-    let items = (0..len).map(|i| Value::number(i as f64)).collect();
-    Ok(new_array(vm, items))
+    items_of(vm, this)?;
+    Ok(super::collections::make_list_iterator(vm, this, 0))
 }
 
 fn values(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let (h, _) = items_of(vm, this)?;
-    let items = vm.array_items_mut(h)?.clone();
-    Ok(new_array(vm, items))
+    items_of(vm, this)?;
+    Ok(super::collections::make_list_iterator(vm, this, 1))
 }
 
 fn entries(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let (h, len) = items_of(vm, this)?;
-    with_output(vm, |vm, out| {
-        for i in 0..len {
-            let item = item_at(vm, h, i);
-            let pair = new_array(vm, alloc::vec![Value::number(i as f64), item]);
-            push_out(vm, out, pair)?;
-        }
-        Ok(())
-    })
+    items_of(vm, this)?;
+    Ok(super::collections::make_list_iterator(vm, this, 2))
 }
 
 /// `Array.from(source, mapFn)` for iterables and array-like objects.

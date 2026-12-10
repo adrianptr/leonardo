@@ -131,6 +131,10 @@ pub enum ObjectKind {
     Promise(Box<PromiseData>),
     /// A regular expression.
     RegExp(Box<RegExpData>),
+    /// A Number, String or Boolean object holding its primitive value.
+    Wrapper(Value),
+    /// An iterator over an array or a string.
+    ListIter(Box<ListIter>),
     /// A Date holding its time value in milliseconds.
     Date(f64),
     /// A Map, Set, WeakMap or WeakSet.
@@ -234,6 +238,15 @@ impl CollectionData {
         }
         self.epoch = self.epoch.wrapping_add(1);
     }
+}
+
+/// Iterates an array by index or a string by code point.
+#[derive(Debug, Clone, Copy)]
+pub struct ListIter {
+    pub source: Value,
+    pub pos: usize,
+    /// 0 keys, 1 values, 2 entries.
+    pub part: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -436,6 +449,13 @@ impl Heap {
         char::decode_utf16(self.string(handle).iter().copied())
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect()
+    }
+
+    pub fn symbol_description(&self, symbol: Handle) -> Option<Handle> {
+        match &self.cells[symbol.0 as usize] {
+            Cell::Symbol(d) => *d,
+            _ => None,
+        }
     }
 
     pub fn alloc_symbol(&mut self, description: Option<Handle>) -> Value {
@@ -646,6 +666,8 @@ impl Heap {
                                 }
                             }
                             ObjectKind::CollectionIter(i) => work.push(i.collection),
+                            ObjectKind::Wrapper(v) => work.extend(v.heap_handle()),
+                            ObjectKind::ListIter(i) => work.extend(i.source.heap_handle()),
                             ObjectKind::Native(n) => {
                                 work.extend(n.data.iter().filter_map(|v| v.heap_handle()));
                             }

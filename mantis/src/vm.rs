@@ -26,6 +26,7 @@ mod numbers;
 mod objects;
 mod regexp;
 mod strings;
+mod symbols;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -143,6 +144,9 @@ struct Realm {
     generator_prototype: Handle,
     promise_prototype: Handle,
     regexp_prototype: Handle,
+    /// Shared by the iterators of arrays, strings, maps and sets.
+    iterator_prototype: Handle,
+    symbol_prototype: Handle,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
 }
@@ -221,6 +225,8 @@ pub struct Vm {
     clock: fn() -> f64,
     /// Compiled patterns by source and flags, so loops do not compile again.
     regex_cache: BTreeMap<(JsString, String), Rc<crate::regex::Regex>>,
+    /// Symbols made by `Symbol.for`.
+    symbol_registry: BTreeMap<JsString, Value>,
 }
 
 impl Default for Vm {
@@ -258,6 +264,8 @@ impl Vm {
         let generator_prototype = plain(&mut heap);
         let promise_prototype = plain(&mut heap);
         let regexp_prototype = plain(&mut heap);
+        let iterator_prototype = plain(&mut heap);
+        let symbol_prototype = plain(&mut heap);
         let errors = [
             error_proto,
             heap.alloc_object(Some(error_proto)),
@@ -289,6 +297,8 @@ impl Vm {
             generator_prototype,
             promise_prototype,
             regexp_prototype,
+            iterator_prototype,
+            symbol_prototype,
             errors,
         };
         let mut vm = Vm {
@@ -306,6 +316,7 @@ impl Vm {
             jobs: VecDeque::new(),
             clock: || 0.0,
             regex_cache: BTreeMap::new(),
+            symbol_registry: BTreeMap::new(),
         };
         vm.install_builtins();
         vm
@@ -1336,6 +1347,8 @@ impl Vm {
                 r.generator_prototype,
                 r.promise_prototype,
                 r.regexp_prototype,
+                r.iterator_prototype,
+                r.symbol_prototype,
                 r.global,
             ] {
                 roots.push(Value::object(h));
@@ -1358,6 +1371,39 @@ impl Vm {
             roots.extend(r.errors.map(Value::object));
             self.heap.collect(&roots);
         }
+    }
+
+    // Primitive wrapper objects
+
+    /// The primitive inside a Number, String or Boolean object, other values unchanged.
+    fn unwrap_primitive(&self, v: Value) -> Value {
+        match v.as_object().map(|h| &self.heap.object(h).kind) {
+            Some(ObjectKind::Wrapper(inner)) => *inner,
+            _ => v,
+        }
+    }
+
+    /// Turns the fresh object of `new Number(..)` and friends into a wrapper.
+    fn wrap_new(&mut self, this: Value, primitive: Value, proto: Handle) -> Option<Value> {
+        let h = this.as_object()?;
+        let object = self.heap.object(h);
+        if !matches!(object.kind, ObjectKind::Ordinary) || object.proto != Some(proto) {
+            return None;
+        }
+        self.heap.object_mut(h).kind = ObjectKind::Wrapper(primitive);
+        if let Some(s) = primitive.as_string() {
+            let len = Value::number(self.heap.string(s).len() as f64);
+            let key = self.heap.key("length");
+            self.heap.define(
+                h,
+                key,
+                Property::Data {
+                    value: len,
+                    flags: 0,
+                },
+            );
+        }
+        Some(this)
     }
 
     // Property access
@@ -1432,7 +1478,7 @@ impl Vm {
                 "cannot read properties of null or undefined",
             )),
             Some(Kind::Bool) => self.object_get(self.realm.boolean_prototype, key, obj),
-            Some(Kind::Symbol) => Ok(Value::UNDEFINED),
+            Some(Kind::Symbol) => self.object_get(self.realm.symbol_prototype, key, obj),
             None | Some(Kind::Int) => self.object_get(self.realm.number_prototype, key, obj),
         }
     }
@@ -2224,6 +2270,7 @@ impl Vm {
         self.define_native(promise_ctor, "all", promise_all);
         self.define_native(promise_ctor, "allSettled", promise_all_settled);
         self.define_native(promise_ctor, "race", promise_race);
+        self.define_native(promise_ctor, "any", promise_any);
         self.define_value(promise_ctor, "prototype", Value::object(pp));
         self.define_value(pp, "constructor", Value::object(promise_ctor));
         self.define_native(global, "queueMicrotask", queue_microtask);
@@ -2241,6 +2288,7 @@ impl Vm {
         collections::install(self);
         date::install(self);
         regexp::install(self);
+        symbols::install(self);
     }
 
     // Conversions
@@ -2392,7 +2440,10 @@ impl Vm {
                         (true, false) => "[object WeakMap]",
                         (true, true) => "[object WeakSet]",
                     }),
-                    ObjectKind::CollectionIter(_) => text("[object Iterator]"),
+                    ObjectKind::CollectionIter(_) | ObjectKind::ListIter(_) => {
+                        text("[object Iterator]")
+                    }
+                    ObjectKind::Wrapper(inner) => self.to_string_depth(*inner, depth + 1),
                     ObjectKind::Native(n) => {
                         text(&alloc::format!("function {}() {{ [native code] }}", n.name))
                     }
@@ -2407,6 +2458,14 @@ impl Vm {
 
     /// Text of any value for display, never failing.
     pub fn display(&mut self, v: Value) -> String {
+        if v.kind() == Some(Kind::Symbol) {
+            let description = v
+                .heap_handle()
+                .and_then(|h| self.heap.symbol_description(h))
+                .map(|d| self.heap.string_lossy(d))
+                .unwrap_or_default();
+            return alloc::format!("Symbol({description})");
+        }
         let units = self.string_of(v).or_else(|_| self.to_string_units(v));
         match units {
             Ok(units) => String::from_utf16_lossy(&units),
@@ -3088,6 +3147,7 @@ fn promise_combinator(
     args: &[Value],
     on_fulfilled: NativeFn,
     on_rejected: Option<NativeFn>,
+    any: bool,
 ) -> RResult<Value> {
     let items = match combinator_items(vm, arg(args, 0)) {
         Ok(items) => items,
@@ -3097,7 +3157,7 @@ fn promise_combinator(
     let at = vm.pinned.len();
     vm.pinned.push(Value::object(result));
     vm.pinned.extend(items.iter().copied());
-    let outcome = promise_combinator_inner(vm, &items, result, on_fulfilled, on_rejected);
+    let outcome = promise_combinator_inner(vm, &items, result, on_fulfilled, on_rejected, any);
     vm.pinned.truncate(at);
     outcome?;
     Ok(Value::object(result))
@@ -3109,6 +3169,7 @@ fn promise_combinator_inner(
     result: Handle,
     on_fulfilled: NativeFn,
     on_rejected: Option<NativeFn>,
+    any: bool,
 ) -> RResult<()> {
     let values = vm.heap.alloc_array(
         Some(vm.realm.array_prototype),
@@ -3118,6 +3179,11 @@ fn promise_combinator_inner(
     vm.pinned.push(Value::object(values));
     vm.pinned.push(Value::object(remaining));
     if items.is_empty() {
+        if any {
+            let error = aggregate_error(vm, Value::object(values));
+            vm.reject_promise(result, error);
+            return Ok(());
+        }
         return vm.resolve_promise(result, Value::object(values));
     }
     let (_, reject_all) = vm.make_resolvers(result);
@@ -3147,7 +3213,7 @@ fn promise_combinator_inner(
 }
 
 /// Stores one result of `all` or `allSettled` and resolves when the last one is in.
-fn store_element(vm: &mut Vm, value: Value) -> RResult<Value> {
+fn store_element(vm: &mut Vm, value: Value, rejecting: bool) -> RResult<Value> {
     let [values, index, remaining, result] = vm.native_data();
     let (Some(values_h), Some(remaining_h), Some(result_h)) = (
         values.as_object(),
@@ -3165,13 +3231,50 @@ fn store_element(vm: &mut Vm, value: Value) -> RResult<Value> {
     let left = vm.heap.box_get(remaining_h).as_number().unwrap_or(1.0) - 1.0;
     vm.heap.box_set(remaining_h, Value::int(left as i32));
     if left <= 0.0 {
-        vm.resolve_promise(result_h, values)?;
+        if rejecting {
+            let error = aggregate_error(vm, values);
+            vm.reject_promise(result_h, error);
+        } else {
+            vm.resolve_promise(result_h, values)?;
+        }
     }
     Ok(Value::UNDEFINED)
 }
 
+/// The error `Promise.any` rejects with when every input rejected.
+fn aggregate_error(vm: &mut Vm, errors: Value) -> Value {
+    let error = vm.new_error(ErrorKind::Error, "All promises were rejected");
+    if let Some(h) = error.as_object() {
+        let name = vm.heap.alloc_string("AggregateError");
+        let key = vm.heap.intern("name");
+        vm.define_method(h, Key::Name(key), name);
+        let key = vm.heap.intern("errors");
+        vm.define_method(h, Key::Name(key), errors);
+    }
+    error
+}
+
+fn any_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let result = vm.native_data()[3];
+    if let Some(h) = result.as_object() {
+        if matches!(&vm.heap.object(h).kind, ObjectKind::Promise(p) if p.state == PromiseState::Pending)
+        {
+            vm.resolve_promise(h, arg(args, 0))?;
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn any_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    store_element(vm, arg(args, 0), true)
+}
+
+fn promise_any(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    promise_combinator(vm, args, any_fulfilled, Some(any_rejected), true)
+}
+
 fn all_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    store_element(vm, arg(args, 0))
+    store_element(vm, arg(args, 0), false)
 }
 
 fn settled_record(vm: &mut Vm, status: &str, key: &str, value: Value) -> Value {
@@ -3186,20 +3289,20 @@ fn settled_record(vm: &mut Vm, status: &str, key: &str, value: Value) -> Value {
 
 fn settled_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let record = settled_record(vm, "fulfilled", "value", arg(args, 0));
-    store_element(vm, record)
+    store_element(vm, record, false)
 }
 
 fn settled_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let record = settled_record(vm, "rejected", "reason", arg(args, 0));
-    store_element(vm, record)
+    store_element(vm, record, false)
 }
 
 fn promise_all(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    promise_combinator(vm, args, all_fulfilled, None)
+    promise_combinator(vm, args, all_fulfilled, None, false)
 }
 
 fn promise_all_settled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    promise_combinator(vm, args, settled_fulfilled, Some(settled_rejected))
+    promise_combinator(vm, args, settled_fulfilled, Some(settled_rejected), false)
 }
 
 fn promise_race(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
@@ -3287,6 +3390,17 @@ fn builtin_symbol(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
 fn builtin_object(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     match args.first() {
         Some(v) if v.as_object().is_some() => Ok(*v),
+        Some(v) if v.is_number() || v.as_bool().is_some() || v.as_string().is_some() => {
+            let proto = if v.is_number() {
+                vm.realm.number_prototype
+            } else if v.as_bool().is_some() {
+                vm.realm.boolean_prototype
+            } else {
+                vm.realm.string_prototype
+            };
+            let object = Value::object(vm.heap.alloc_object(Some(proto)));
+            Ok(vm.wrap_new(object, *v, proto).unwrap_or(object))
+        }
         _ => Ok(Value::object(
             vm.heap.alloc_object(Some(vm.realm.object_prototype)),
         )),
@@ -3869,6 +3983,42 @@ mod tests {
     }
 
     #[test]
+    fn iterators_wrappers_and_symbols() {
+        assert_eq!(run("let it = [5, 6].values(); let a = it.next(); let b = it.next(); let c = it.next(); a.value + ',' + b.value + ',' + c.done + ',' + (it[Symbol.iterator]() === it)"), "5,6,true,true");
+        assert_eq!(
+            run("let r = []; for (let [i, v] of ['a', 'b'].entries()) r.push(i + v); r.join()"),
+            "0a,1b"
+        );
+        assert_eq!(
+            run("let a = [1, 2, 3]; let it = a.keys(); a.push(4); [...it].join()"),
+            "0,1,2,3"
+        );
+        assert_eq!(run("let it = 'a\u{1F600}b'[Symbol.iterator](); [it.next().value.length, it.next().value.length, it.next().value].join()"), "1,2,b");
+        assert_eq!(run("[...'hi'].join() + Array.from('ok').join()"), "h,io,k");
+        assert_eq!(run("let it = 'a1b2'.matchAll(/\\d/g); it.next().value[0] + it.next().value.index + it.next().done"), "13true");
+        assert_eq!(run("let n = new Number(5); typeof n + (n + 1) + n.toFixed(1) + (n instanceof Number) + (n == 5) + (n === 5)"), "object65.0truetruefalse");
+        assert_eq!(run("let s = new String('abc'); typeof s + s.length + s.toUpperCase() + (s + 'd') + s.slice(1)"), "object3ABCabcdbc");
+        assert_eq!(run("let b = new Boolean(false); typeof b + (b ? 'y' : 'n') + b.valueOf() + (b == false)"), "objectyfalsetrue");
+        assert_eq!(run("typeof Object(1) + typeof Object('a') + (Object(true) instanceof Boolean) + typeof Number('3') + typeof String(4)"), "objectobjecttruenumberstring");
+        assert_eq!(
+            run("Symbol.for('k') === Symbol.for('k') && Symbol.for('k') !== Symbol('k')"),
+            "true"
+        );
+        assert_eq!(
+            run("Symbol.keyFor(Symbol.for('x')) + Symbol.keyFor(Symbol('y'))"),
+            "xundefined"
+        );
+        assert_eq!(
+            run("let s = Symbol('desc'); s.description + s.toString() + Symbol().description"),
+            "descSymbol(desc)undefined"
+        );
+        assert_eq!(
+            run_async("Promise.any([Promise.reject(1), Promise.resolve(2), Promise.resolve(3)]).then(v => out.push('v' + v)); Promise.any([Promise.reject(1), Promise.reject(2)]).catch(e => out.push(e.name + e.errors.join())); Promise.any([]).catch(e => out.push(e.errors.length));"),
+            "0,v2,AggregateError1,2"
+        );
+    }
+
+    #[test]
     fn regular_expressions() {
         assert_eq!(
             run("/b+/.test('abbbc') + ',' + /x/.test('abc')"),
@@ -4206,7 +4356,7 @@ mod tests {
         );
         assert_eq!(run("[1, 2, 3].at(-1) + [1, 2, 3].at(5)"), "NaN");
         assert_eq!(
-            run("[7, 8].keys().join() + [7, 8].values().join() + [7, 8].entries().join(';')"),
+            run("[...[7, 8].keys()].join() + [...[7, 8].values()].join() + [...[7, 8].entries()].join(';')"),
             "0,17,80,7;1,8"
         );
         assert_eq!(run("Array.from('abc').join() + Array.from({length: 3}, (v, i) => i * 2).join() + Array.from([1, 2], x => x + 1).join()"), "a,b,c0,2,42,3");
