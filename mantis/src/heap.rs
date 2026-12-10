@@ -129,6 +129,8 @@ pub enum ObjectKind {
     Native(Box<NativeFunction>),
     Generator(Box<GeneratorData>),
     Promise(Box<PromiseData>),
+    /// A Date holding its time value in milliseconds.
+    Date(f64),
     /// A Map, Set, WeakMap or WeakSet.
     Collection(Box<CollectionData>),
     /// An iterator over a collection.
@@ -622,7 +624,7 @@ impl Heap {
                     Cell::Object(object) => {
                         work.extend(object.proto);
                         match &object.kind {
-                            ObjectKind::Ordinary => {}
+                            ObjectKind::Ordinary | ObjectKind::Date(_) => {}
                             ObjectKind::Collection(c) => {
                                 if c.weak {
                                     weak.push(handle);

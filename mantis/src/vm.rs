@@ -20,6 +20,7 @@ use core::fmt;
 
 mod arrays;
 mod collections;
+mod date;
 mod json;
 mod numbers;
 mod objects;
@@ -130,6 +131,7 @@ struct Realm {
     prototype: Handle,
     constructor: Handle,
     to_string: Handle,
+    value_of: Handle,
     name: Handle,
     message: Handle,
     next: Handle,
@@ -144,6 +146,13 @@ struct Realm {
 }
 
 /// A unit of promise work that runs between scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    Default,
+    Number,
+    String,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Job {
     /// Calls a handler with a value and settles the derived promise with the outcome.
@@ -206,6 +215,8 @@ pub struct Vm {
     rng: u64,
     /// Promise jobs waiting to run, see `run_jobs`.
     jobs: VecDeque<Job>,
+    /// Milliseconds since the epoch, supplied by the host for `Date`.
+    clock: fn() -> f64,
 }
 
 impl Default for Vm {
@@ -263,6 +274,7 @@ impl Vm {
             prototype: heap.intern("prototype"),
             constructor: heap.intern("constructor"),
             to_string: heap.intern("toString"),
+            value_of: heap.intern("valueOf"),
             name: heap.intern("name"),
             message: heap.intern("message"),
             next: heap.intern("next"),
@@ -286,6 +298,7 @@ impl Vm {
             callee: Value::UNDEFINED,
             rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
+            clock: || 0.0,
         };
         vm.install_builtins();
         vm
@@ -313,6 +326,11 @@ impl Vm {
     /// which the script cannot catch. The default is practically unlimited.
     pub fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
+    }
+
+    /// Sets the source of the current time, in milliseconds since the epoch.
+    pub fn set_clock(&mut self, clock: fn() -> f64) {
+        self.clock = clock;
     }
 
     /// Seeds `Math.random`. The kernel can feed it from a hardware source.
@@ -1312,6 +1330,10 @@ impl Vm {
                     r.to_string,
                     r.name,
                     r.message,
+                    r.next,
+                    r.done,
+                    r.value,
+                    r.value_of,
                 ]
                 .map(Value::string),
             );
@@ -2199,6 +2221,7 @@ impl Vm {
         objects::install(self);
         json::install(self);
         collections::install(self);
+        date::install(self);
     }
 
     // Conversions
@@ -2233,13 +2256,37 @@ impl Vm {
 
     /// Objects become strings, the only primitive form they have so far.
     fn primitive_of(&mut self, v: Value) -> RResult<Value> {
-        match v.as_object() {
-            Some(_) => {
-                let units = self.string_of(v)?;
-                Ok(self.heap.alloc_string_utf16(units))
+        self.primitive_with(v, Hint::Default)
+    }
+
+    /// ToPrimitive. Dates prefer their text form unless a number is asked for.
+    fn primitive_with(&mut self, v: Value, hint: Hint) -> RResult<Value> {
+        let Some(h) = v.as_object() else {
+            return Ok(v);
+        };
+        let is_date = matches!(self.heap.object(h).kind, ObjectKind::Date(_));
+        let string_first = hint == Hint::String || (hint == Hint::Default && is_date);
+        let names = if string_first {
+            [self.realm.to_string, self.realm.value_of]
+        } else {
+            [self.realm.value_of, self.realm.to_string]
+        };
+        for name in names {
+            let method = self.object_get(h, Key::Name(name), v)?;
+            if !matches!(
+                self.callable(method),
+                Callable::Closure(_) | Callable::Native(_)
+            ) {
+                continue;
             }
-            None => Ok(v),
+            let result = self.call_value(method, v, &[])?;
+            if result.as_object().is_none() {
+                return Ok(result);
+            }
         }
+        Err(RuntimeError::Type(
+            "cannot convert object to primitive value",
+        ))
     }
 
     /// ToString that runs a `toString` method when the object has one.
@@ -2271,7 +2318,7 @@ impl Vm {
             }
             Some(Kind::Symbol) => Err(RuntimeError::Type("cannot convert a symbol to a number")),
             Some(Kind::Object) => {
-                let p = self.primitive_of(v)?;
+                let p = self.primitive_with(v, Hint::Number)?;
                 self.to_number(p)
             }
         }
@@ -2313,6 +2360,7 @@ impl Vm {
                     ObjectKind::Ordinary => text("[object Object]"),
                     ObjectKind::Generator(_) => text("[object Generator]"),
                     ObjectKind::Promise(_) => text("[object Promise]"),
+                    ObjectKind::Date(t) => text(&date::full(*t)),
                     ObjectKind::Collection(c) => text(match (c.weak, c.is_set) {
                         (false, false) => "[object Map]",
                         (false, true) => "[object Set]",
@@ -3793,6 +3841,62 @@ mod tests {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
         }
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(run("new Date(0).toISOString()"), "1970-01-01T00:00:00.000Z");
+        assert_eq!(run("Date.UTC(2000, 0, 1)"), "946684800000");
+        assert_eq!(
+            run("let d = new Date('2024-02-29T12:34:56.789Z'); [d.getTime(), d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()].join()"),
+            "1709210096789,2024,1,29,4,12,34,56,789"
+        );
+        assert_eq!(
+            run("new Date(2024, 0, 31, 10).toISOString()"),
+            "2024-01-31T10:00:00.000Z"
+        );
+        assert_eq!(run("let d = new Date(Date.UTC(2023, 0, 31)); d.setMonth(1); d.toISOString().slice(0, 10)"), "2023-03-03");
+        assert_eq!(run("let d = new Date(0); d.setDate(d.getDate() + 40); d.setHours(25, 61); d.toISOString()"), "1970-02-11T02:01:00.000Z");
+        assert_eq!(
+            run("let a = new Date(1000), b = new Date(4500); b - a"),
+            "3500"
+        );
+        assert_eq!(
+            run("new Date(0) + 1"),
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (UTC)1"
+        );
+        assert_eq!(run("new Date(1000) < new Date(2000)"), "true");
+        assert_eq!(
+            run("JSON.stringify({d: new Date(0)})"),
+            r#"{"d":"1970-01-01T00:00:00.000Z"}"#
+        );
+        assert_eq!(
+            run("let d = new Date('nope'); d.getTime() + ',' + d + ',' + JSON.stringify(d)"),
+            "NaN,Invalid Date,null"
+        );
+        assert_eq!(run("let r; try { new Date(NaN).toISOString(); } catch (e) { r = e instanceof RangeError; } r"), "true");
+        assert_eq!(run("Date.parse('Thu, 01 Jan 1970 00:00:01 GMT') + ',' + Date.parse(new Date(1e12).toString()) + ',' + Date.parse('2000-01-01')"), "1000,1000000000000,946684800000");
+        assert_eq!(
+            run("Date.parse('2000-01-01T00:00:00+02:00')"),
+            "946677600000"
+        );
+        assert_eq!(
+            run("new Date(-1).toISOString() + new Date(Date.UTC(-1, 0)).getUTCFullYear()"),
+            "1969-12-31T23:59:59.999Z-1"
+        );
+        assert_eq!(
+            run("new Date(1e12).toUTCString()"),
+            "Sun, 09 Sep 2001 01:46:40 GMT"
+        );
+        assert_eq!(
+            run("let c = new Date(new Date(5)); c.getTime() + typeof Date()"),
+            "5string"
+        );
+        assert_eq!(run("new Date(8.64e15 + 1).getTime()"), "NaN");
+        let mut vm = Vm::new();
+        vm.set_clock(|| 1234.7);
+        let v = vm.eval("Date.now() + ',' + new Date().getTime()").unwrap();
+        assert_eq!(vm.display(v), "1234,1234");
     }
 
     #[test]
