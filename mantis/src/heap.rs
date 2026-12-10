@@ -139,6 +139,8 @@ pub struct Object {
     pub proto: Option<Handle>,
     pub kind: ObjectKind,
     pub extensible: bool,
+    /// Set by `Object.freeze`, which also covers the elements of an array.
+    pub frozen: bool,
     entries: Vec<(PropertyKey, Property)>,
     // Boxed on purpose: most objects have no index, and this keeps every cell small.
     #[allow(clippy::box_collection)]
@@ -151,6 +153,7 @@ impl Object {
             proto,
             kind,
             extensible: true,
+            frozen: false,
             entries: Vec::new(),
             index: None,
         }

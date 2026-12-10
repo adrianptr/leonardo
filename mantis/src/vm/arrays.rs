@@ -102,7 +102,7 @@ fn check_len(len: usize) -> RResult<()> {
 }
 
 fn shift(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let h = this_array(vm, this)?;
+    let h = mutable_array(vm, this)?;
     let items = vm.array_items_mut(h)?;
     Ok(if items.is_empty() {
         Value::UNDEFINED
@@ -112,7 +112,7 @@ fn shift(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
 }
 
 fn unshift(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
-    let h = this_array(vm, this)?;
+    let h = mutable_array(vm, this)?;
     let items = vm.array_items_mut(h)?;
     check_len(items.len() + args.len())?;
     items.splice(0..0, args.iter().copied());
@@ -141,6 +141,7 @@ fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 
 fn splice(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (h, len) = items_of(vm, this)?;
+    mutable_array(vm, this)?;
     let start = relative(integer_arg(vm, arg(args, 0))?, len);
     let delete = match args.len() {
         0 => 0,
@@ -170,7 +171,7 @@ fn concat(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 }
 
 fn reverse(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let h = this_array(vm, this)?;
+    let h = mutable_array(vm, this)?;
     vm.array_items_mut(h)?.reverse();
     Ok(this)
 }
@@ -389,6 +390,7 @@ fn some_every(vm: &mut Vm, this: Value, args: &[Value], want: bool) -> RResult<V
 
 fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (h, len) = items_of(vm, this)?;
+    mutable_array(vm, this)?;
     let start = relative(integer_arg(vm, arg(args, 1))?, len);
     let end = match args.get(2).copied().filter(|v| !v.is_undefined()) {
         Some(v) => relative(integer_arg(vm, v)?, len),
@@ -404,6 +406,7 @@ fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 
 fn copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (h, len) = items_of(vm, this)?;
+    mutable_array(vm, this)?;
     let target = relative(integer_arg(vm, arg(args, 0))?, len);
     let start = relative(integer_arg(vm, arg(args, 1))?, len);
     let end = match args.get(2).copied().filter(|v| !v.is_undefined()) {
@@ -536,7 +539,7 @@ fn sorted_items(vm: &mut Vm, h: Handle, args: &[Value]) -> RResult<Vec<Value>> {
 }
 
 fn sort(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
-    let h = this_array(vm, this)?;
+    let h = mutable_array(vm, this)?;
     let items = sorted_items(vm, h, args)?;
     let target = vm.array_items_mut(h)?;
     if target.len() == items.len() {

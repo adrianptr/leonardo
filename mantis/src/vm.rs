@@ -20,6 +20,7 @@ use core::fmt;
 
 mod arrays;
 mod numbers;
+mod objects;
 mod strings;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1536,6 +1537,9 @@ impl Vm {
     }
 
     fn set_array_index(&mut self, h: Handle, i: u32, value: Value) -> RResult<()> {
+        if self.heap.object(h).frozen {
+            return Ok(());
+        }
         let i = i as usize;
         let items = self.array_items_mut(h)?;
         if i < items.len() {
@@ -1550,6 +1554,9 @@ impl Vm {
     }
 
     fn set_array_length(&mut self, h: Handle, value: Value) -> RResult<()> {
+        if self.heap.object(h).frozen {
+            return Ok(());
+        }
         let n = self.to_number(value)?;
         if !(n >= 0.0 && number::trunc(n) == n && n < u32::MAX as f64) {
             return Err(RuntimeError::Range("invalid array length"));
@@ -2187,6 +2194,7 @@ impl Vm {
         numbers::install(self);
         strings::install(self);
         arrays::install(self);
+        objects::install(self);
     }
 
     // Conversions
@@ -2409,8 +2417,17 @@ fn this_array(vm: &mut Vm, this: Value) -> RResult<Handle> {
         .ok_or(RuntimeError::Type("this is not an array"))
 }
 
-fn builtin_push(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+/// The receiver of a method that changes the array, which a frozen array refuses.
+fn mutable_array(vm: &mut Vm, this: Value) -> RResult<Handle> {
     let h = this_array(vm, this)?;
+    if vm.heap.object(h).frozen {
+        return Err(RuntimeError::Type("cannot modify a frozen array"));
+    }
+    Ok(h)
+}
+
+fn builtin_push(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let h = mutable_array(vm, this)?;
     let items = vm.array_items_mut(h)?;
     if items.len() + args.len() > MAX_ARRAY_LEN {
         return Err(RuntimeError::Range("invalid array length"));
@@ -2420,7 +2437,7 @@ fn builtin_push(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 }
 
 fn builtin_pop(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
-    let h = this_array(vm, this)?;
+    let h = mutable_array(vm, this)?;
     Ok(vm.array_items_mut(h)?.pop().unwrap_or(Value::UNDEFINED))
 }
 
@@ -3765,6 +3782,58 @@ mod tests {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
         }
+    }
+
+    #[test]
+    fn object_statics() {
+        assert_eq!(
+            run(
+                "let o = {a: 1, b: 2}; Object.values(o).join() + '|' + Object.entries(o).join(';')"
+            ),
+            "1,2|a,1;b,2"
+        );
+        assert_eq!(run("Object.assign({a: 1}, {b: 2}, null, {a: 3}).a + Object.keys(Object.assign({}, {x: 1}, {y: 2})).join()"), "3x,y");
+        assert_eq!(run("let o = Object.freeze({a: 1}); o.a = 2; o.b = 3; delete o.a; o.a + ',' + o.b + ',' + Object.isFrozen(o)"), "1,undefined,true");
+        assert_eq!(run("let a = Object.freeze([1, 2]); a[0] = 9; a.length = 0; a.join() + Object.isFrozen(a)"), "1,2true");
+        assert_eq!(run("let a = Object.freeze([1]); let r; try { a.push(2); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(run("let o = Object.seal({a: 1}); o.a = 5; o.b = 1; delete o.a; o.a + ',' + o.b + ',' + Object.isSealed(o) + Object.isFrozen(o)"), "5,undefined,truefalse");
+        assert_eq!(
+            run("let o = Object.preventExtensions({}); o.x = 1; Object.isExtensible(o) + '' + o.x"),
+            "falseundefined"
+        );
+        assert_eq!(run("let p = {hi() { return 'hi'; }}; let o = Object.create(p); o.hi() + (Object.getPrototypeOf(o) === p)"), "hitrue");
+        assert_eq!(run("Object.create(null).toString === undefined"), "true");
+        assert_eq!(
+            run("let o = Object.create({}, {x: {value: 5, enumerable: true}}); o.x"),
+            "5"
+        );
+        assert_eq!(run("let o = {}; Object.defineProperty(o, 'x', {value: 1}); o.x = 2; o.x + ',' + Object.keys(o).length + ',' + o.propertyIsEnumerable('x')"), "1,0,false");
+        assert_eq!(run("let o = {}; Object.defineProperty(o, 'g', {get() { return 7; }, enumerable: true}); o.g + Object.keys(o).join()"), "7g");
+        assert_eq!(run("let o = {}; Object.defineProperty(o, 'x', {value: 1}); let r; try { Object.defineProperty(o, 'x', {value: 2}); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(run("Object.defineProperties({}, {a: {value: 1, enumerable: true}, b: {value: 2, enumerable: true}}).b"), "2");
+        assert_eq!(run("Object.getOwnPropertyNames({a: 1, b: 2}).join() + Object.getOwnPropertyNames([5]).join()"), "a,b0,length");
+        assert_eq!(run("let d = Object.getOwnPropertyDescriptor({a: 1}, 'a'); d.value + '' + d.writable + d.enumerable + d.configurable"), "1truetruetrue");
+        assert_eq!(run("Object.getOwnPropertyDescriptor({}, 'a')"), "undefined");
+        assert_eq!(run("Object.fromEntries([['a', 1], ['b', 2]]).b + Object.fromEntries(Object.entries({x: 5})).x"), "7");
+        assert_eq!(
+            run("Object.is(NaN, NaN) + '' + Object.is(0, -0) + Object.is('a', 'a')"),
+            "truefalsetrue"
+        );
+        assert_eq!(
+            run("Object.hasOwn({a: 1}, 'a') + '' + Object.hasOwn({}, 'toString')"),
+            "truefalse"
+        );
+        assert_eq!(run("let a = {}; let b = Object.setPrototypeOf({}, a); a.isPrototypeOf(b) + '' + b.isPrototypeOf(a)"), "truefalse");
+        assert_eq!(run("let r; try { Object.setPrototypeOf(Object.prototype, {}); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(run("let g = Object.groupBy([1, 2, 3, 4], x => x % 2 ? 'odd' : 'even'); g.odd.join() + '|' + g.even.join()"), "1,3|2,4");
+        assert_eq!(
+            run("Object.getPrototypeOf('s') === String.prototype"),
+            "true"
+        );
+        assert_eq!(
+            run("Object.keys('ab').length"),
+            "error: Uncaught TypeError: Object.keys needs an object"
+        );
     }
 
     #[test]
