@@ -29,7 +29,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Classes (constructors, methods, getters and setters, static members, fields, extends, super calls and super member access, class constructors need new) and spread in calls
 - [ ] Class gaps to close later: private fields, static blocks, named class expression inner binding, subclassing native Array and Map, field initializers see constructor parameters
 - [x] Switch statements and untagged template literals (tagged templates still missing)
-- [ ] Compiler and VM next slices: destructuring, for-in and for-of with iterators, arguments object, symbols, generators, async
+- [x] Destructuring (declarations, assignments, parameters, nested, defaults, rest) and for-in and for-of over arrays and strings
+- [ ] Iterator protocol for for-of, spread and destructuring over user objects (needs symbols), destructuring in catch clauses
+- [ ] Compiler and VM next slices: arguments object, symbols, generators, async
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry

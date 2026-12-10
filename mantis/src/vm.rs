@@ -555,6 +555,45 @@ impl Vm {
                         }
                     }
                 }
+                Op::ForInKeys(d, src) => {
+                    self.maybe_collect();
+                    let keys = self.for_in_keys(reg!(src));
+                    let array = self
+                        .heap
+                        .alloc_array(Some(self.realm.array_prototype), keys);
+                    reg!(d) = Value::object(array);
+                }
+                Op::IterStart(r) => {
+                    let v = reg!(r);
+                    let iterable = v.as_string().is_some()
+                        || v.as_object().is_some_and(|h| {
+                            matches!(self.heap.object(h).kind, ObjectKind::Array(_))
+                        });
+                    if !iterable {
+                        return Err(RuntimeError::Type("value is not iterable"));
+                    }
+                    reg!(r + 1) = Value::int(0);
+                }
+                Op::IterNext(r, target) => {
+                    let (src, pos) = (reg!(r), reg!(r + 1).as_number().unwrap_or(0.0) as usize);
+                    match self.iter_step(src, pos) {
+                        Some((item, next)) => {
+                            reg!(r + 2) = item;
+                            reg!(r + 1) = Value::int(next as i32);
+                        }
+                        None => pc = target as usize,
+                    }
+                }
+                Op::IterStep(r) => {
+                    let (src, pos) = (reg!(r), reg!(r + 1).as_number().unwrap_or(0.0) as usize);
+                    match self.iter_step(src, pos) {
+                        Some((item, next)) => {
+                            reg!(r + 2) = item;
+                            reg!(r + 1) = Value::int(next as i32);
+                        }
+                        None => reg!(r + 2) = Value::UNDEFINED,
+                    }
+                }
                 Op::Unary(uop, d, s) => {
                     let v = reg!(s);
                     reg!(d) = self.unary(uop, v)?;
@@ -1488,6 +1527,52 @@ impl Vm {
     }
 
     /// The elements of an iterable value, for spread. Arrays and strings so far.
+    /// The item at `pos` of an array or string and the position after it.
+    fn iter_step(&mut self, src: Value, pos: usize) -> Option<(Value, usize)> {
+        if let Some(h) = src.as_object() {
+            if let ObjectKind::Array(items) = &self.heap.object(h).kind {
+                return items.get(pos).map(|v| (*v, pos + 1));
+            }
+            return None;
+        }
+        let h = src.as_string()?;
+        let units = self.heap.string(h);
+        let first = *units.get(pos)?;
+        let width = match units.get(pos + 1) {
+            Some(low) if (0xD800..0xDC00).contains(&first) && (0xDC00..0xE000).contains(low) => 2,
+            _ => 1,
+        };
+        let piece = units[pos..pos + width].to_vec();
+        Some((self.heap.alloc_string_utf16(piece), pos + width))
+    }
+
+    /// The enumerable string keys that `for in` visits: own keys first, then inherited ones.
+    fn for_in_keys(&mut self, v: Value) -> Vec<Value> {
+        let mut keys: Vec<Value> = Vec::new();
+        if let Some(h) = v.as_string() {
+            for i in 0..self.heap.string(h).len() {
+                let k = self.heap.intern(&number::to_string(i as f64));
+                keys.push(Value::string(k));
+            }
+            return keys;
+        }
+        let mut current = v.as_object();
+        while let Some(o) = current {
+            for (k, p) in self.own_enumerable(o) {
+                let PropertyKey::String(name) = k else {
+                    continue;
+                };
+                let _ = p;
+                let value = Value::string(name);
+                if !keys.contains(&value) {
+                    keys.push(value);
+                }
+            }
+            current = self.heap.object(o).proto;
+        }
+        keys
+    }
+
     fn iterate(&mut self, v: Value) -> RResult<Vec<Value>> {
         if let Some(h) = v.as_object() {
             if let ObjectKind::Array(items) = &self.heap.object(h).kind {
@@ -2603,6 +2688,83 @@ mod tests {
             run("class E extends Error { constructor(m) { super(m); this.k = 1; } } let e = new E('boom'); e.message + e.k + (e instanceof Error)"),
             "boom1true"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn scratch() {
+        extern crate std;
+        let src = std::env::var("MANTIS_SRC").unwrap();
+        let mut vm = Vm::new();
+        vm.set_fuel(1_000_000);
+        match vm.eval(&src) {
+            Ok(v) => std::println!("=> {}", vm.display(v)),
+            Err(e) => std::println!("!! {e:?}"),
+        }
+    }
+
+    #[test]
+    fn destructuring() {
+        assert_eq!(run("let [a, b] = [1, 2]; a + b"), "3");
+        assert_eq!(
+            run("let [a, , c = 9, ...r] = [1, 2, undefined, 4, 5]; a + c + r.length"),
+            "12"
+        );
+        assert_eq!(run("const {x, y: z = 5, ...rest} = {x: 1, p: 2, q: 3}; x + z + Object.keys(rest).length"), "8");
+        assert_eq!(run("let a = 1, b = 2; [a, b] = [b, a]; a * 10 + b"), "21");
+        assert_eq!(
+            run("let o = {}; ({a: o.p, b: o['q']} = {a: 1, b: 2}); o.p + o.q"),
+            "3"
+        );
+        assert_eq!(
+            run("function f({a, b = 2}, [c]) { return a + b + c; } f({a: 1}, [10])"),
+            "13"
+        );
+        assert_eq!(run("var {k} = {k: 4}; k"), "4");
+        assert_eq!(run("let {a: {b}} = {a: {b: 7}}; b"), "7");
+        assert_eq!(run("let [x, y] = 'hi'; x + y"), "hi");
+        assert_eq!(run("let fs = []; for (const [i, v] of [[0, 'a'], [1, 'b']]) fs.push(() => i + v); fs[0]() + fs[1]()"), "0a1b");
+        assert_eq!(
+            run(
+                "let r = 'ok'; try { let {a} = null; } catch (e) { r = e instanceof TypeError; } r"
+            ),
+            "true"
+        );
+        assert_eq!(
+            run("let [a] = 5"),
+            "error: Uncaught TypeError: value is not iterable"
+        );
+    }
+
+    #[test]
+    fn for_of_and_for_in() {
+        assert_eq!(run("let s = 0; for (const v of [1, 2, 3]) s += v; s"), "6");
+        assert_eq!(run("let s = ''; for (let c of 'abc') s = c + s; s"), "cba");
+        assert_eq!(
+            run("let s = ''; for (const c of 'a\u{1F600}b') s += '|'; s.length"),
+            "3"
+        );
+        assert_eq!(
+            run("let k = []; for (const i in {a: 1, b: 2}) k.push(i); k.join()"),
+            "a,b"
+        );
+        assert_eq!(
+            run("let k = []; for (const i in [5, 6]) k.push(i); k.join()"),
+            "0,1"
+        );
+        assert_eq!(run("function P() { this.own = 1; } P.prototype.inh = 2; let k = []; for (const i in new P()) k.push(i); k.join()"), "own,inh");
+        assert_eq!(run("let n = 0; for (const v of [1, 2, 3, 4]) { if (v == 2) continue; if (v == 4) break; n += v; } n"), "4");
+        assert_eq!(run("let x; for (x of [7, 8]); x"), "8");
+        assert_eq!(run("var t = 0; for (var v of [1, 2]) t += v; t + v"), "5");
+        assert_eq!(
+            run("let a = [1, 2]; let n = 0; for (const v of a) { if (n < 3) a.push(v); n++; } n"),
+            "5"
+        );
+        assert_eq!(
+            run("for (const v of 5) ;"),
+            "error: Uncaught TypeError: value is not iterable"
+        );
+        assert_eq!(run("let n = 0; outer: for (const a of [1, 2]) { for (const b of [1, 2]) { if (b == 2) continue outer; n++; } } n"), "2");
     }
 
     #[test]

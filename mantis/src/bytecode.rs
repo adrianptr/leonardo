@@ -79,6 +79,16 @@ pub enum Op {
     /// `AdoptProps(this, result)`: after a `super` call, copies the own properties
     /// of a different object that a native parent constructor returned.
     AdoptProps(Reg, Reg),
+    /// `ForInKeys(dst, src)`: an array of the enumerable string keys of a value.
+    ForInKeys(Reg, Reg),
+    /// Starts iterating the value in `it`. An iteration uses three registers:
+    /// the source in `it`, the position in `it + 1` and the current item in `it + 2`.
+    IterStart(Reg),
+    /// `IterNext(it, target)`: loads the next item into `it + 2`, or jumps to
+    /// `target` when the source is exhausted.
+    IterNext(Reg, u32),
+    /// Like `IterNext` but loads `undefined` when the source is exhausted.
+    IterStep(Reg),
     Jump(u32),
     JumpIfFalse(Reg, u32),
     JumpIfTrue(Reg, u32),

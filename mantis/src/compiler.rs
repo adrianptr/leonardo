@@ -433,6 +433,12 @@ fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>) {
             Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) => {
                 collect_vars(core::slice::from_ref(body), out)
             }
+            Stmt::ForIn(head, _, body) | Stmt::ForOf(head, _, body) => {
+                if head.kind == Some(VarKind::Var) {
+                    pattern_names(&head.target, out);
+                }
+                collect_vars(core::slice::from_ref(body), out);
+            }
             Stmt::Switch(_, cases) => {
                 for c in cases {
                     collect_vars(&c.body, out);
@@ -459,9 +465,32 @@ fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>) {
 
 fn collect_decl_names(decls: &[Declarator], out: &mut Vec<String>) {
     for d in decls {
-        if let Pattern::Identifier(name) = &d.target {
-            out.push(name.clone());
+        pattern_names(&d.target, out);
+    }
+}
+
+/// The names that a binding pattern declares.
+fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Identifier(name) => out.push(name.clone()),
+        Pattern::Array { elements, rest } => {
+            for e in elements.iter().flatten() {
+                pattern_names(e, out);
+            }
+            if let Some(r) = rest {
+                pattern_names(r, out);
+            }
         }
+        Pattern::Object { props, rest } => {
+            for (_, p) in props {
+                pattern_names(p, out);
+            }
+            if let Some(r) = rest {
+                pattern_names(r, out);
+            }
+        }
+        Pattern::Default(inner, _) => pattern_names(inner, out),
+        Pattern::Expr(_) => {}
     }
 }
 
@@ -565,6 +594,7 @@ impl Compiler {
             Op::JumpIfNotNullish(r, _) => Op::JumpIfNotNullish(r, target),
             Op::JumpIfNullish(r, _) => Op::JumpIfNullish(r, target),
             Op::JumpIfNotUndefined(r, _) => Op::JumpIfNotUndefined(r, target),
+            Op::IterNext(r, _) => Op::IterNext(r, target),
             other => other,
         };
     }
@@ -800,7 +830,9 @@ impl Compiler {
                 continue;
             };
             for d in decls {
-                if let Pattern::Identifier(name) = &d.target {
+                let mut names = Vec::new();
+                pattern_names(&d.target, &mut names);
+                for name in &names {
                     let reg = self.alloc()?;
                     self.declare(name, reg, *kind == VarKind::Const, true)?;
                     if let Some((_, v)) =
@@ -959,6 +991,8 @@ impl Compiler {
                 finalizer,
             } => self.try_statement(block, param, handler, finalizer),
             Stmt::Switch(disc, cases) => self.switch(disc, cases),
+            Stmt::ForOf(head, right, body) => self.for_each(head, right, body, false),
+            Stmt::ForIn(head, right, body) => self.for_each(head, right, body, true),
             Stmt::Labeled(label, body) => {
                 self.f().pending_labels.push(label.clone());
                 if matches!(
@@ -1151,6 +1185,156 @@ impl Compiler {
         });
     }
 
+    /// A `for of` or `for in` loop.
+    fn for_each(&mut self, head: &ForHead, right: &Expr, body: &Stmt, keys: bool) -> CResult<()> {
+        self.begin_loop(true);
+        let it = self.alloc()?;
+        self.alloc()?;
+        self.alloc()?;
+        self.expr_to(right, it)?;
+        if keys {
+            self.emit(Op::ForInKeys(it, it));
+        }
+        self.emit(Op::IterStart(it));
+        let start = self.here();
+        let exit = self.emit(Op::IterNext(it, 0));
+        let mark = self.push_scope();
+        // A fresh binding for every iteration, so closures capture each one.
+        let result = self
+            .bind_pattern(&head.target, it + 2, head.kind)
+            .and_then(|()| self.stmt(body));
+        self.pop_scope(mark);
+        result?;
+        self.emit(Op::Jump(start));
+        let end = self.here();
+        self.patch(exit, end);
+        self.end_loop(start, end);
+        Ok(())
+    }
+
+    /// Binds or assigns the parts of the value in `src` to a pattern. With a
+    /// declaration kind the names are declared, without one they are assigned.
+    fn bind_pattern(&mut self, p: &Pattern, src: Reg, kind: Option<VarKind>) -> CResult<()> {
+        let mark = self.f().next_reg;
+        let result = self.bind_pattern_inner(p, src, kind);
+        // Newly declared variables keep their registers until the scope ends.
+        if !matches!(kind, Some(VarKind::Let | VarKind::Const)) {
+            self.f().next_reg = mark;
+        }
+        result
+    }
+
+    fn bind_pattern_inner(&mut self, p: &Pattern, src: Reg, kind: Option<VarKind>) -> CResult<()> {
+        match p {
+            Pattern::Identifier(name) => match kind {
+                None | Some(VarKind::Var) => {
+                    let binding = if kind.is_none() {
+                        self.write_target(name)?
+                    } else {
+                        match self.resolve(name)? {
+                            Some(b) => b,
+                            None => return fail("internal: hoisted variable missing"),
+                        }
+                    };
+                    self.write_binding(binding, src);
+                }
+                Some(kind) => {
+                    let ahead = self
+                        .f()
+                        .scopes
+                        .last_mut()
+                        .and_then(|sc| {
+                            sc.vars
+                                .iter_mut()
+                                .rev()
+                                .find(|(n, v)| n == name && v.pending)
+                        })
+                        .map(|(_, v)| {
+                            v.pending = false;
+                            *v
+                        });
+                    match ahead {
+                        Some(var) => self.write_binding(Binding::Local(var), src),
+                        None => {
+                            // Not stored in the argument register: a register of its own.
+                            let reg = self.alloc()?;
+                            self.emit(Op::Move(reg, src));
+                            self.declare(name, reg, kind == VarKind::Const, false)?;
+                            if self.is_captured(name) {
+                                self.emit(Op::BoxWrap(reg));
+                            }
+                        }
+                    }
+                }
+            },
+            Pattern::Expr(e) => {
+                let target = self.target_of_expr(e)?;
+                self.put_target(target, src);
+            }
+            Pattern::Default(inner, default) => {
+                let t = self.alloc()?;
+                self.emit(Op::Move(t, src));
+                let skip = self.emit(Op::JumpIfNotUndefined(t, 0));
+                self.expr_to(default, t)?;
+                self.patch_here(skip);
+                self.bind_pattern(inner, t, kind)?;
+            }
+            Pattern::Array { elements, rest } => {
+                let it = self.alloc()?;
+                self.alloc()?;
+                self.alloc()?;
+                self.emit(Op::Move(it, src));
+                self.emit(Op::IterStart(it));
+                for element in elements {
+                    self.emit(Op::IterStep(it));
+                    if let Some(e) = element {
+                        self.bind_pattern(e, it + 2, kind)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    let array = self.alloc()?;
+                    self.emit(Op::NewArray(array));
+                    let again = self.here();
+                    let done = self.emit(Op::IterNext(it, 0));
+                    self.emit(Op::ArrayPush(array, it + 2));
+                    self.emit(Op::Jump(again));
+                    self.patch_here(done);
+                    self.bind_pattern(rest, array, kind)?;
+                }
+            }
+            Pattern::Object { props, rest } => {
+                let mut used = Vec::new();
+                for (key, pattern) in props {
+                    let v = self.alloc()?;
+                    let kr = self.alloc()?;
+                    match key {
+                        PropKey::Computed(c) => {
+                            self.expr_to(c, kr)?;
+                        }
+                        other => {
+                            let k = self.constant(Constant::Name(static_key(other)));
+                            self.emit(Op::LoadConst(kr, k));
+                        }
+                    }
+                    self.emit(Op::GetElem(v, src, kr));
+                    used.push(kr);
+                    self.bind_pattern(pattern, v, kind)?;
+                }
+                if let Some(rest) = rest {
+                    let object = self.alloc()?;
+                    self.emit(Op::NewObject(object));
+                    self.emit(Op::CopyProps(object, src));
+                    let scratch = self.alloc()?;
+                    for kr in used {
+                        self.emit(Op::Delete(scratch, object, kr));
+                    }
+                    self.bind_pattern(rest, object, kind)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> CResult<()> {
         self.begin_loop(false);
         if let Some(ctx) = self.f().loops.last_mut() {
@@ -1287,7 +1471,17 @@ impl Compiler {
     fn var_decl(&mut self, kind: VarKind, decls: &[Declarator]) -> CResult<()> {
         for d in decls {
             let Pattern::Identifier(name) = &d.target else {
-                return unsupported();
+                let Some(init) = &d.init else {
+                    return fail("destructuring needs an initializer");
+                };
+                let mark = self.f().next_reg;
+                let t = self.alloc()?;
+                self.expr_to(init, t)?;
+                self.bind_pattern(&d.target, t, Some(kind))?;
+                if kind == VarKind::Var {
+                    self.f().next_reg = mark;
+                }
+                continue;
             };
             match kind {
                 VarKind::Var => {
@@ -1391,19 +1585,23 @@ impl Compiler {
     fn function_body(&mut self, func: &Function, is_expression: bool) -> CResult<()> {
         // Parameters occupy the registers right after `this`.
         let mut params: Vec<(String, Reg)> = Vec::new();
+        // Destructured parameters: the argument register and the pattern to unpack.
+        let mut unpack: Vec<(Reg, &Pattern)> = Vec::new();
         for p in &func.params {
-            let name = match p {
-                Pattern::Identifier(n) => n,
-                Pattern::Default(t, _) => match &**t {
-                    Pattern::Identifier(n) => n,
-                    _ => return unsupported(),
-                },
-                _ => return unsupported(),
+            let inner = match p {
+                Pattern::Default(t, _) => &**t,
+                other => other,
             };
             let reg = self.alloc()?;
-            self.declare(name, reg, false, false)?;
-            self.set_boxed(name, false);
-            params.push((name.clone(), reg));
+            match inner {
+                Pattern::Identifier(name) => {
+                    self.declare(name, reg, false, false)?;
+                    self.set_boxed(name, false);
+                    params.push((name.clone(), reg));
+                }
+                Pattern::Array { .. } | Pattern::Object { .. } => unpack.push((reg, inner)),
+                _ => return unsupported(),
+            }
         }
         if let Some(rest) = &func.rest {
             let Pattern::Identifier(name) = rest else {
@@ -1414,16 +1612,20 @@ impl Compiler {
             self.set_boxed(name, false);
             params.push((name.clone(), reg));
         }
-        for (p, (_, reg)) in func.params.iter().zip(&params) {
+        for (i, p) in func.params.iter().enumerate() {
             if let Pattern::Default(_, default) = p {
-                let skip = self.emit(Op::JumpIfNotUndefined(*reg, 0));
+                let reg = 1 + i as Reg;
+                let skip = self.emit(Op::JumpIfNotUndefined(reg, 0));
                 let mark = self.f().next_reg;
                 let t = self.alloc()?;
                 self.expr_to(default, t)?;
-                self.emit(Op::Move(*reg, t));
+                self.emit(Op::Move(reg, t));
                 self.f().next_reg = mark;
                 self.patch_here(skip);
             }
+        }
+        for (reg, pattern) in unpack {
+            self.bind_pattern(pattern, reg, Some(VarKind::Let))?;
         }
         for (name, reg) in &params {
             if self.is_captured(name) {
@@ -2270,6 +2472,18 @@ impl Compiler {
     }
 
     fn assign(&mut self, op: &str, target: &Pattern, value: &Expr, dst: Reg) -> CResult<()> {
+        if matches!(target, Pattern::Array { .. } | Pattern::Object { .. }) {
+            if op != "=" {
+                return unsupported();
+            }
+            let mark = self.f().next_reg;
+            let t = self.alloc()?;
+            self.expr_to(value, t)?;
+            self.bind_pattern(target, t, None)?;
+            self.emit(Op::Move(dst, t));
+            self.f().next_reg = mark;
+            return Ok(());
+        }
         let target = self.target_of_pattern(target)?;
         let Target::Binding(Binding::Local(Var {
             reg: var,
