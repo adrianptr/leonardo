@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+mod arrays;
 mod numbers;
 mod strings;
 
@@ -2185,6 +2186,7 @@ impl Vm {
         self.define_value(global, "globalThis", Value::object(global));
         numbers::install(self);
         strings::install(self);
+        arrays::install(self);
     }
 
     // Conversions
@@ -3763,6 +3765,81 @@ mod tests {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
         }
+    }
+
+    #[test]
+    fn array_methods() {
+        assert_eq!(
+            run("let a = [1, 2, 3]; a.shift() + ',' + a.unshift(9, 8) + ',' + a.join('')"),
+            "1,4,9823"
+        );
+        assert_eq!(run("[1, 2, 3, 4].slice(1, 3).join() + '|' + [1, 2, 3].slice(-2).join() + '|' + [1, 2].slice(5).length"), "2,3|2,3|0");
+        assert_eq!(run("let a = [1, 2, 3, 4, 5]; let r = a.splice(1, 2, 'x', 'y', 'z'); r.join() + '|' + a.join()"), "2,3|1,x,y,z,4,5");
+        assert_eq!(run("let a = [1, 2, 3]; a.splice(1); a.join()"), "1");
+        assert_eq!(run("[1].concat([2, 3], 4, [[5]]).length"), "5");
+        assert_eq!(
+            run("[1, 2, 3].reverse().join() + [3, 1, 2].toReversed().join()"),
+            "3,2,12,1,3"
+        );
+        assert_eq!(
+            run("[1, 2, 3, 2].indexOf(2) + [1, 2, 3, 2].lastIndexOf(2) + [1].indexOf(5)"),
+            "3"
+        );
+        assert_eq!(
+            run("[1, NaN].includes(NaN) + '' + [1, 2].includes(3) + [1, 2, 3].includes(1, 1)"),
+            "truefalsefalse"
+        );
+        assert_eq!(run("[5, 8, 12].find(x => x > 6) + ',' + [5, 8, 12].findIndex(x => x > 6) + ',' + [5, 8, 12].findLast(x => x < 12) + ',' + [1].find(x => x > 3)"), "8,1,8,undefined");
+        assert_eq!(
+            run("[1, 2, 3, 4].filter(x => x % 2 == 0).join() + [1, 2, 3].map(x => x * x).join()"),
+            "2,41,4,9"
+        );
+        assert_eq!(
+            run("let s = 0; [1, 2, 3].forEach((x, i) => s += x * i); s"),
+            "8"
+        );
+        assert_eq!(run("[1, 2, 3, 4].reduce((a, b) => a + b) + ',' + [1, 2, 3].reduce((a, b) => a + b, 10) + ',' + [[1], [2]].reduceRight((a, b) => a.concat(b)).join()"), "10,16,2,1");
+        assert_eq!(
+            run("[].reduce((a, b) => a)"),
+            "error: Uncaught TypeError: reduce of empty array with no initial value"
+        );
+        assert_eq!(run("[1, 2, 3].some(x => x > 2) + '' + [1, 2, 3].every(x => x > 2) + [].every(x => false)"), "truefalsetrue");
+        assert_eq!(
+            run("[1, 2, 3, 4].fill(0, 1, 3).join() + new Array(3).fill(7).join()"),
+            "1,0,0,47,7,7"
+        );
+        assert_eq!(run("[1, [2, [3, [4]]]].flat().length + ',' + [1, [2, [3, [4]]]].flat(Infinity).join() + ',' + [1, 2].flatMap(x => [x, x * 10]).join()"), "3,1,2,3,4,1,10,2,20");
+        assert_eq!(run("[3, 1, 2].sort().join() + [10, 9, 1].sort().join() + [10, 9, 1].sort((a, b) => a - b).join()"), "1,2,31,10,91,9,10");
+        assert_eq!(run("let r = [{k: 1, v: 'a'}, {k: 0, v: 'b'}, {k: 1, v: 'c'}, {k: 0, v: 'd'}].sort((x, y) => x.k - y.k).map(o => o.v).join(''); r"), "bdac");
+        assert_eq!(run("[3, undefined, 1].sort().join()"), "1,3,");
+        assert_eq!(
+            run("let a = [3, 1, 2]; let b = a.toSorted(); a.join() + '|' + b.join()"),
+            "3,1,2|1,2,3"
+        );
+        assert_eq!(run("[1, 2, 3].at(-1) + [1, 2, 3].at(5)"), "NaN");
+        assert_eq!(
+            run("[7, 8].keys().join() + [7, 8].values().join() + [7, 8].entries().join(';')"),
+            "0,17,80,7;1,8"
+        );
+        assert_eq!(run("Array.from('abc').join() + Array.from({length: 3}, (v, i) => i * 2).join() + Array.from([1, 2], x => x + 1).join()"), "a,b,c0,2,42,3");
+        assert_eq!(
+            run("Array.from(new Set ? [] : []).length"),
+            "error: Uncaught ReferenceError: Set is not defined"
+        );
+        assert_eq!(run("Array.of(7, 8).length + Array.of(3)[0]"), "5");
+        assert_eq!(
+            run("Array.from((function*() { yield 1; yield 2; })()).join()"),
+            "1,2"
+        );
+        assert_eq!(run("[1, 2, 3].copyWithin(0, 1).join()"), "2,3,3");
+        assert_eq!(
+            run("[1, 2, 3].map(x => { throw 'e'; })"),
+            "error: Uncaught e"
+        );
+        assert_eq!(
+            run("[1,2,3].filter(1)"),
+            "error: Uncaught TypeError: callback is not a function"
+        );
     }
 
     #[test]
