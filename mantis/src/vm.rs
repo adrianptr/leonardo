@@ -285,6 +285,7 @@ impl Vm {
             num_params: chunk.num_params,
             has_rest: chunk.has_rest,
             is_arrow: chunk.is_arrow,
+            is_class: chunk.is_class,
             is_script: chunk.is_script,
             name: chunk.name.clone(),
         })
@@ -489,6 +490,71 @@ impl Vm {
                         }
                     };
                 }
+                Op::GetProto(d, s) => {
+                    reg!(d) = match reg!(s).as_object().and_then(|h| self.heap.object(h).proto) {
+                        Some(p) => Value::object(p),
+                        None => Value::NULL,
+                    };
+                }
+                Op::SetProto(o, s) => {
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
+                    let v = reg!(s);
+                    let proto = if v.is_null() {
+                        None
+                    } else {
+                        Some(v.as_object().ok_or(RuntimeError::Type(
+                            "class extends value is not a constructor or null",
+                        ))?)
+                    };
+                    self.heap.object_mut(h).proto = proto;
+                }
+                Op::LoadHome(d) => {
+                    reg!(d) = match closure.and_then(|h| self.function_data(h).home) {
+                        Some(h) => Value::object(h),
+                        None => Value::UNDEFINED,
+                    };
+                }
+                Op::SetHome(f, o) => {
+                    let (fh, oh) = (reg!(f).as_object(), reg!(o).as_object());
+                    if let (Some(fh), Some(oh)) = (fh, oh) {
+                        if let ObjectKind::Function(data) = &mut self.heap.object_mut(fh).kind {
+                            data.home = Some(oh);
+                        }
+                    }
+                }
+                Op::InitMethod(o, k, s) => {
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
+                    let v = reg!(s);
+                    self.define_method(h, Key::Name(name!(k)), v);
+                }
+                Op::InitMethodElem(o, kr, s) => {
+                    let h = reg!(o)
+                        .as_object()
+                        .ok_or(RuntimeError::Internal("object register"))?;
+                    let v = reg!(s);
+                    let key = self.key_of(reg!(kr))?;
+                    self.define_method(h, key, v);
+                }
+                Op::AdoptProps(t, r) => {
+                    let (this, result) = (reg!(t), reg!(r));
+                    if let (Some(a), Some(b)) = (this.as_object(), result.as_object()) {
+                        if a != b {
+                            let all: Vec<(PropertyKey, Property)> = {
+                                let from = self.heap.object(b);
+                                from.own_keys()
+                                    .filter_map(|k| from.get_own(k).map(|p| (k, *p)))
+                                    .collect()
+                            };
+                            for (k, p) in all {
+                                self.heap.define(a, k, p);
+                            }
+                        }
+                    }
+                }
                 Op::Unary(uop, d, s) => {
                     let v = reg!(s);
                     reg!(d) = self.unary(uop, v)?;
@@ -579,12 +645,18 @@ impl Vm {
                     } else {
                         None
                     };
+                    // Arrow functions use the `super` base of the function around them.
+                    let home = match (child.is_arrow, closure) {
+                        (true, Some(h)) => self.function_data(h).home,
+                        _ => None,
+                    };
                     let handle = self.heap.alloc_function(
                         Some(self.realm.function_prototype),
                         FunctionData {
                             proto: child,
                             upvalues,
                             this,
+                            home,
                         },
                     );
                     reg!(d) = Value::object(handle);
@@ -737,6 +809,36 @@ impl Vm {
                         Callable::No => return Err(RuntimeError::Type("value is not a function")),
                     }
                 }
+                Op::SuperCall(d, first, argc) => {
+                    burn!();
+                    let callee = reg!(first);
+                    let this = reg!(first + 1);
+                    if argc == u16::MAX {
+                        let items = self.array_items_of(reg!(first + 2))?;
+                        reg!(d) = self.call_value_with(callee, this, &items, true)?;
+                        continue;
+                    }
+                    let args_at = base + first as usize + 2;
+                    match self.callable(callee) {
+                        Callable::Closure(handle) => {
+                            self.frames.last_mut().expect("frame").pc = pc;
+                            let (p, b) =
+                                self.enter_closure(handle, this, args_at, argc as usize, d, true)?;
+                            proto = p;
+                            base = b;
+                            pc = 0;
+                            closure = Some(handle);
+                        }
+                        Callable::Native(func) => {
+                            let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                            let v = func(self, this, &args)?;
+                            reg!(d) = v;
+                        }
+                        Callable::No => {
+                            return Err(RuntimeError::Type("super constructor is not a function"))
+                        }
+                    }
+                }
                 Op::New(d, first, argc) => {
                     burn!();
                     let callee = reg!(first);
@@ -878,6 +980,11 @@ impl Vm {
             return Err(RuntimeError::StackOverflow);
         }
         let data = self.function_data(handle);
+        if data.proto.is_class && !construct {
+            return Err(RuntimeError::Type(
+                "class constructor cannot be invoked without new",
+            ));
+        }
         let callee_proto = data.proto.clone();
         let this = data.this.unwrap_or(this);
         let new_base = self.stack.len();
@@ -916,6 +1023,18 @@ impl Vm {
     /// Native code must not hold unrooted heap values in Rust locals across
     /// this call, because the script may trigger a collection.
     pub fn call_value(&mut self, f: Value, this: Value, args: &[Value]) -> RResult<Value> {
+        self.call_value_with(f, this, args, false)
+    }
+
+    /// Like `call_value`. With `construct` set, a class constructor may run on the
+    /// given `this`, as a `super` call does.
+    fn call_value_with(
+        &mut self,
+        f: Value,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> RResult<Value> {
         match self.callable(f) {
             Callable::No => Err(RuntimeError::Type("value is not a function")),
             Callable::Native(func) => func(self, this, args),
@@ -926,7 +1045,8 @@ impl Vm {
                 let args_at = self.stack.len();
                 self.stack.extend_from_slice(args);
                 let stop = self.frames.len();
-                if let Err(e) = self.enter_closure(handle, this, args_at, args.len(), 0, false) {
+                if let Err(e) = self.enter_closure(handle, this, args_at, args.len(), 0, construct)
+                {
                     self.stack.truncate(args_at);
                     return Err(e);
                 }
@@ -981,6 +1101,13 @@ impl Vm {
     }
 
     // Property access
+
+    fn array_items_of(&self, v: Value) -> RResult<Vec<Value>> {
+        match v.as_object().map(|h| &self.heap.object(h).kind) {
+            Some(ObjectKind::Array(items)) => Ok(items.clone()),
+            _ => Err(RuntimeError::Internal("not an array")),
+        }
+    }
 
     fn array_items_mut(&mut self, h: Handle) -> RResult<&mut Vec<Value>> {
         match &mut self.heap.object_mut(h).kind {
@@ -1213,6 +1340,18 @@ impl Vm {
             Property::Data {
                 value,
                 flags: DEFAULT_FLAGS,
+            },
+        );
+    }
+
+    fn define_method(&mut self, h: Handle, key: Key, value: Value) {
+        let k = self.pkey(key);
+        self.heap.define(
+            h,
+            k,
+            Property::Data {
+                value,
+                flags: WRITABLE | CONFIGURABLE,
             },
         );
     }
@@ -2367,6 +2506,111 @@ mod tests {
         assert_eq!(run("let x; x + 1"), "NaN");
         assert_eq!(run("let x = 40000; x + 40000"), "80000");
         assert_eq!(run("let x = 1; x - -3"), "4");
+    }
+
+    #[test]
+    fn spread_in_calls() {
+        assert_eq!(
+            run("function f(a, b, c) { return a + b + c; } f(...[1, 2, 3])"),
+            "6"
+        );
+        assert_eq!(
+            run("function f(a, b, c) { return a + b + c; } f(1, ...[2], 3)"),
+            "6"
+        );
+        assert_eq!(
+            run("let o = {k: 10, m(a, b) { return this.k + a + b; }}; o.m(...[1, 2])"),
+            "13"
+        );
+        assert_eq!(
+            run("function f(...r) { return r.length; } f(...[1,2], ...[3,4,5])"),
+            "5"
+        );
+    }
+
+    #[test]
+    fn classes() {
+        assert_eq!(
+            run("class A { constructor(x) { this.x = x; } get2() { return this.x * 2; } } new A(4).get2()"),
+            "8"
+        );
+        assert_eq!(run("class A {} typeof A"), "function");
+        assert_eq!(
+            run("class A { m() { return 1; } } let a = new A(); a instanceof A"),
+            "true"
+        );
+        assert_eq!(
+            run("class A { static make() { return new A(); } v() { return 7; } } A.make().v()"),
+            "7"
+        );
+        assert_eq!(
+            run("class A { get n() { return 5; } set n(v) { this._n = v; } } let a = new A(); a.n = 3; a.n + a._n"),
+            "8"
+        );
+        assert_eq!(
+            run("class A { f = 3; g = this.f + 1; } let a = new A(); a.f + a.g"),
+            "7"
+        );
+        assert_eq!(run("class A { static s = 9; } A.s"), "9");
+        assert_eq!(
+            run("class A { m() {} } let a = new A(); Object.keys(a).length + Object.keys(A.prototype).length"),
+            "0"
+        );
+        assert_eq!(
+            run("let foo = 1; class A { foo() { return foo; } } new A().foo()"),
+            "1"
+        );
+        assert_eq!(
+            run("class A { ['a' + 'b']() { return 2; } } new A().ab()"),
+            "2"
+        );
+        assert_eq!(run("let C = class { m() { return 6; } }; new C().m()"), "6");
+    }
+
+    #[test]
+    fn class_inheritance() {
+        let base = "class A { constructor(n) { this.n = n; } who() { return 'A' + this.n; } static s() { return 's'; } } ";
+        assert_eq!(
+            run(&format!("{base} class B extends A {{ who() {{ return 'B' + super.who(); }} }} new B(1).who()")),
+            "BA1"
+        );
+        assert_eq!(
+            run(&format!("{base} class B extends A {{ constructor() {{ super(5); this.m = 1; }} }} let b = new B(); b.n + b.m")),
+            "6"
+        );
+        assert_eq!(run(&format!("{base} class B extends A {{}} B.s()")), "s");
+        assert_eq!(
+            run(&format!(
+                "{base} class B extends A {{ static s() {{ return super.s() + 't'; }} }} B.s()"
+            )),
+            "st"
+        );
+        assert_eq!(
+            run(&format!("{base} class B extends A {{ f = 2; constructor() {{ super(1); this.g = this.f; }} }} new B().g")),
+            "2"
+        );
+        assert_eq!(
+            run(&format!(
+                "{base} class B extends A {{ constructor(...a) {{ super(...a); }} }} new B(3).n"
+            )),
+            "3"
+        );
+        assert_eq!(
+            run(&format!("{base} class B extends A {{ w() {{ return (() => super.who())(); }} }} new B(2).w()")),
+            "A2"
+        );
+        assert_eq!(
+            run("class E extends Error { constructor(m) { super(m); this.k = 1; } } let e = new E('boom'); e.message + e.k + (e instanceof Error)"),
+            "boom1true"
+        );
+    }
+
+    #[test]
+    fn class_constructor_needs_new() {
+        assert_eq!(
+            run("class A {} let r; try { A(); } catch (e) { r = e instanceof TypeError; } r"),
+            "true"
+        );
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub struct FunctionData {
     pub upvalues: Vec<Handle>,
     /// The `this` value fixed at creation, for arrow functions.
     pub this: Option<Value>,
+    /// The object whose prototype `super` refers to, for methods.
+    pub home: Option<Handle>,
 }
 
 /// A function implemented in Rust: `(machine, this, arguments)`.
@@ -440,6 +442,7 @@ impl Heap {
                         ObjectKind::Function(f) => {
                             work.extend(f.upvalues.iter().copied());
                             work.extend(f.this.and_then(|v| v.heap_handle()));
+                            work.extend(f.home);
                         }
                     }
                     for (key, property) in &object.entries {

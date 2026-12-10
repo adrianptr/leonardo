@@ -7,7 +7,9 @@
 
 use crate::ast::*;
 use crate::bytecode::*;
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -105,6 +107,14 @@ struct FnState {
     handlers: Vec<Handler>,
     /// The `finally` blocks that are active around the code being compiled, innermost last.
     finallys: Vec<FinallyCtx>,
+    /// Set while compiling a class constructor.
+    class_ctx: Option<Rc<ClassCtx>>,
+}
+
+/// What a constructor needs to know about its class.
+struct ClassCtx {
+    derived: bool,
+    fields: Vec<(PropKey, Option<Expr>)>,
 }
 
 impl FnState {
@@ -131,6 +141,7 @@ impl FnState {
             chain: None,
             handlers: Vec::new(),
             finallys: Vec::new(),
+            class_ctx: None,
         }
     }
 
@@ -145,6 +156,7 @@ impl FnState {
             num_params,
             has_rest,
             is_arrow: self.is_arrow,
+            is_class: self.class_ctx.is_some(),
             is_script: self.is_script,
             name: self.name,
         }
@@ -750,6 +762,26 @@ impl Compiler {
 
     /// Compiles a statement list, creating its function declarations first.
     fn stmt_list(&mut self, body: &[Stmt]) -> CResult<()> {
+        // A class declaration is a `let` binding holding a class expression.
+        if body
+            .iter()
+            .any(|s| matches!(s, Stmt::Class(c) if c.name.is_some()))
+        {
+            let converted: Vec<Stmt> = body
+                .iter()
+                .map(|s| match s {
+                    Stmt::Class(c) if c.name.is_some() => Stmt::Var(
+                        VarKind::Let,
+                        alloc::vec![Declarator {
+                            target: Pattern::Identifier(c.name.clone().unwrap_or_default()),
+                            init: Some(Expr::Class(c.clone())),
+                        }],
+                    ),
+                    other => other.clone(),
+                })
+                .collect();
+            return self.stmt_list(&converted);
+        }
         // Declare let and const names first, so functions compiled below can capture them.
         for s in body {
             let Stmt::Var(kind @ (VarKind::Let | VarKind::Const), decls) = s else {
@@ -1275,6 +1307,15 @@ impl Compiler {
 
     /// Compiles a function and returns its index in the current function table.
     fn function(&mut self, func: &Function, is_expression: bool) -> CResult<u32> {
+        self.function_in(func, is_expression, None)
+    }
+
+    fn function_in(
+        &mut self,
+        func: &Function,
+        is_expression: bool,
+        class_ctx: Option<Rc<ClassCtx>>,
+    ) -> CResult<u32> {
         let mut param_patterns: Vec<&Pattern> = func.params.iter().collect();
         if let Some(r) = &func.rest {
             param_patterns.push(r);
@@ -1286,6 +1327,7 @@ impl Compiler {
             func.name.clone(),
             captured,
         ));
+        self.f().class_ctx = class_ctx;
         let result = self.function_body(func, is_expression);
         let state = self.fns.pop().expect("function state");
         result?;
@@ -1343,6 +1385,11 @@ impl Compiler {
                 let reg = self.alloc()?;
                 self.emit(Op::LoadCallee(reg));
                 self.declare(name, reg, false, true)?;
+            }
+        }
+        if let Some(ctx) = self.f().class_ctx.clone() {
+            if !ctx.derived {
+                self.field_inits(&ctx)?;
             }
         }
         self.hoist_vars(&func.body)?;
@@ -1421,6 +1468,11 @@ impl Compiler {
                     self.emit(Op::Move(dst, 0));
                 }
             }
+            Expr::Super => {
+                self.emit(Op::LoadHome(dst));
+                self.emit(Op::GetProto(dst, dst));
+            }
+            Expr::Class(class) => self.class(class, dst)?,
             Expr::Ident(name) => match self.resolve(name)? {
                 Some(b) => self.read_binding(b, dst),
                 None => match name.as_str() {
@@ -1611,11 +1663,30 @@ impl Compiler {
     }
 
     fn call(&mut self, callee: &Expr, args: &[Expr], optional: bool, dst: Reg) -> CResult<()> {
-        if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
-            return unsupported();
+        let spread = args.iter().any(|a| matches!(a, Expr::Spread(_)));
+        if spread {
+            return self.call_spread(callee, args, optional, dst);
         }
         let first = self.alloc()?;
         match callee {
+            Expr::Super => {
+                let this = self.alloc()?;
+                self.emit(Op::LoadCallee(first));
+                self.emit(Op::GetProto(first, first));
+                self.emit(Op::Move(this, 0));
+            }
+            Expr::Member {
+                object,
+                prop,
+                optional: false,
+            } if matches!(**object, Expr::Super) => {
+                let this = self.alloc()?;
+                self.emit(Op::Move(this, 0));
+                let base = self.alloc()?;
+                self.expr_to(object, base)?;
+                self.member_get(first, base, prop)?;
+                self.f().next_reg = u32::from(this) + 1;
+            }
             Expr::Member {
                 object,
                 prop,
@@ -1656,7 +1727,262 @@ impl Compiler {
         if args.len() > u16::MAX as usize {
             return fail("too many arguments");
         }
-        self.emit(Op::Call(dst, first, args.len() as u16));
+        if matches!(callee, Expr::Super) {
+            self.emit(Op::SuperCall(dst, first, args.len() as u16));
+            self.after_super_call(dst)?;
+        } else {
+            self.emit(Op::Call(dst, first, args.len() as u16));
+        }
+        Ok(())
+    }
+
+    /// Emits a member read of `prop` on the object in `obj`.
+    fn member_get(&mut self, dst: Reg, obj: Reg, prop: &MemberProp) -> CResult<()> {
+        match prop {
+            MemberProp::Name(n) => {
+                let k = self.name_const(n)?;
+                self.emit(Op::GetProp(dst, obj, k));
+            }
+            MemberProp::Computed(c) => {
+                let mark = self.f().next_reg;
+                let kr = self.expr(c)?;
+                self.emit(Op::GetElem(dst, obj, kr));
+                self.f().next_reg = mark;
+            }
+        }
+        Ok(())
+    }
+
+    /// A call with spread arguments goes through `apply` with an argument array.
+    fn call_spread(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        optional: bool,
+        dst: Reg,
+    ) -> CResult<()> {
+        let first = self.alloc()?;
+        let func = self.alloc()?;
+        let this = self.alloc()?;
+        let mut array = self.alloc()?;
+        match callee {
+            Expr::Super => {
+                // Laid out for `SuperCall`: parent, this, argument array.
+                self.emit(Op::LoadCallee(first));
+                self.emit(Op::GetProto(first, first));
+                self.emit(Op::Move(func, 0));
+                array = this;
+            }
+            Expr::Member {
+                object,
+                prop,
+                optional: false,
+            } if matches!(**object, Expr::Super) => {
+                self.emit(Op::Move(this, 0));
+                self.expr_to(object, func)?;
+                self.member_get(func, func, prop)?;
+            }
+            Expr::Member {
+                object,
+                prop,
+                optional: member_optional,
+            } => {
+                self.chain_expr_to(object, this)?;
+                if *member_optional {
+                    self.chain_exit(this)?;
+                }
+                self.member_get(func, this, prop)?;
+            }
+            other => {
+                self.chain_expr_to(other, func)?;
+                self.emit(Op::LoadUndefined(this));
+            }
+        }
+        if optional {
+            self.chain_exit(func)?;
+        }
+        self.emit(Op::NewArray(array));
+        for a in args {
+            let mark = self.f().next_reg;
+            if let Expr::Spread(inner) = a {
+                let r = self.expr(inner)?;
+                self.emit(Op::ArraySpread(array, r));
+            } else {
+                let r = self.expr(a)?;
+                self.emit(Op::ArrayPush(array, r));
+            }
+            self.f().next_reg = mark;
+        }
+        if matches!(callee, Expr::Super) {
+            self.emit(Op::SuperCall(dst, first, u16::MAX));
+            self.after_super_call(dst)?;
+        } else {
+            let k = self.name_const("apply")?;
+            self.emit(Op::GetProp(first, func, k));
+            self.emit(Op::Call(dst, first, 2));
+        }
+        Ok(())
+    }
+
+    /// After `super(...)`: adopt what a native parent made, run field initializers,
+    /// and make the expression evaluate to `this`.
+    fn after_super_call(&mut self, dst: Reg) -> CResult<()> {
+        self.emit(Op::AdoptProps(0, dst));
+        if let Some(ctx) = self.f().class_ctx.clone() {
+            self.field_inits(&ctx)?;
+        }
+        if dst != 0 {
+            self.emit(Op::Move(dst, 0));
+        }
+        Ok(())
+    }
+
+    /// Defines the instance fields on `this`.
+    fn field_inits(&mut self, ctx: &ClassCtx) -> CResult<()> {
+        for (key, init) in &ctx.fields {
+            let mark = self.f().next_reg;
+            let v = self.alloc()?;
+            match init {
+                Some(e) => self.expr_to(e, v)?,
+                None => {
+                    self.emit(Op::LoadUndefined(v));
+                }
+            }
+            self.define_key(0, key, v)?;
+            self.f().next_reg = mark;
+        }
+        Ok(())
+    }
+
+    fn define_key(&mut self, obj: Reg, key: &PropKey, value: Reg) -> CResult<()> {
+        match key {
+            PropKey::Computed(c) => {
+                let kr = self.expr(c)?;
+                self.emit(Op::InitElem(obj, kr, value));
+            }
+            key => {
+                let k = self.name_const(&static_key(key))?;
+                self.emit(Op::InitProp(obj, k, value));
+            }
+        }
+        Ok(())
+    }
+
+    fn class(&mut self, class: &Class, dst: Reg) -> CResult<()> {
+        let mark = self.f().next_reg;
+        let ctor = self.alloc()?;
+        let proto = self.alloc()?;
+        let derived = class.superclass.is_some();
+        let sup = match &class.superclass {
+            Some(e) => {
+                let r = self.alloc()?;
+                self.expr_to(e, r)?;
+                Some(r)
+            }
+            None => None,
+        };
+        let declared = class
+            .members
+            .iter()
+            .find(|m| m.kind == MemberKind::Constructor && !m.is_static);
+        let func = match declared.and_then(|m| m.value.as_ref()) {
+            Some(Expr::Function(f)) => (**f).clone(),
+            _ => Function {
+                name: None,
+                params: Vec::new(),
+                rest: derived.then(|| Pattern::Identifier("args".into())),
+                body: if derived {
+                    alloc::vec![Stmt::Expr(Expr::Call {
+                        callee: Box::new(Expr::Super),
+                        args: alloc::vec![Expr::Spread(Box::new(Expr::Ident("args".into())))],
+                        optional: false,
+                    })]
+                } else {
+                    Vec::new()
+                },
+                is_arrow: false,
+            },
+        };
+        let fields = class
+            .members
+            .iter()
+            .filter(|m| m.kind == MemberKind::Field && !m.is_static)
+            .map(|m| (m.key.clone(), m.value.clone()))
+            .collect();
+        let ctx = Rc::new(ClassCtx { derived, fields });
+        let index = self.function_in(&func, false, Some(ctx))?;
+        self.emit(Op::Closure(ctor, index));
+        self.emit(Op::NewObject(proto));
+        if let Some(sup) = sup {
+            let t = self.alloc()?;
+            let k = self.name_const("prototype")?;
+            self.emit(Op::GetProp(t, sup, k));
+            self.emit(Op::SetProto(proto, t));
+            self.emit(Op::SetProto(ctor, sup));
+        }
+        let k = self.name_const("constructor")?;
+        self.emit(Op::InitMethod(proto, k, ctor));
+        let k = self.name_const("prototype")?;
+        self.emit(Op::InitMethod(ctor, k, proto));
+        self.emit(Op::SetHome(ctor, proto));
+        for m in &class.members {
+            let target = if m.is_static { ctor } else { proto };
+            let inner = self.f().next_reg;
+            match m.kind {
+                MemberKind::Constructor => {}
+                MemberKind::Method => {
+                    let Some(value) = &m.value else { continue };
+                    let fr = self.expr(value)?;
+                    self.emit(Op::SetHome(fr, target));
+                    match &m.key {
+                        PropKey::Computed(c) => {
+                            let kr = self.expr(c)?;
+                            self.emit(Op::InitMethodElem(target, kr, fr));
+                        }
+                        key => {
+                            let k = self.name_const(&static_key(key))?;
+                            self.emit(Op::InitMethod(target, k, fr));
+                        }
+                    }
+                }
+                MemberKind::Get | MemberKind::Set => {
+                    let Some(value) = &m.value else { continue };
+                    let kr = self.alloc()?;
+                    match &m.key {
+                        PropKey::Computed(c) => self.expr_to(c, kr)?,
+                        key => {
+                            let k = self.constant(Constant::Name(static_key(key)));
+                            self.emit(Op::LoadConst(kr, k));
+                        }
+                    }
+                    let fr = self.expr(value)?;
+                    self.emit(Op::SetHome(fr, target));
+                    self.emit(Op::DefineAccessor(
+                        target,
+                        kr,
+                        fr,
+                        m.kind == MemberKind::Set,
+                    ));
+                }
+                MemberKind::Field => {
+                    if m.is_static {
+                        let v = self.alloc()?;
+                        match &m.value {
+                            Some(e) => self.expr_to(e, v)?,
+                            None => {
+                                self.emit(Op::LoadUndefined(v));
+                            }
+                        }
+                        self.define_key(ctor, &m.key, v)?;
+                    }
+                }
+            }
+            self.f().next_reg = inner;
+        }
+        if dst != ctor {
+            self.emit(Op::Move(dst, ctor));
+        }
+        self.f().next_reg = mark;
         Ok(())
     }
 

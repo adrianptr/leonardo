@@ -26,12 +26,14 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Objects and arrays (literals, spread, getters and setters), member access, method calls and this, optional chaining, new with prototypes, instanceof, in, delete, global object, call and apply, native function support
 - [x] Exceptions: throw, try, catch, finally (including return, break and continue through finally), Error types as catchable objects, uncaught errors returned to the host, instruction budget (fuel) that ends runaway scripts uncatchably, limits on string and array sizes, fuzz test with random programs
 - [ ] Resilience follow ups: heap memory quota with an out of memory error, stack traces in errors, structured fuzzing of valid programs, auditing the remaining internal invariants that can still panic
-- [ ] Compiler and VM next slices: classes, destructuring, switch, for-in and for-of with iterators, template literals, spread in calls, arguments object, symbols, generators, async
+- [x] Classes (constructors, methods, getters and setters, static members, fields, extends, super calls and super member access, class constructors need new) and spread in calls
+- [ ] Class gaps to close later: private fields, static blocks, named class expression inner binding, subclassing native Array and Map, field initializers see constructor parameters
+- [ ] Compiler and VM next slices: destructuring, switch, for-in and for-of with iterators, template literals, arguments object, symbols, generators, async
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
-- [ ] Performance work (first measure, release build: fib(30) about 230 ms, 10M iteration loop about 0.9 s; the compiler still emits redundant moves for statements whose value is unused): specialized instructions, inline caches, hidden classes, benchmarks
+- [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
 - [ ] Host interface and serial console output from Mantis on bare metal
 - [x] Run in an emulator (QEMU) with a reproducible script

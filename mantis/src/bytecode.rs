@@ -64,6 +64,21 @@ pub enum Op {
     /// `Incr(dst, src, n)`: converts `src` to a number and adds `n`. Used for
     /// `++`, `--` and subtraction of a small integer.
     Incr(Reg, Reg, i16),
+    /// `GetProto(dst, object)`: the prototype of an object, or null.
+    GetProto(Reg, Reg),
+    /// `SetProto(object, proto)`: the prototype is an object or null.
+    SetProto(Reg, Reg),
+    /// Loads the home object of the running function, the base of `super` lookups.
+    LoadHome(Reg),
+    /// `SetHome(function, home object)`
+    SetHome(Reg, Reg),
+    /// Like `InitProp` but not enumerable, used for class methods.
+    InitMethod(Reg, u16, Reg),
+    /// Like `InitElem` but not enumerable.
+    InitMethodElem(Reg, Reg, Reg),
+    /// `AdoptProps(this, result)`: after a `super` call, copies the own properties
+    /// of a different object that a native parent constructor returned.
+    AdoptProps(Reg, Reg),
     Jump(u32),
     JumpIfFalse(Reg, u32),
     JumpIfTrue(Reg, u32),
@@ -123,6 +138,10 @@ pub enum Op {
     /// `Call(dst, first, argc)`. The callee is in `first`, `this` in `first + 1`
     /// and the arguments follow.
     Call(Reg, Reg, u16),
+    /// `SuperCall(dst, first, argc)`: calls the parent constructor on `this`, laid
+    /// out like `Call`. With `argc` equal to `u16::MAX` the arguments are the items
+    /// of the array in `first + 2`.
+    SuperCall(Reg, Reg, u16),
 }
 
 /// Marks a handler that does not store the exception.
@@ -168,6 +187,8 @@ pub struct Chunk {
     pub num_params: u16,
     pub has_rest: bool,
     pub is_arrow: bool,
+    /// A class constructor, which cannot be called without `new`.
+    pub is_class: bool,
     pub is_script: bool,
     pub name: Option<String>,
 }
@@ -184,6 +205,8 @@ pub struct Proto {
     pub num_params: u16,
     pub has_rest: bool,
     pub is_arrow: bool,
+    /// A class constructor, which cannot be called without `new`.
+    pub is_class: bool,
     pub is_script: bool,
     pub name: Option<String>,
 }
