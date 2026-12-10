@@ -42,6 +42,11 @@ impl Value {
         Value(TAG_PREFIX | ((kind as u64) << KIND_SHIFT) | payload as u64)
     }
 
+    /// The raw representation, identical for identical values.
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
     pub fn number(n: f64) -> Value {
         if n.is_nan() {
             Value(CANONICAL_NAN)

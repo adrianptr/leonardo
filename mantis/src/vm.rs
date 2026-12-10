@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 mod arrays;
+mod collections;
 mod json;
 mod numbers;
 mod objects;
@@ -2197,6 +2198,7 @@ impl Vm {
         arrays::install(self);
         objects::install(self);
         json::install(self);
+        collections::install(self);
     }
 
     // Conversions
@@ -2311,6 +2313,13 @@ impl Vm {
                     ObjectKind::Ordinary => text("[object Object]"),
                     ObjectKind::Generator(_) => text("[object Generator]"),
                     ObjectKind::Promise(_) => text("[object Promise]"),
+                    ObjectKind::Collection(c) => text(match (c.weak, c.is_set) {
+                        (false, false) => "[object Map]",
+                        (false, true) => "[object Set]",
+                        (true, false) => "[object WeakMap]",
+                        (true, true) => "[object WeakSet]",
+                    }),
+                    ObjectKind::CollectionIter(_) => text("[object Iterator]"),
                     ObjectKind::Native(n) => {
                         text(&alloc::format!("function {}() {{ [native code] }}", n.name))
                     }
@@ -3787,6 +3796,52 @@ mod tests {
     }
 
     #[test]
+    fn map_and_set() {
+        assert_eq!(
+            run("let m = new Map([[1, 'a'], ['1', 'b']]); m.set(NaN, 'n').set(-0, 'z'); m.get(1) + m.get('1') + m.get(NaN) + m.get(0) + m.size"),
+            "abnz4"
+        );
+        assert_eq!(run("let m = new Map(); let k = {}; m.set(k, 1); m.has(k) + ',' + m.has({}) + ',' + m.delete(k) + ',' + m.delete(k) + ',' + m.size"), "true,false,true,false,0");
+        assert_eq!(run("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let r = []; for (let [k, v] of m) r.push(k + v); r.join()"), "a1,b2,c3");
+        assert_eq!(run("let m = new Map([['a', 1], ['b', 2]]); [...m.keys()].join() + [...m.values()].join() + [...m.entries()].join(';')"), "a,b1,2a,1;b,2");
+        assert_eq!(run("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let r = []; for (let [k] of m) { r.push(k); if (k === 'a') { m.delete('b'); m.set('d', 4); } } r.join()"), "a,c,d");
+        assert_eq!(run("let s = new Set([1, 2, 2, 3, 1]); s.size + ':' + [...s].join() + s.has(2) + s.add(9).size + s.delete(1) + s.size"), "3:1,2,3true4true3");
+        assert_eq!(run("let r = []; new Set(['x', 'y']).forEach((v, k, s) => r.push(v + k + s.size)); r.join()"), "xx2,yy2");
+        assert_eq!(
+            run("let s = new Set('hello'); [...s].join('') + [...s.entries()][0].join()"),
+            "heloh,h"
+        );
+        assert_eq!(
+            run("let m = new Map([[1, 2]]); m.clear(); m.size + ',' + [...m].length"),
+            "0,0"
+        );
+        assert_eq!(run("let m = new Map(); for (let i = 0; i < 200; i++) m.set(i, i); for (let i = 0; i < 195; i++) m.delete(i); m.set('x', 1); [...m.keys()].join()"), "195,196,197,198,199,x");
+        assert_eq!(
+            run("let r; try { Map(); } catch (e) { r = e instanceof TypeError; } r"),
+            "true"
+        );
+        assert_eq!(
+            run("let r; try { new Map([1]); } catch (e) { r = e instanceof TypeError; } r"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn weak_collections() {
+        assert_eq!(run("let k = {}; let w = new WeakMap([[k, 5]]); w.get(k) + ',' + w.has(k) + ',' + w.has({}) + ',' + w.delete(k) + ',' + w.has(k)"), "5,true,false,true,false");
+        assert_eq!(run("let r; try { new WeakMap().set(1, 2); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(
+            run("let k = {}; let s = new WeakSet(); s.add(k); s.has(k) + ',' + s.has({})"),
+            "true,false"
+        );
+        // Entries whose key died are dropped, values stay alive while the key does.
+        assert_eq!(
+            run("let w = new WeakMap(); let keep = {}; w.set(keep, {n: 7}); for (let i = 0; i < 20000; i++) w.set({i}, {i}); let junk = []; for (let i = 0; i < 20000; i++) junk.push({i}); w.get(keep).n"),
+            "7"
+        );
+    }
+
+    #[test]
     fn json_parse_and_stringify() {
         assert_eq!(
             run(
@@ -3945,10 +4000,7 @@ mod tests {
             "0,17,80,7;1,8"
         );
         assert_eq!(run("Array.from('abc').join() + Array.from({length: 3}, (v, i) => i * 2).join() + Array.from([1, 2], x => x + 1).join()"), "a,b,c0,2,42,3");
-        assert_eq!(
-            run("Array.from(new Set ? [] : []).length"),
-            "error: Uncaught ReferenceError: Set is not defined"
-        );
+        assert_eq!(run("Array.from(new Set([1, 1, 2])).join()"), "1,2");
         assert_eq!(run("Array.of(7, 8).length + Array.of(3)[0]"), "5");
         assert_eq!(
             run("Array.from((function*() { yield 1; yield 2; })()).join()"),

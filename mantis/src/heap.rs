@@ -129,6 +129,108 @@ pub enum ObjectKind {
     Native(Box<NativeFunction>),
     Generator(Box<GeneratorData>),
     Promise(Box<PromiseData>),
+    /// A Map, Set, WeakMap or WeakSet.
+    Collection(Box<CollectionData>),
+    /// An iterator over a collection.
+    CollectionIter(Box<CollectionIter>),
+}
+
+/// How a collection compares keys (SameValueZero). Strings compare by content.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MapKey {
+    Num(u64),
+    Str(JsString),
+    Id(u64),
+}
+
+/// Entries in insertion order. Deleted entries leave a hole so iterators keep
+/// their position, holes are squeezed out when new keys are added.
+#[derive(Debug, Clone)]
+pub struct CollectionData {
+    pub weak: bool,
+    pub is_set: bool,
+    pub entries: Vec<Option<(Value, Value)>>,
+    pub index: BTreeMap<MapKey, usize>,
+    /// Bumped whenever the holes are squeezed out, which ends live iterators.
+    pub epoch: u32,
+}
+
+impl CollectionData {
+    pub fn new(weak: bool, is_set: bool) -> CollectionData {
+        CollectionData {
+            weak,
+            is_set,
+            entries: Vec::new(),
+            index: BTreeMap::new(),
+            epoch: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn get(&self, key: &MapKey) -> Option<(Value, Value)> {
+        self.index.get(key).and_then(|i| self.entries[*i])
+    }
+
+    pub fn insert(&mut self, key: MapKey, k: Value, v: Value) {
+        if let Some(i) = self.index.get(&key) {
+            self.entries[*i] = Some((k, v));
+            return;
+        }
+        if self.entries.len() > 16 && self.entries.len() > 2 * self.index.len() {
+            self.squeeze();
+        }
+        self.index.insert(key, self.entries.len());
+        self.entries.push(Some((k, v)));
+    }
+
+    pub fn remove(&mut self, key: &MapKey) -> bool {
+        match self.index.remove(key) {
+            Some(i) => {
+                self.entries[i] = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn squeeze(&mut self) {
+        let mut remap = alloc::vec![0usize; self.entries.len()];
+        let mut next = 0;
+        for i in 0..self.entries.len() {
+            if self.entries[i].is_some() {
+                self.entries.swap(next, i);
+                remap[i] = next;
+                next += 1;
+            }
+        }
+        self.entries.truncate(next);
+        for slot in self.index.values_mut() {
+            *slot = remap[*slot];
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CollectionIter {
+    pub collection: Handle,
+    pub epoch: u32,
+    pub pos: usize,
+    /// 0 keys, 1 values, 2 entries.
+    pub part: u8,
 }
 
 /// Objects with more own properties than this get a lookup index.
@@ -505,56 +607,106 @@ impl Heap {
             *m = false;
         }
         let mut work: Vec<Handle> = roots.iter().filter_map(|v| v.heap_handle()).collect();
-        while let Some(handle) = work.pop() {
-            let slot = handle.0 as usize;
-            if self.marks[slot] {
-                continue;
-            }
-            self.marks[slot] = true;
-            match &self.cells[slot] {
-                Cell::Free(_) | Cell::String(_) | Cell::Interned(_) => {}
-                Cell::Symbol(description) => work.extend(*description),
-                Cell::Box(value) => work.extend(value.heap_handle()),
-                Cell::Object(object) => {
-                    work.extend(object.proto);
-                    match &object.kind {
-                        ObjectKind::Ordinary => {}
-                        ObjectKind::Native(n) => {
-                            work.extend(n.data.iter().filter_map(|v| v.heap_handle()));
-                        }
-                        ObjectKind::Promise(p) => {
-                            work.extend(p.value.heap_handle());
-                            for r in &p.reactions {
-                                work.extend(r.on_fulfilled.heap_handle());
-                                work.extend(r.on_rejected.heap_handle());
-                                work.extend(r.derived);
+        let mut weak: Vec<Handle> = Vec::new();
+        loop {
+            while let Some(handle) = work.pop() {
+                let slot = handle.0 as usize;
+                if self.marks[slot] {
+                    continue;
+                }
+                self.marks[slot] = true;
+                match &self.cells[slot] {
+                    Cell::Free(_) | Cell::String(_) | Cell::Interned(_) => {}
+                    Cell::Symbol(description) => work.extend(*description),
+                    Cell::Box(value) => work.extend(value.heap_handle()),
+                    Cell::Object(object) => {
+                        work.extend(object.proto);
+                        match &object.kind {
+                            ObjectKind::Ordinary => {}
+                            ObjectKind::Collection(c) => {
+                                if c.weak {
+                                    weak.push(handle);
+                                } else {
+                                    for (k, v) in c.entries.iter().flatten() {
+                                        work.extend(k.heap_handle());
+                                        work.extend(v.heap_handle());
+                                    }
+                                }
+                            }
+                            ObjectKind::CollectionIter(i) => work.push(i.collection),
+                            ObjectKind::Native(n) => {
+                                work.extend(n.data.iter().filter_map(|v| v.heap_handle()));
+                            }
+                            ObjectKind::Promise(p) => {
+                                work.extend(p.value.heap_handle());
+                                for r in &p.reactions {
+                                    work.extend(r.on_fulfilled.heap_handle());
+                                    work.extend(r.on_rejected.heap_handle());
+                                    work.extend(r.derived);
+                                }
+                            }
+                            ObjectKind::Generator(g) => {
+                                work.push(g.closure);
+                                work.extend(g.promise);
+                                work.extend(g.regs.iter().filter_map(|v| v.heap_handle()));
+                            }
+                            ObjectKind::Array(items) => {
+                                work.extend(items.iter().filter_map(|v| v.heap_handle()));
+                            }
+                            ObjectKind::Function(f) => {
+                                work.extend(f.upvalues.iter().copied());
+                                work.extend(f.this.and_then(|v| v.heap_handle()));
+                                work.extend(f.home);
                             }
                         }
-                        ObjectKind::Generator(g) => {
-                            work.push(g.closure);
-                            work.extend(g.promise);
-                            work.extend(g.regs.iter().filter_map(|v| v.heap_handle()));
-                        }
-                        ObjectKind::Array(items) => {
-                            work.extend(items.iter().filter_map(|v| v.heap_handle()));
-                        }
-                        ObjectKind::Function(f) => {
-                            work.extend(f.upvalues.iter().copied());
-                            work.extend(f.this.and_then(|v| v.heap_handle()));
-                            work.extend(f.home);
+                        for (key, property) in &object.entries {
+                            match key {
+                                PropertyKey::String(h) | PropertyKey::Symbol(h) => work.push(*h),
+                            }
+                            match property {
+                                Property::Data { value, .. } => work.extend(value.heap_handle()),
+                                Property::Accessor { get, set, .. } => {
+                                    work.extend(get.heap_handle());
+                                    work.extend(set.heap_handle());
+                                }
+                            }
                         }
                     }
-                    for (key, property) in &object.entries {
-                        match key {
-                            PropertyKey::String(h) | PropertyKey::Symbol(h) => work.push(*h),
-                        }
-                        match property {
-                            Property::Data { value, .. } => work.extend(value.heap_handle()),
-                            Property::Accessor { get, set, .. } => {
-                                work.extend(get.heap_handle());
-                                work.extend(set.heap_handle());
+                }
+            }
+            // Values of weak collections stay alive while their key does.
+            for w in &weak {
+                if let Cell::Object(o) = &self.cells[w.0 as usize] {
+                    if let ObjectKind::Collection(c) = &o.kind {
+                        for (k, v) in c.entries.iter().flatten() {
+                            let key_alive =
+                                k.heap_handle().is_none_or(|h| self.marks[h.0 as usize]);
+                            if let (true, Some(h)) = (key_alive, v.heap_handle()) {
+                                if !self.marks[h.0 as usize] {
+                                    work.push(h);
+                                }
                             }
                         }
+                    }
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+        }
+        // Weak collections forget the entries whose key died.
+        for w in &weak {
+            if let Cell::Object(o) = &mut self.cells[w.0 as usize] {
+                if let ObjectKind::Collection(c) = &mut o.kind {
+                    let dead: Vec<Value> = c
+                        .entries
+                        .iter()
+                        .flatten()
+                        .filter(|(k, _)| k.heap_handle().is_some_and(|h| !self.marks[h.0 as usize]))
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for k in dead {
+                        c.remove(&MapKey::Id(k.bits()));
                     }
                 }
             }
