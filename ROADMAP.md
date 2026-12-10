@@ -21,8 +21,11 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Parser and AST for the ES2015+ subset (statements, destructuring, arrows, classes, optional chaining)
 - [ ] Lexer and parser gaps to close later (template literals, regular expressions, modules, generators, async, private class fields, getters in classes edge cases)
 - [x] Value representation (NaN boxing)
-- [ ] Bytecode compiler (register based)
-- [ ] Bytecode virtual machine and core objects
+- [x] Register bytecode, compiler and VM, first slice (expressions, local variables, blocks, if, loops, break, continue, labels)
+- [ ] Compiler and VM next slices: functions and closures, calls and stack frames, objects and arrays literals and member access, classes, destructuring, exceptions (throw, try), switch, for-in and for-of, template literals
+- [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
+- [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
+- [ ] Performance work: specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
 - [ ] Host interface and serial console output from the engine on bare metal
 - [x] Run in an emulator (QEMU) with a reproducible script

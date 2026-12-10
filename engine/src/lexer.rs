@@ -378,25 +378,37 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Parses a decimal floating point literal without relying on `std`.
-fn parse_f64(text: &str) -> Option<f64> {
-    let (mantissa, exponent) = match text.split_once('e') {
+/// Parses an unsigned decimal literal such as `12`, `1.5`, `.5` or `2e-3`.
+pub(crate) fn parse_decimal(text: &str) -> Option<f64> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
         None => (text, 0),
     };
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
     let mut value = 0f64;
     for c in int_part.chars().chain(frac_part.chars()) {
         value = value * 10.0 + c.to_digit(10)? as f64;
     }
-    let scale = exponent - frac_part.len() as i32;
-    Some(value * pow10(scale))
+    let scale = exponent.saturating_sub(frac_part.len() as i32);
+    // Dividing by an exact power of ten rounds better than multiplying by an inexact one.
+    Some(if scale < 0 {
+        value / pow10(scale.unsigned_abs())
+    } else {
+        value * pow10(scale as u32)
+    })
 }
 
-fn pow10(exp: i32) -> f64 {
+fn parse_f64(text: &str) -> Option<f64> {
+    parse_decimal(text)
+}
+
+fn pow10(exp: u32) -> f64 {
     let mut result = 1f64;
-    let mut base = if exp < 0 { 0.1f64 } else { 10.0f64 };
-    let mut n = exp.unsigned_abs();
+    let mut base = 10f64;
+    let mut n = exp;
     while n > 0 {
         if n & 1 == 1 {
             result *= base;
@@ -461,9 +473,22 @@ mod tests {
     }
 
     #[test]
+    fn decimal_literals_are_correctly_rounded() {
+        assert_eq!(
+            kinds("0.3 0.1 1e22 2.5e-5")[..4],
+            [
+                TokenKind::Number(0.3),
+                TokenKind::Number(0.1),
+                TokenKind::Number(1e22),
+                TokenKind::Number(2.5e-5),
+            ]
+        );
+    }
+
+    #[test]
     fn strings_and_escapes() {
         assert_eq!(
-            kinds(r#"'a\n' "A\x42\u{43}""#)[..2],
+            kinds(r#"'a\n' "\u0041\x42\u{43}""#)[..2],
             [
                 TokenKind::String("a\n".into()),
                 TokenKind::String("ABC".into())

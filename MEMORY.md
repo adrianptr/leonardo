@@ -34,3 +34,4 @@ Choices and conventions of the project. Update this file whenever a new decision
 - 2026-12-10 Parser and AST done (recursive descent, depth limit 200 for kernel stack safety). Known gaps listed in ROADMAP.
 - 2026-12-10 VM is register based. Values use 64 bit NaN boxing with 32 bit heap handles. GC will be mark and sweep.
 - 2026-12-10 Heap done. Strings are UTF-16, property keys are interned handles, GC roots are passed explicitly by the caller (the VM), interned strings are weak. Hidden classes and generational GC are possible later optimizations.
+- 2026-12-10 First compiler and VM slice done. Top level variables are registers for now (no global object yet). Register 0 is the script completion value. f64 math helpers (trunc, pow) are hand written because core has no libm.
