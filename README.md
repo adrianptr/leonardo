@@ -23,6 +23,10 @@ Leonardo is an experimental research project that aims to create something relat
 - GPU accelerated graphics engine, with a lightweight graphics mode as fallback
 - No runtime dependencies
 
+## Mantis
+
+Mantis is the JavaScript engine of Leonardo. It is written from scratch in Rust with no dependencies, and it is built around a fast register based bytecode virtual machine. The core is `no_std`, so the same code runs on the bare metal kernel, runs applications, and will later ship as a standalone runtime with a command line shell for Windows, macOS and Linux. Its source lives in the [mantis](mantis) folder.
+
 ## Status
 
 Version 0.0.0. A minimal UEFI image boots in QEMU and prints the Leonardo banner. See [ROADMAP.md](ROADMAP.md) for progress.
