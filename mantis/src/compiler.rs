@@ -73,7 +73,14 @@ struct LoopCtx {
 #[derive(Clone, Copy)]
 enum Binding {
     Local(Var),
-    Upvalue { idx: u16, is_const: bool },
+    Upvalue {
+        idx: u16,
+        is_const: bool,
+    },
+    /// A property of the global object, by name constant.
+    Global {
+        k: u16,
+    },
 }
 
 struct FnState {
@@ -91,6 +98,8 @@ struct FnState {
     is_script: bool,
     is_arrow: bool,
     name: Option<String>,
+    /// Jumps taken when an optional chain short circuits, while one is being compiled.
+    chain: Option<Vec<usize>>,
 }
 
 impl FnState {
@@ -114,6 +123,7 @@ impl FnState {
             is_script,
             is_arrow,
             name,
+            chain: None,
         }
     }
 
@@ -464,6 +474,8 @@ fn bin_op(op: &str) -> Option<BinOp> {
         "!==" => BinOp::StrictNe,
         "<" => BinOp::Lt,
         "<=" => BinOp::Le,
+        "in" => BinOp::In,
+        "instanceof" => BinOp::InstanceOf,
         ">" => BinOp::Gt,
         ">=" => BinOp::Ge,
         _ => return None,
@@ -497,6 +509,7 @@ impl Compiler {
             Op::JumpIfFalse(r, _) => Op::JumpIfFalse(r, target),
             Op::JumpIfTrue(r, _) => Op::JumpIfTrue(r, target),
             Op::JumpIfNotNullish(r, _) => Op::JumpIfNotNullish(r, target),
+            Op::JumpIfNullish(r, _) => Op::JumpIfNullish(r, target),
             Op::JumpIfNotUndefined(r, _) => Op::JumpIfNotUndefined(r, target),
             other => other,
         };
@@ -522,7 +535,9 @@ impl Compiler {
         let f = self.f();
         let existing = f.constants.iter().position(|k| match (k, &c) {
             (Constant::Number(a), Constant::Number(b)) => a.to_bits() == b.to_bits(),
-            (Constant::String(a), Constant::String(b)) => a == b,
+            (Constant::String(a), Constant::String(b)) | (Constant::Name(a), Constant::Name(b)) => {
+                a == b
+            }
             _ => false,
         });
         match existing {
@@ -535,6 +550,11 @@ impl Compiler {
     }
 
     // Names and bindings
+
+    fn name_const(&mut self, name: &str) -> CResult<u16> {
+        let k = self.constant(Constant::Name(name.into()));
+        u16::try_from(k).or_else(|_| fail("too many constants"))
+    }
 
     fn is_captured(&mut self, name: &str) -> bool {
         self.f().captured.contains(name)
@@ -604,6 +624,7 @@ impl Compiler {
                 (UpvalueDesc::Local(v.reg), v.is_const)
             }
             Some(Binding::Upvalue { idx, is_const }) => (UpvalueDesc::Upvalue(idx), is_const),
+            Some(Binding::Global { .. }) => return Ok(None),
         };
         let f = &mut self.fns[level];
         f.upvalues.push((name.into(), desc, is_const));
@@ -626,6 +647,9 @@ impl Compiler {
             Binding::Upvalue { idx, .. } => {
                 self.emit(Op::GetUpvalue(dst, idx));
             }
+            Binding::Global { k } => {
+                self.emit(Op::GetGlobal(dst, k));
+            }
         }
     }
 
@@ -642,13 +666,18 @@ impl Compiler {
             Binding::Upvalue { idx, .. } => {
                 self.emit(Op::SetUpvalue(idx, src));
             }
+            Binding::Global { k } => {
+                self.emit(Op::SetGlobal(k, src));
+            }
         }
     }
 
     /// Resolves an assignment target, rejecting constants and unknown names.
     fn write_target(&mut self, name: &str) -> CResult<Binding> {
         match self.resolve(name)? {
-            None => fail("undeclared variable"),
+            None => Ok(Binding::Global {
+                k: self.name_const(name)?,
+            }),
             Some(b @ Binding::Local(Var { is_const, .. }))
             | Some(b @ Binding::Upvalue { is_const, .. }) => {
                 if is_const {
@@ -657,6 +686,7 @@ impl Compiler {
                     Ok(b)
                 }
             }
+            Some(b) => Ok(b),
         }
     }
 
@@ -757,7 +787,16 @@ impl Compiler {
     fn stmt_inner(&mut self, stmt: &Stmt) -> CResult<()> {
         match stmt {
             Stmt::Empty | Stmt::Function(_) => Ok(()),
-            Stmt::Expr(e) => self.expr_to(e, 0),
+            Stmt::Expr(e) => {
+                // Only a script keeps the value of its last expression, in register 0.
+                // In a function register 0 holds `this`.
+                if self.f().is_script {
+                    self.expr_to(e, 0)
+                } else {
+                    let t = self.alloc()?;
+                    self.expr_to(e, t)
+                }
+            }
             Stmt::Var(kind, decls) => self.var_decl(*kind, decls),
             Stmt::Block(body) => {
                 let mark = self.push_scope();
@@ -982,7 +1021,7 @@ impl Compiler {
                 VarKind::Var => {
                     if let Some(init) = &d.init {
                         let Some(binding) = self.resolve(name)? else {
-                            return fail("undeclared variable");
+                            return fail("internal: hoisted variable missing");
                         };
                         let mark = self.f().next_reg;
                         let t = self.alloc()?;
@@ -1201,18 +1240,52 @@ impl Compiler {
                     }
                     "NaN" => self.load_number(dst, f64::NAN),
                     "Infinity" => self.load_number(dst, f64::INFINITY),
-                    _ => return fail("undeclared variable"),
+                    _ => {
+                        let k = self.name_const(name)?;
+                        self.emit(Op::GetGlobal(dst, k));
+                    }
                 },
             },
             Expr::Function(func) => {
                 let index = self.function(func, true)?;
                 self.emit(Op::Closure(dst, index));
             }
-            Expr::Call {
-                callee,
-                args,
-                optional,
-            } => self.call(callee, args, *optional, dst)?,
+            Expr::Member { .. } | Expr::Call { .. } => self.chain_top(e, dst)?,
+            Expr::New(callee, args) => {
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    return unsupported();
+                }
+                let first = self.alloc()?;
+                self.expr_to(callee, first)?;
+                let this = self.alloc()?;
+                self.emit(Op::LoadUndefined(this));
+                for a in args {
+                    let r = self.alloc()?;
+                    self.expr_to(a, r)?;
+                }
+                self.emit(Op::New(dst, first, args.len() as u16));
+            }
+            Expr::Object(props) => self.object_literal(props, dst)?,
+            Expr::Array(items) => {
+                self.emit(Op::NewArray(dst));
+                for item in items {
+                    match item {
+                        None => {
+                            let t = self.alloc()?;
+                            self.emit(Op::LoadUndefined(t));
+                            self.emit(Op::ArrayPush(dst, t));
+                        }
+                        Some(Expr::Spread(inner)) => {
+                            let r = self.expr(inner)?;
+                            self.emit(Op::ArraySpread(dst, r));
+                        }
+                        Some(e) => {
+                            let r = self.expr(e)?;
+                            self.emit(Op::ArrayPush(dst, r));
+                        }
+                    }
+                }
+            }
             Expr::Unary(op, arg) => self.unary(op, arg, dst)?,
             Expr::Update { op, prefix, arg } => self.update(op, *prefix, arg, dst)?,
             Expr::Binary(op, left, right) => {
@@ -1255,21 +1328,129 @@ impl Compiler {
         Ok(())
     }
 
+    /// Compiles a member access or call that is not itself part of a longer chain.
+    fn chain_top(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
+        let outer = self.f().chain.replace(Vec::new());
+        let result = self.member_call_inner(e, dst);
+        let exits = self.f().chain.take().unwrap_or_default();
+        self.f().chain = outer;
+        result?;
+        if !exits.is_empty() {
+            let over = self.emit(Op::Jump(0));
+            for exit in exits {
+                self.patch_here(exit);
+            }
+            self.emit(Op::LoadUndefined(dst));
+            self.patch_here(over);
+        }
+        Ok(())
+    }
+
+    fn member_call_inner(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
+        match e {
+            Expr::Member {
+                object,
+                prop,
+                optional,
+            } => {
+                let o = self.chain_operand(object)?;
+                if *optional {
+                    self.chain_exit(o)?;
+                }
+                match prop {
+                    MemberProp::Name(n) => {
+                        let k = self.name_const(n)?;
+                        self.emit(Op::GetProp(dst, o, k));
+                    }
+                    MemberProp::Computed(c) => {
+                        let kr = self.expr(c)?;
+                        self.emit(Op::GetElem(dst, o, kr));
+                    }
+                }
+                Ok(())
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => self.call(callee, args, *optional, dst),
+            _ => unsupported(),
+        }
+    }
+
+    fn chain_exit(&mut self, reg: Reg) -> CResult<()> {
+        let at = self.emit(Op::JumpIfNullish(reg, 0));
+        match self.f().chain.as_mut() {
+            Some(exits) => {
+                exits.push(at);
+                Ok(())
+            }
+            None => fail("internal: optional chain outside of a chain"),
+        }
+    }
+
+    /// Evaluates the object of a member access or the callee of a call,
+    /// staying inside the current optional chain.
+    fn chain_operand(&mut self, e: &Expr) -> CResult<Reg> {
+        if matches!(e, Expr::Member { .. } | Expr::Call { .. }) {
+            let t = self.alloc()?;
+            self.member_call_inner(e, t)?;
+            Ok(t)
+        } else {
+            self.expr(e)
+        }
+    }
+
+    fn chain_expr_to(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
+        if matches!(e, Expr::Member { .. } | Expr::Call { .. }) {
+            let mark = self.f().next_reg;
+            let result = self.member_call_inner(e, dst);
+            self.f().next_reg = mark;
+            result
+        } else {
+            self.expr_to(e, dst)
+        }
+    }
+
     fn call(&mut self, callee: &Expr, args: &[Expr], optional: bool, dst: Reg) -> CResult<()> {
         if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
             return unsupported();
         }
         let first = self.alloc()?;
-        self.expr_to(callee, first)?;
-        let mut short = None;
-        if optional {
-            let to_call = self.emit(Op::JumpIfNotNullish(first, 0));
-            self.emit(Op::LoadUndefined(dst));
-            short = Some(self.emit(Op::Jump(0)));
-            self.patch_here(to_call);
+        match callee {
+            Expr::Member {
+                object,
+                prop,
+                optional: member_optional,
+            } => {
+                let this = self.alloc()?;
+                self.chain_expr_to(object, this)?;
+                if *member_optional {
+                    self.chain_exit(this)?;
+                }
+                match prop {
+                    MemberProp::Name(n) => {
+                        let k = self.name_const(n)?;
+                        self.emit(Op::GetProp(first, this, k));
+                    }
+                    MemberProp::Computed(c) => {
+                        // The key register is freed so the arguments stay next to `this`.
+                        let mark = self.f().next_reg;
+                        let kr = self.expr(c)?;
+                        self.emit(Op::GetElem(first, this, kr));
+                        self.f().next_reg = mark;
+                    }
+                }
+            }
+            other => {
+                self.chain_expr_to(other, first)?;
+                let this = self.alloc()?;
+                self.emit(Op::LoadUndefined(this));
+            }
         }
-        let this = self.alloc()?;
-        self.emit(Op::LoadUndefined(this));
+        if optional {
+            self.chain_exit(first)?;
+        }
         for a in args {
             let r = self.alloc()?;
             self.expr_to(a, r)?;
@@ -1278,8 +1459,43 @@ impl Compiler {
             return fail("too many arguments");
         }
         self.emit(Op::Call(dst, first, args.len() as u16));
-        if let Some(short) = short {
-            self.patch_here(short);
+        Ok(())
+    }
+
+    fn object_literal(&mut self, props: &[Property], dst: Reg) -> CResult<()> {
+        self.emit(Op::NewObject(dst));
+        for p in props {
+            match p.kind {
+                PropKind::Spread => {
+                    let r = self.expr(&p.value)?;
+                    self.emit(Op::CopyProps(dst, r));
+                }
+                PropKind::Init | PropKind::Method => match &p.key {
+                    PropKey::Computed(c) => {
+                        let kr = self.expr(c)?;
+                        let vr = self.expr(&p.value)?;
+                        self.emit(Op::InitElem(dst, kr, vr));
+                    }
+                    key => {
+                        let name = static_key(key);
+                        let k = self.name_const(&name)?;
+                        let vr = self.expr(&p.value)?;
+                        self.emit(Op::InitProp(dst, k, vr));
+                    }
+                },
+                PropKind::Get | PropKind::Set => {
+                    let kr = self.alloc()?;
+                    match &p.key {
+                        PropKey::Computed(c) => self.expr_to(c, kr)?,
+                        key => {
+                            let k = self.constant(Constant::Name(static_key(key)));
+                            self.emit(Op::LoadConst(kr, k));
+                        }
+                    }
+                    let fr = self.expr(&p.value)?;
+                    self.emit(Op::DefineAccessor(dst, kr, fr, p.kind == PropKind::Set));
+                }
+            }
         }
         Ok(())
     }
@@ -1307,12 +1523,34 @@ impl Compiler {
                     if self.resolve(name)?.is_none()
                         && !matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
                     {
-                        let k = self.constant(Constant::String("undefined".into()));
-                        self.emit(Op::LoadConst(dst, k));
+                        let k = self.name_const(name)?;
+                        self.emit(Op::TypeofGlobal(dst, k));
                         return Ok(());
                     }
                 }
                 UnOp::Typeof
+            }
+            "delete" => {
+                if let Expr::Member {
+                    object,
+                    prop,
+                    optional: false,
+                } = arg
+                {
+                    let o = self.expr(object)?;
+                    let kr = self.alloc()?;
+                    match prop {
+                        MemberProp::Name(n) => {
+                            let k = self.constant(Constant::Name(n.clone()));
+                            self.emit(Op::LoadConst(kr, k));
+                        }
+                        MemberProp::Computed(c) => self.expr_to(c, kr)?,
+                    }
+                    self.emit(Op::Delete(dst, o, kr));
+                } else {
+                    self.emit(Op::LoadBool(dst, true));
+                }
+                return Ok(());
             }
             "void" => {
                 let t = self.alloc()?;
@@ -1327,19 +1565,73 @@ impl Compiler {
         Ok(())
     }
 
+    /// Resolves the target of an assignment or update, evaluating its object and key.
+    fn target_of_expr(&mut self, e: &Expr) -> CResult<Target> {
+        match e {
+            Expr::Ident(name) => Ok(Target::Binding(self.write_target(name)?)),
+            Expr::Member {
+                object,
+                prop,
+                optional: false,
+            } => {
+                let obj = self.expr(object)?;
+                match prop {
+                    MemberProp::Name(n) => Ok(Target::Prop {
+                        obj,
+                        key: self.name_const(n)?,
+                    }),
+                    MemberProp::Computed(c) => Ok(Target::Elem {
+                        obj,
+                        key: self.expr(c)?,
+                    }),
+                }
+            }
+            _ => unsupported(),
+        }
+    }
+
+    fn target_of_pattern(&mut self, p: &Pattern) -> CResult<Target> {
+        match p {
+            Pattern::Identifier(name) => Ok(Target::Binding(self.write_target(name)?)),
+            Pattern::Expr(e) => self.target_of_expr(e),
+            _ => unsupported(),
+        }
+    }
+
+    fn read_target(&mut self, t: Target, dst: Reg) {
+        match t {
+            Target::Binding(b) => self.read_binding(b, dst),
+            Target::Prop { obj, key } => {
+                self.emit(Op::GetProp(dst, obj, key));
+            }
+            Target::Elem { obj, key } => {
+                self.emit(Op::GetElem(dst, obj, key));
+            }
+        }
+    }
+
+    fn put_target(&mut self, t: Target, src: Reg) {
+        match t {
+            Target::Binding(b) => self.write_binding(b, src),
+            Target::Prop { obj, key } => {
+                self.emit(Op::SetProp(obj, key, src));
+            }
+            Target::Elem { obj, key } => {
+                self.emit(Op::SetElem(obj, key, src));
+            }
+        }
+    }
+
     fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Reg) -> CResult<()> {
-        let Expr::Ident(name) = arg else {
-            return unsupported();
-        };
-        let binding = self.write_target(name)?;
+        let target = self.target_of_expr(arg)?;
         let bop = if op == "++" { BinOp::Add } else { BinOp::Sub };
         let one = self.alloc()?;
         self.emit(Op::LoadInt(one, 1));
-        if let Binding::Local(Var {
+        if let Target::Binding(Binding::Local(Var {
             reg: var,
             boxed: false,
             ..
-        }) = binding
+        })) = target
         {
             if prefix {
                 self.emit(Op::Unary(UnOp::ToNumber, var, var));
@@ -1356,27 +1648,24 @@ impl Compiler {
             return Ok(());
         }
         let old = self.alloc()?;
-        self.read_binding(binding, old);
+        self.read_target(target, old);
         self.emit(Op::Unary(UnOp::ToNumber, old, old));
         let new = self.alloc()?;
         self.emit(Op::Binary(bop, new, old, one));
-        self.write_binding(binding, new);
+        self.put_target(target, new);
         self.emit(Op::Move(dst, if prefix { new } else { old }));
         Ok(())
     }
 
     fn assign(&mut self, op: &str, target: &Pattern, value: &Expr, dst: Reg) -> CResult<()> {
-        let Pattern::Identifier(name) = target else {
-            return unsupported();
-        };
-        let binding = self.write_target(name)?;
-        let Binding::Local(Var {
+        let target = self.target_of_pattern(target)?;
+        let Target::Binding(Binding::Local(Var {
             reg: var,
             boxed: false,
             ..
-        }) = binding
+        })) = target
         else {
-            return self.assign_indirect(op, binding, value, dst);
+            return self.assign_indirect(op, target, value, dst);
         };
         match op {
             "=" => self.assign_value(value, var)?,
@@ -1410,42 +1699,53 @@ impl Compiler {
         Ok(())
     }
 
-    /// Assignment to a boxed variable or an upvalue, always through a temporary.
-    fn assign_indirect(
-        &mut self,
-        op: &str,
-        binding: Binding,
-        value: &Expr,
-        dst: Reg,
-    ) -> CResult<()> {
+    /// Assignment to anything but an unboxed local, always through a temporary.
+    fn assign_indirect(&mut self, op: &str, target: Target, value: &Expr, dst: Reg) -> CResult<()> {
         let t = self.alloc()?;
         match op {
             "=" => {
                 self.expr_to(value, t)?;
-                self.write_binding(binding, t);
+                self.put_target(target, t);
             }
             "&&=" | "||=" | "??=" => {
-                self.read_binding(binding, t);
+                self.read_target(target, t);
                 let skip = match op {
                     "&&=" => self.emit(Op::JumpIfFalse(t, 0)),
                     "||=" => self.emit(Op::JumpIfTrue(t, 0)),
                     _ => self.emit(Op::JumpIfNotNullish(t, 0)),
                 };
                 self.expr_to(value, t)?;
-                self.write_binding(binding, t);
+                self.put_target(target, t);
                 self.patch_here(skip);
             }
             _ => {
                 let Some(bop) = bin_op(&op[..op.len() - 1]) else {
                     return unsupported();
                 };
-                self.read_binding(binding, t);
+                self.read_target(target, t);
                 let r = self.expr(value)?;
                 self.emit(Op::Binary(bop, t, t, r));
-                self.write_binding(binding, t);
+                self.put_target(target, t);
             }
         }
         self.emit(Op::Move(dst, t));
         Ok(())
     }
+}
+
+/// The name of a property key that is known at compile time.
+fn static_key(key: &PropKey) -> String {
+    match key {
+        PropKey::Name(n) => n.clone(),
+        PropKey::Number(n) => crate::number::to_string(*n),
+        PropKey::Computed(_) => String::new(),
+    }
+}
+
+/// Where an assignment stores its value.
+#[derive(Clone, Copy)]
+enum Target {
+    Binding(Binding),
+    Prop { obj: Reg, key: u16 },
+    Elem { obj: Reg, key: Reg },
 }

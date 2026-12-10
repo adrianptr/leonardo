@@ -23,7 +23,10 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Value representation (NaN boxing)
 - [x] Register bytecode, compiler and VM, first slice (expressions, local variables, blocks, if, loops, break, continue, labels)
 - [x] Functions, arrows, default and rest parameters, closures (boxed captured variables, per iteration loop bindings), calls on an explicit frame stack
-- [ ] Compiler and VM next slices: objects and arrays literals and member access, method calls and this, new and classes, destructuring, exceptions (throw, try), switch, for-in and for-of, template literals, spread, arguments object, global object
+- [x] Objects and arrays (literals, spread, getters and setters), member access, method calls and this, optional chaining, new with prototypes, instanceof, in, delete, global object, call and apply, native function support
+- [ ] Compiler and VM next slices: classes, destructuring, exceptions (throw, try, catch, finally) with proper error objects, switch, for-in and for-of with iterators, template literals, spread in calls, arguments object, symbols, generators, async
+- [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
+- [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (first measure, release build: fib(30) about 230 ms, 10M iteration loop about 0.9 s; the compiler still emits redundant moves for statements whose value is unused): specialized instructions, inline caches, hidden classes, benchmarks

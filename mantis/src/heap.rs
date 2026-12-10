@@ -7,6 +7,7 @@
 
 use crate::bytecode::Proto;
 use crate::value::{Handle, Value};
+use crate::vm::{RuntimeError, Vm};
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -45,11 +46,27 @@ pub struct FunctionData {
     pub this: Option<Value>,
 }
 
+/// A function implemented in Rust: `(machine, this, arguments)`.
+pub type NativeFn = fn(&mut Vm, Value, &[Value]) -> Result<Value, RuntimeError>;
+
+#[derive(Clone)]
+pub struct NativeFunction {
+    pub name: &'static str,
+    pub func: NativeFn,
+}
+
+impl core::fmt::Debug for NativeFunction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "NativeFunction({})", self.name)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<Value>),
     Function(FunctionData),
+    Native(NativeFunction),
 }
 
 /// Objects with more own properties than this get a lookup index.
@@ -133,6 +150,8 @@ impl Object {
 enum Cell {
     Free(Option<u32>),
     String(JsString),
+    /// A string that is the unique cell for its text, used for property names.
+    Interned(JsString),
     Symbol(Option<Handle>),
     Object(Object),
     /// A mutable variable shared between closures.
@@ -218,7 +237,7 @@ impl Heap {
         if let Some(handle) = self.interned.get(&units) {
             return *handle;
         }
-        let handle = self.alloc(Cell::String(units.clone()));
+        let handle = self.alloc(Cell::Interned(units.clone()));
         self.interned.insert(units, handle);
         handle
     }
@@ -226,7 +245,7 @@ impl Heap {
     /// The code units of a string cell.
     pub fn string(&self, handle: Handle) -> &[u16] {
         match &self.cells[handle.0 as usize] {
-            Cell::String(s) => s,
+            Cell::String(s) | Cell::Interned(s) => s,
             _ => panic!("handle {} is not a string", handle.0),
         }
     }
@@ -240,6 +259,25 @@ impl Heap {
 
     pub fn alloc_symbol(&mut self, description: Option<Handle>) -> Value {
         Value::symbol(self.alloc(Cell::Symbol(description)))
+    }
+
+    /// True when the string cell is the unique cell for its text.
+    pub fn is_interned(&self, handle: Handle) -> bool {
+        matches!(self.cells[handle.0 as usize], Cell::Interned(_))
+    }
+
+    /// The interned cell with the same text as `handle`.
+    pub fn intern_cell(&mut self, handle: Handle) -> Handle {
+        if self.is_interned(handle) {
+            handle
+        } else {
+            let units = self.string(handle).to_vec();
+            self.intern_utf16(units)
+        }
+    }
+
+    pub fn alloc_native(&mut self, proto: Option<Handle>, native: NativeFunction) -> Handle {
+        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Native(native))))
     }
 
     /// A property key for `name`, interning the string.
@@ -383,13 +421,13 @@ impl Heap {
             }
             self.marks[slot] = true;
             match &self.cells[slot] {
-                Cell::Free(_) | Cell::String(_) => {}
+                Cell::Free(_) | Cell::String(_) | Cell::Interned(_) => {}
                 Cell::Symbol(description) => work.extend(*description),
                 Cell::Box(value) => work.extend(value.heap_handle()),
                 Cell::Object(object) => {
                     work.extend(object.proto);
                     match &object.kind {
-                        ObjectKind::Ordinary => {}
+                        ObjectKind::Ordinary | ObjectKind::Native(_) => {}
                         ObjectKind::Array(items) => {
                             work.extend(items.iter().filter_map(|v| v.heap_handle()));
                         }

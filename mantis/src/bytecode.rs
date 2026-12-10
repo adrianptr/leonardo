@@ -32,6 +32,8 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    In,
+    InstanceOf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,37 @@ pub enum Op {
     JumpIfTrue(Reg, u32),
     JumpIfNotNullish(Reg, u32),
     JumpIfNotUndefined(Reg, u32),
+    JumpIfNullish(Reg, u32),
+    NewObject(Reg),
+    NewArray(Reg),
+    /// `ArrayPush(array, src)`
+    ArrayPush(Reg, Reg),
+    /// Appends every element of an iterable, for spread.
+    ArraySpread(Reg, Reg),
+    /// `GetProp(dst, object, name constant)`
+    GetProp(Reg, Reg, u16),
+    /// `SetProp(object, name constant, src)`
+    SetProp(Reg, u16, Reg),
+    /// `GetElem(dst, object, key)`
+    GetElem(Reg, Reg, Reg),
+    /// `SetElem(object, key, src)`
+    SetElem(Reg, Reg, Reg),
+    /// Defines an own property, used by object literals. `InitProp(object, name constant, src)`
+    InitProp(Reg, u16, Reg),
+    /// `InitElem(object, key, src)`
+    InitElem(Reg, Reg, Reg),
+    /// `DefineAccessor(object, key, function, is_setter)`
+    DefineAccessor(Reg, Reg, Reg, bool),
+    /// Copies the own enumerable properties of the second object, for spread.
+    CopyProps(Reg, Reg),
+    /// `Delete(dst, object, key)`
+    Delete(Reg, Reg, Reg),
+    GetGlobal(Reg, u16),
+    SetGlobal(u16, Reg),
+    /// `typeof` of a global that may not exist.
+    TypeofGlobal(Reg, u16),
+    /// `New(dst, first, argc)`, laid out like `Call`.
+    New(Reg, Reg, u16),
     Return(Reg),
     ReturnUndefined,
     /// Replaces the plain value in a register with a heap box holding it.
@@ -98,6 +131,8 @@ pub enum UpvalueDesc {
 pub enum Constant {
     Number(f64),
     String(String),
+    /// A property or global name, stored as an interned string.
+    Name(String),
 }
 
 /// A compiled unit of code.
