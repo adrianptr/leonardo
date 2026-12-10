@@ -1,0 +1,23 @@
+# Build output
+build/
+dist/
+target/
+out/
+*.iso
+*.img
+*.bin
+*.elf
+
+# Dependencies (development only)
+node_modules/
+
+# Editor and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local environment
+.env
+.claude/settings.local.json
