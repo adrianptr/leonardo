@@ -32,3 +32,4 @@ Choices and conventions of the project. Update this file whenever a new decision
 - 2026-12-10 Cargo workspace, xtask and a minimal UEFI boot app are working in QEMU (rust nightly pinned in rust-toolchain.toml).
 - 2026-12-10 Engine crate created (no_std plus alloc). Lexer done. Host tests run with cargo xtask test.
 - 2026-12-10 Parser and AST done (recursive descent, depth limit 200 for kernel stack safety). Known gaps listed in ROADMAP.
+- 2026-12-10 VM is register based. Values use 64 bit NaN boxing with 32 bit heap handles. GC will be mark and sweep.
