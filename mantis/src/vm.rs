@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 mod arrays;
+mod json;
 mod numbers;
 mod objects;
 mod strings;
@@ -2195,6 +2196,7 @@ impl Vm {
         strings::install(self);
         arrays::install(self);
         objects::install(self);
+        json::install(self);
     }
 
     // Conversions
@@ -3781,6 +3783,58 @@ mod tests {
         match vm.eval("out.join()") {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
+        }
+    }
+
+    #[test]
+    fn json_parse_and_stringify() {
+        assert_eq!(
+            run(
+                r#"let o = JSON.parse('{"a": [1, 2.5, -3e2, true, null], "b": {"c": "x\\ny\\u0041"}}'); o.a.join() + '|' + o.b.c"#
+            ),
+            "1,2.5,-300,true,|x\nyA"
+        );
+        assert_eq!(
+            run(
+                r#"JSON.stringify({a: [1, 'x', null, undefined, () => 1], b: undefined, c: {d: true}})"#
+            ),
+            r#"{"a":[1,"x",null,null,null],"c":{"d":true}}"#
+        );
+        assert_eq!(
+            run("JSON.stringify({a: [1, 2], b: {}}, null, 2)"),
+            "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"
+        );
+        assert_eq!(
+            run(r#"JSON.stringify("a\"b\n\u0001")"#),
+            r#""a\"b\n\u0001""#
+        );
+        assert_eq!(
+            run("JSON.stringify(NaN) + JSON.stringify(undefined) + JSON.stringify(1/0)"),
+            "nullundefinednull"
+        );
+        assert_eq!(
+            run("JSON.stringify({a: 1, b: 2, c: 3}, ['a', 'c'])"),
+            r#"{"a":1,"c":3}"#
+        );
+        assert_eq!(
+            run("JSON.stringify({a: 1, b: 2}, (k, v) => typeof v === 'number' ? v * 2 : v)"),
+            r#"{"a":2,"b":4}"#
+        );
+        assert_eq!(
+            run("JSON.stringify({d: {toJSON() { return 7; }}})"),
+            r#"{"d":7}"#
+        );
+        assert_eq!(
+            run(
+                "JSON.parse('[1,2,{\"a\":3}]', (k, v) => typeof v === 'number' ? v + 1 : v).join()"
+            )
+            .replace("[object Object]", "o"),
+            "2,3,o"
+        );
+        assert_eq!(run("let o = {}; o.self = o; let r; try { JSON.stringify(o); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        for bad in ["{", "[1,]", "{'a':1}", "01", "1 2", "\"x", "tru", ""] {
+            let src = alloc::format!("let r; try {{ JSON.parse({bad:?}); r = 'ok'; }} catch (e) {{ r = e instanceof SyntaxError; }} r");
+            assert_eq!(run(&src), "true", "{bad}");
         }
     }
 
