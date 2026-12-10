@@ -12,6 +12,7 @@ pub mod bytecode;
 pub mod compiler;
 pub mod heap;
 pub mod lexer;
+pub mod math;
 pub mod number;
 pub mod parser;
 pub mod value;

@@ -18,6 +18,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+mod numbers;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
     Type(&'static str),
@@ -195,6 +197,8 @@ pub struct Vm {
     yielded: bool,
     /// The native function being called, for natives that carry data.
     callee: Value,
+    /// State of `Math.random`.
+    rng: u64,
     /// Promise jobs waiting to run, see `run_jobs`.
     jobs: VecDeque<Job>,
 }
@@ -275,6 +279,7 @@ impl Vm {
             fuel: u64::MAX,
             yielded: false,
             callee: Value::UNDEFINED,
+            rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
         };
         vm.install_builtins();
@@ -303,6 +308,11 @@ impl Vm {
     /// which the script cannot catch. The default is practically unlimited.
     pub fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
+    }
+
+    /// Seeds `Math.random`. The kernel can feed it from a hardware source.
+    pub fn seed_random(&mut self, seed: u64) {
+        self.rng = seed | 1;
     }
 
     pub fn fuel(&self) -> u64 {
@@ -2172,6 +2182,7 @@ impl Vm {
         self.define_value(symbol_ctor, "iterator", iterator);
 
         self.define_value(global, "globalThis", Value::object(global));
+        numbers::install(self);
     }
 
     // Conversions
@@ -3261,10 +3272,7 @@ mod tests {
         assert_eq!(run("1 << 31"), "-2147483648");
         assert_eq!(run("-1 >> 1"), "-1");
         assert_eq!(run("-1 >>> 0"), "4294967295");
-        assert_eq!(
-            run("2 ** 0.5"),
-            "error: Uncaught Error: unsupported: non integer exponent"
-        );
+        assert_eq!(run("2 ** 0.5 === Math.SQRT2"), "true");
     }
 
     #[test]
@@ -3753,6 +3761,74 @@ mod tests {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
         }
+    }
+
+    #[test]
+    fn math_object() {
+        assert_eq!(
+            run("Math.floor(2.7) + Math.ceil(2.1) + Math.round(2.5) + Math.trunc(-2.7)"),
+            "6"
+        );
+        assert_eq!(run("Math.max(1, 5, 3) + Math.min(4, 2)"), "7");
+        assert_eq!(run("Math.max()"), "-Infinity");
+        assert_eq!(run("Math.max(1, NaN)"), "NaN");
+        assert_eq!(run("Math.sqrt(144) + Math.abs(-3) + Math.pow(2, 8)"), "271");
+        assert_eq!(run("Math.pow(2, 0.5) === Math.SQRT2"), "true");
+        assert_eq!(run("2 ** 0.5 === Math.SQRT2"), "true");
+        assert_eq!(run("Math.hypot(3, 4)"), "5");
+        assert_eq!(run("Math.sign(-5) + Math.sign(0) + Math.sign(9)"), "0");
+        assert_eq!(run("Math.log2(1024) + Math.log10(1000)"), "13");
+        assert_eq!(run("Math.sin(0) + Math.cos(0)"), "1");
+        assert_eq!(run("Math.atan2(1, 1) === Math.PI / 4"), "true");
+        assert_eq!(run("let r = Math.random(); r >= 0 && r < 1"), "true");
+        assert_eq!(run("Math.imul(65536, 65536) + Math.clz32(1)"), "31");
+        assert_eq!(run("typeof Math.PI"), "number");
+    }
+
+    #[test]
+    fn number_functions() {
+        assert_eq!(run("Number('42') + Number('') + Number(true)"), "43");
+        assert_eq!(run("Number()"), "0");
+        assert_eq!(
+            run("Number.isInteger(5) + '' + Number.isInteger(5.5) + Number.isInteger('5')"),
+            "truefalsefalse"
+        );
+        assert_eq!(
+            run("Number.isNaN(NaN) + '' + Number.isNaN('x') + isNaN('x')"),
+            "truefalsetrue"
+        );
+        assert_eq!(run("Number.MAX_SAFE_INTEGER"), "9007199254740991");
+        assert_eq!(run("Number.EPSILON > 0"), "true");
+        assert_eq!(
+            run("parseInt('42px') + parseInt('0x1f') + parseInt('101', 2)"),
+            "78"
+        );
+        assert_eq!(run("parseInt('abc')"), "NaN");
+        assert_eq!(run("parseInt('  -7 ')"), "-7");
+        assert_eq!(
+            run("parseFloat('3.14abc') + parseFloat('.5') + parseFloat('1e3x')"),
+            "1003.64"
+        );
+        assert_eq!(run("parseFloat('x')"), "NaN");
+        assert_eq!(
+            run("(255).toString(16) + (255).toString(2) + (0.5).toString(2)"),
+            "ff111111110.1"
+        );
+        assert_eq!(run("(-255).toString(36)"), "-73");
+        assert_eq!(run("(1.005).toFixed(2) + ',' + (1.45).toFixed(1) + ',' + (2.5).toFixed(0) + ',' + (-2.5).toFixed(0)"), "1.00,1.4,3,-3");
+        assert_eq!(run("(0).toFixed(2) + ',' + (123.456).toFixed(1) + ',' + (0.000001).toFixed(7) + ',' + (-0.0001).toFixed(2)"), "0.00,123.5,0.0000010,0.00");
+        assert_eq!(run("(1e21).toFixed(2)"), "1e+21");
+        assert_eq!(run("(123.456).toPrecision(4) + ',' + (0.00001234).toPrecision(2) + ',' + (123456).toPrecision(2)"), "123.5,0.000012,1.2e+5");
+        assert_eq!(
+            run("(12345).toExponential(2) + ',' + (0.5).toExponential()"),
+            "1.23e+4,5e-1"
+        );
+        assert_eq!(run("(5).toString() + true.toString()"), "5true");
+        assert_eq!(
+            run("Boolean(0) + '' + Boolean('x') + Boolean([])"),
+            "falsetruetrue"
+        );
+        assert_eq!(run("isFinite('12') + '' + isFinite(Infinity)"), "truefalse");
     }
 
     #[test]

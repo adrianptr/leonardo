@@ -129,43 +129,9 @@ pub fn to_uint32(n: f64) -> u32 {
     to_int32(n) as u32
 }
 
-/// Exponentiation for integral exponents. Returns `None` for other exponents,
-/// which need a math library that does not exist yet.
+/// Exponentiation, as the `**` operator computes it.
 pub fn pow(base: f64, exp: f64) -> Option<f64> {
-    if exp.is_nan() {
-        return Some(f64::NAN);
-    }
-    if exp == 0.0 {
-        return Some(1.0);
-    }
-    if base.is_nan() {
-        return Some(f64::NAN);
-    }
-    if exp.is_infinite() {
-        let b = base.abs();
-        return Some(if b == 1.0 {
-            f64::NAN
-        } else if (b > 1.0) == (exp > 0.0) {
-            f64::INFINITY
-        } else {
-            0.0
-        });
-    }
-    if trunc(exp) != exp {
-        return None;
-    }
-    let negative = exp < 0.0;
-    let mut n = exp.abs();
-    let mut result = 1f64;
-    let mut b = base;
-    while n >= 1.0 {
-        if n % 2.0 == 1.0 {
-            result *= b;
-        }
-        b *= b;
-        n = trunc(n / 2.0);
-    }
-    Some(if negative { 1.0 / result } else { result })
+    Some(crate::math::pow(base, exp))
 }
 
 #[cfg(test)]
@@ -213,7 +179,7 @@ mod tests {
     fn powers() {
         assert_eq!(pow(2.0, 10.0), Some(1024.0));
         assert_eq!(pow(2.0, -1.0), Some(0.5));
-        assert_eq!(pow(2.0, 0.5), None);
+        assert_eq!(pow(2.0, 0.5), Some(core::f64::consts::SQRT_2));
         assert!(pow(1.0, f64::INFINITY).unwrap().is_nan());
     }
 }
