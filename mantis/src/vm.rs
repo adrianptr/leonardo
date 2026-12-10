@@ -457,9 +457,36 @@ impl Vm {
                         (Some(p), Some(q)) => number_op(bop, p, q),
                         _ => None,
                     };
-                    reg!(d) = match fast {
+                    let result = match fast {
                         Some(v) => v,
                         None => self.binary(bop, x, y)?,
+                    };
+                    reg!(d) = result;
+                    // A comparison followed by a branch on its result is decided here,
+                    // which saves one dispatch per loop iteration.
+                    if let (Some(b), Some(Op::JumpIfFalse(r, t))) =
+                        (result.as_bool(), proto.code.get(pc).copied())
+                    {
+                        if r == d && matches!(bop, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                            pc = if b { pc + 1 } else { t as usize };
+                        }
+                    }
+                }
+                Op::AddImm(d, a, n) => {
+                    let x = reg!(a);
+                    reg!(d) = match x.as_number() {
+                        Some(p) => Value::number(p + f64::from(n)),
+                        None => self.binary(BinOp::Add, x, Value::int(i32::from(n)))?,
+                    };
+                }
+                Op::Incr(d, a, n) => {
+                    let x = reg!(a);
+                    reg!(d) = match x.as_number() {
+                        Some(p) => Value::number(p + f64::from(n)),
+                        None => {
+                            let num = self.unary(UnOp::ToNumber, x)?;
+                            self.binary(BinOp::Add, num, Value::int(i32::from(n)))?
+                        }
                     };
                 }
                 Op::Unary(uop, d, s) => {
@@ -2321,6 +2348,25 @@ mod tests {
             let v = vm.eval(code).unwrap();
             std::println!("{name}: {} in {:?}", vm.display(v), start.elapsed());
         }
+    }
+
+    #[test]
+    fn immediate_operands_keep_js_semantics() {
+        assert_eq!(run("let s = '5'; s + 1"), "51");
+        assert_eq!(run("let s = '5'; s - 1"), "4");
+        assert_eq!(run("let s = '5'; s++; s"), "6");
+        assert_eq!(run("let s = '5'; let t = s++; t + '|' + s"), "5|6");
+        assert_eq!(run("let s = '5'; let t = ++s; t + '|' + s"), "6|6");
+        assert_eq!(run("let o = {n: '1'}; o.n++; o.n"), "2");
+        assert_eq!(run("let o = {n: 1}; let a = o.n--; a + '|' + o.n"), "1|0");
+        assert_eq!(
+            run("function f(){ let i = 0; i++; ++i; i--; return i; } f()"),
+            "1"
+        );
+        assert_eq!(run("let x = 2.5; x + 1 + (x - 2)"), "4");
+        assert_eq!(run("let x; x + 1"), "NaN");
+        assert_eq!(run("let x = 40000; x + 40000"), "80000");
+        assert_eq!(run("let x = 1; x - -3"), "4");
     }
 
     #[test]

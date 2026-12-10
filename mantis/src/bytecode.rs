@@ -59,6 +59,11 @@ pub enum Op {
     Binary(BinOp, Reg, Reg, Reg),
     /// `Unary(op, dst, src)`
     Unary(UnOp, Reg, Reg),
+    /// `AddImm(dst, src, n)`: the generic `+` with a small integer on the right.
+    AddImm(Reg, Reg, i16),
+    /// `Incr(dst, src, n)`: converts `src` to a number and adds `n`. Used for
+    /// `++`, `--` and subtraction of a small integer.
+    Incr(Reg, Reg, i16),
     Jump(u32),
     JumpIfFalse(Reg, u32),
     JumpIfTrue(Reg, u32),

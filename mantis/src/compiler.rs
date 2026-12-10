@@ -476,6 +476,14 @@ fn writes_late(e: &Expr) -> bool {
     )
 }
 
+/// A number literal that fits an immediate operand.
+fn small_int(e: &Expr) -> Option<i16> {
+    match e {
+        Expr::Number(n) if is_integral(*n) && n.abs() <= f64::from(i16::MAX) => Some(*n as i16),
+        _ => None,
+    }
+}
+
 fn bin_op(op: &str) -> Option<BinOp> {
     Some(match op {
         "+" => BinOp::Add,
@@ -816,7 +824,7 @@ impl Compiler {
                     self.expr_to(e, 0)
                 } else {
                     let t = self.alloc()?;
-                    self.expr_to(e, t)
+                    self.expr_discard(e, t)
                 }
             }
             Stmt::Var(kind, decls) => self.var_decl(*kind, decls),
@@ -1181,7 +1189,7 @@ impl Compiler {
         if let Some(u) = update {
             let mark = self.f().next_reg;
             let t = self.alloc()?;
-            self.expr_to(u, t)?;
+            self.expr_discard(u, t)?;
             self.f().next_reg = mark;
         }
         self.emit(Op::Jump(start));
@@ -1468,14 +1476,23 @@ impl Compiler {
                 }
             }
             Expr::Unary(op, arg) => self.unary(op, arg, dst)?,
-            Expr::Update { op, prefix, arg } => self.update(op, *prefix, arg, dst)?,
+            Expr::Update { op, prefix, arg } => self.update(op, *prefix, arg, dst, false)?,
             Expr::Binary(op, left, right) => {
                 let Some(bop) = bin_op(op) else {
                     return unsupported();
                 };
                 let l = self.operand(left, right)?;
-                let r = self.expr(right)?;
-                self.emit(Op::Binary(bop, dst, l, r));
+                if let Some(k) = small_int(right).filter(|_| matches!(bop, BinOp::Add | BinOp::Sub))
+                {
+                    if bop == BinOp::Add {
+                        self.emit(Op::AddImm(dst, l, k));
+                    } else {
+                        self.emit(Op::Incr(dst, l, -k));
+                    }
+                } else {
+                    let r = self.expr(right)?;
+                    self.emit(Op::Binary(bop, dst, l, r));
+                }
             }
             Expr::Logical(op, left, right) => {
                 self.expr_to(left, dst)?;
@@ -1803,39 +1820,58 @@ impl Compiler {
         }
     }
 
-    fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Reg) -> CResult<()> {
+    fn update(
+        &mut self,
+        op: &str,
+        prefix: bool,
+        arg: &Expr,
+        dst: Reg,
+        discard: bool,
+    ) -> CResult<()> {
         let target = self.target_of_expr(arg)?;
-        let bop = if op == "++" { BinOp::Add } else { BinOp::Sub };
-        let one = self.alloc()?;
-        self.emit(Op::LoadInt(one, 1));
+        let delta: i16 = if op == "++" { 1 } else { -1 };
         if let Target::Binding(Binding::Local(Var {
             reg: var,
             boxed: false,
             ..
         })) = target
         {
-            if prefix {
-                self.emit(Op::Unary(UnOp::ToNumber, var, var));
-                self.emit(Op::Binary(bop, var, var, one));
-                if dst != var {
+            if discard || prefix {
+                self.emit(Op::Incr(var, var, delta));
+                if !discard && dst != var {
                     self.emit(Op::Move(dst, var));
                 }
             } else {
                 let old = self.alloc()?;
                 self.emit(Op::Unary(UnOp::ToNumber, old, var));
-                self.emit(Op::Binary(bop, var, old, one));
+                self.emit(Op::Incr(var, old, delta));
                 self.emit(Op::Move(dst, old));
             }
             return Ok(());
         }
         let old = self.alloc()?;
         self.read_target(target, old);
-        self.emit(Op::Unary(UnOp::ToNumber, old, old));
+        if !prefix && !discard {
+            self.emit(Op::Unary(UnOp::ToNumber, old, old));
+        }
         let new = self.alloc()?;
-        self.emit(Op::Binary(bop, new, old, one));
+        self.emit(Op::Incr(new, old, delta));
         self.put_target(target, new);
-        self.emit(Op::Move(dst, if prefix { new } else { old }));
+        if !discard {
+            self.emit(Op::Move(dst, if prefix { new } else { old }));
+        }
         Ok(())
+    }
+
+    /// Compiles an expression whose value is not used.
+    fn expr_discard(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
+        if let Expr::Update { op, prefix, arg } = e {
+            let mark = self.f().next_reg;
+            let result = self.update(op, *prefix, arg, dst, true);
+            self.f().next_reg = mark;
+            return result;
+        }
+        self.expr_to(e, dst)
     }
 
     fn assign(&mut self, op: &str, target: &Pattern, value: &Expr, dst: Reg) -> CResult<()> {
@@ -1948,4 +1984,33 @@ enum Target {
     Binding(Binding),
     Prop { obj: Reg, key: u16 },
     Elem { obj: Reg, key: Reg },
+}
+
+#[cfg(test)]
+mod dump_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn dump_code() {
+        for src in [
+            "for (let i = 0; i < 10; i++) ;",
+            "let s = 0; for (let i = 0; i < 10; i++) s += i; s",
+            "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }",
+        ] {
+            let program = crate::parser::parse(src).unwrap();
+            let chunk = compile(&program).unwrap();
+            std::println!("--- {src}");
+            for (i, op) in chunk.code.iter().enumerate() {
+                std::println!("{i:3} {op:?}");
+            }
+            for f in &chunk.functions {
+                std::println!("  fn:");
+                for (i, op) in f.code.iter().enumerate() {
+                    std::println!("{i:3} {op:?}");
+                }
+            }
+        }
+    }
 }
