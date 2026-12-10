@@ -104,6 +104,8 @@ pub enum Op {
     JumpIfNotUndefined(Reg, u32),
     JumpIfNullish(Reg, u32),
     NewObject(Reg),
+    /// `NewRegExp(dst, pattern, flags)` with both operands strings in registers.
+    NewRegExp(Reg, Reg, Reg),
     NewArray(Reg),
     /// `ArrayPush(array, src)`
     ArrayPush(Reg, Reg),

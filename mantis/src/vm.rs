@@ -12,7 +12,7 @@ use crate::parser::{parse, ParseError};
 use crate::value::Handle;
 use crate::value::{Kind, Value};
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,6 +24,7 @@ mod date;
 mod json;
 mod numbers;
 mod objects;
+mod regexp;
 mod strings;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +142,7 @@ struct Realm {
     iterator_symbol: Value,
     generator_prototype: Handle,
     promise_prototype: Handle,
+    regexp_prototype: Handle,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
 }
@@ -217,6 +219,8 @@ pub struct Vm {
     jobs: VecDeque<Job>,
     /// Milliseconds since the epoch, supplied by the host for `Date`.
     clock: fn() -> f64,
+    /// Compiled patterns by source and flags, so loops do not compile again.
+    regex_cache: BTreeMap<(JsString, String), Rc<crate::regex::Regex>>,
 }
 
 impl Default for Vm {
@@ -253,6 +257,7 @@ impl Vm {
         let error_proto = plain(&mut heap);
         let generator_prototype = plain(&mut heap);
         let promise_prototype = plain(&mut heap);
+        let regexp_prototype = plain(&mut heap);
         let errors = [
             error_proto,
             heap.alloc_object(Some(error_proto)),
@@ -283,6 +288,7 @@ impl Vm {
             iterator_symbol,
             generator_prototype,
             promise_prototype,
+            regexp_prototype,
             errors,
         };
         let mut vm = Vm {
@@ -299,6 +305,7 @@ impl Vm {
             rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
             clock: || 0.0,
+            regex_cache: BTreeMap::new(),
         };
         vm.install_builtins();
         vm
@@ -873,6 +880,16 @@ impl Vm {
                 Op::LoadCallee(d) => {
                     reg!(d) = Value::object(closure.ok_or(RuntimeError::Internal("closure"))?);
                 }
+                Op::NewRegExp(d, p, f) => {
+                    let pattern = self
+                        .heap
+                        .string(reg!(p).as_string().expect("string"))
+                        .to_vec();
+                    let flags = self.heap.string_lossy(reg!(f).as_string().expect("string"));
+                    self.maybe_collect();
+                    let v = regexp::create(self, &pattern, &flags)?;
+                    reg!(d) = v;
+                }
                 Op::NewObject(d) => {
                     self.maybe_collect();
                     let h = self.heap.alloc_object(Some(self.realm.object_prototype));
@@ -1318,6 +1335,7 @@ impl Vm {
                 r.boolean_prototype,
                 r.generator_prototype,
                 r.promise_prototype,
+                r.regexp_prototype,
                 r.global,
             ] {
                 roots.push(Value::object(h));
@@ -2222,6 +2240,7 @@ impl Vm {
         json::install(self);
         collections::install(self);
         date::install(self);
+        regexp::install(self);
     }
 
     // Conversions
@@ -2361,6 +2380,12 @@ impl Vm {
                     ObjectKind::Generator(_) => text("[object Generator]"),
                     ObjectKind::Promise(_) => text("[object Promise]"),
                     ObjectKind::Date(t) => text(&date::full(*t)),
+                    ObjectKind::RegExp(r) => {
+                        let mut out: JsString = "/".encode_utf16().collect();
+                        out.extend_from_slice(&r.source);
+                        out.extend(alloc::format!("/{}", r.flags).encode_utf16());
+                        Ok(out)
+                    }
                     ObjectKind::Collection(c) => text(match (c.weak, c.is_set) {
                         (false, false) => "[object Map]",
                         (false, true) => "[object Set]",
@@ -3841,6 +3866,87 @@ mod tests {
             Ok(v) => vm.display(v),
             Err(e) => format!("error: {e}"),
         }
+    }
+
+    #[test]
+    fn regular_expressions() {
+        assert_eq!(
+            run("/b+/.test('abbbc') + ',' + /x/.test('abc')"),
+            "true,false"
+        );
+        assert_eq!(run("let m = /(\\d+)-(\\d+)/.exec('tel 12-34 end'); m[0] + '|' + m[1] + '|' + m[2] + '|' + m.index + '|' + m.input.length"), "12-34|12|34|4|13");
+        assert_eq!(
+            run(
+                "let m = /(?<y>\\d{4})-(?<mo>\\d\\d)/.exec('on 2024-05'); m.groups.y + m.groups.mo"
+            ),
+            "202405"
+        );
+        assert_eq!(run("/a/.exec('b')"), "null");
+        assert_eq!(run("let r = /a/g; r.test('aa') + ',' + r.lastIndex + ',' + r.test('aa') + ',' + r.lastIndex + ',' + r.test('aa') + ',' + r.lastIndex"), "true,1,true,2,false,0");
+        assert_eq!(
+            run("let r = /a/y; r.test('ba') + ',' + (r.lastIndex = 1, r.test('ba'))"),
+            "false,true"
+        );
+        assert_eq!(run("let x = 8; let y = 2; x / y / 2"), "2");
+        assert_eq!(
+            run("[1, 2].map(n => n / 2).join() + 'a/b'.split('/').length"),
+            "0.5,12"
+        );
+        assert_eq!(
+            run("new RegExp('a+', 'gi').flags + new RegExp(/x/g).global + RegExp('a/b').source"),
+            "gitruea/b"
+        );
+        assert_eq!(
+            run("String(/a\\/b/gi) + new RegExp('').source"),
+            "/a\\/b/gi(?:)"
+        );
+        assert_eq!(run("'a1b22c333'.match(/\\d+/g).join()"), "1,22,333");
+        assert_eq!(run("'abc'.match(/z/g)"), "null");
+        assert_eq!(run("let m = 'abc'.match(/b/); m[0] + m.index"), "b1");
+        assert_eq!(run("'a1b2'.replace(/\\d/g, d => d * 2)"), "a2b4");
+        assert_eq!(
+            run("'john smith'.replace(/(\\w+) (\\w+)/, '$2, $1')"),
+            "smith, john"
+        );
+        assert_eq!(run("'aaa'.replace(/a/, 'b') + 'aaa'.replace(/a/g, 'b') + 'xay'.replace(/a/, '[$&|$`|$\\'|$$]')"), "baabbbx[a|x|y|$]y");
+        assert_eq!(
+            run("'2024-05'.replace(/(?<y>\\d+)-(?<m>\\d+)/, '$<m>/$<y>')"),
+            "05/2024"
+        );
+        assert_eq!(run("'abc'.replace(/(?:)/g, '-')"), "-a-b-c-");
+        assert_eq!(run("'a, b;c'.split(/[,;]\\s*/).join('|')"), "a|b|c");
+        assert_eq!(run("'abc'.split(/(b)/).join('|') + 'abc'.split(/(?:)/).join('|') + 'ab'.split(/x/).length"), "a|b|ca|b|c1");
+        assert_eq!(run("'a1b2c3'.split(/\\d/, 2).join()"), "a,b");
+        assert_eq!(
+            run("'hello world'.search(/o/) + ',' + 'abc'.search(/z/)"),
+            "4,-1"
+        );
+        assert_eq!(
+            run("[...'a1b2'.matchAll(/[a-z](\\d)/g)].map(m => m[1] + m.index).join()"),
+            "10,22"
+        );
+        assert_eq!(
+            run("'x'.replaceAll(/x/g, 'y') + 'xx'.replaceAll('x', 'z')"),
+            "yzz"
+        );
+        assert_eq!(run("let r; try { 'x'.replaceAll(/x/, 'y'); } catch (e) { r = e instanceof TypeError; } r"), "true");
+        assert_eq!(
+            run("let r; try { new RegExp('('); } catch (e) { r = e instanceof SyntaxError; } r"),
+            "true"
+        );
+        assert_eq!(run("let r; try { /(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'); } catch (e) { r = e instanceof RangeError; } r"), "true");
+        assert_eq!(
+            run("/^[\\w.+-]+@\\w+\\.\\w+$/.test('a.b+c@site.org')"),
+            "true"
+        );
+        assert_eq!(
+            run("let n = 0; for (let i = 0; i < 100; i++) { if (/a(b)c/.test('xabcx')) n++; } n"),
+            "100"
+        );
+        assert_eq!(
+            run("JSON.stringify('a-b_c'.split(/[-_]/))"),
+            r#"["a","b","c"]"#
+        );
     }
 
     #[test]

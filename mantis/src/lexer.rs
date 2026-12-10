@@ -62,6 +62,8 @@ pub enum TokenKind {
     String(String),
     /// A template literal: the text parts and the source of each `${}` part.
     Template(Vec<String>, Vec<String>),
+    /// A regular expression literal: the pattern and the flags.
+    RegExp(String, String),
     Punctuator(&'static str),
     Eof,
 }
@@ -109,7 +111,15 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, LexError> {
     loop {
         let newline_before = lexer.skip_trivia()?;
         let (line, column) = (lexer.line, lexer.column);
-        let kind = lexer.next_kind()?;
+        let regex_allowed = match tokens.last().map(|t: &Token| &t.kind) {
+            None => true,
+            Some(TokenKind::Punctuator(p)) => !matches!(*p, ")" | "]" | "}"),
+            Some(TokenKind::Keyword(k)) => {
+                !matches!(*k, "this" | "super" | "null" | "true" | "false")
+            }
+            Some(_) => false,
+        };
+        let kind = lexer.next_kind(regex_allowed)?;
         let done = kind == TokenKind::Eof;
         tokens.push(Token {
             kind,
@@ -194,7 +204,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn next_kind(&mut self) -> Result<TokenKind, LexError> {
+    fn next_kind(&mut self, regex_allowed: bool) -> Result<TokenKind, LexError> {
         let c = match self.peek() {
             Some(c) => c,
             None => return Ok(TokenKind::Eof),
@@ -213,6 +223,9 @@ impl<'a> Lexer<'a> {
         if c == '`' {
             return self.template();
         }
+        if c == '/' && regex_allowed {
+            return self.regexp();
+        }
         for punctuator in PUNCTUATORS {
             if self.rest.starts_with(punctuator) {
                 // `?.` followed by a digit is a conditional and a number, not optional chaining.
@@ -226,6 +239,44 @@ impl<'a> Lexer<'a> {
             }
         }
         self.error("unexpected character")
+    }
+
+    fn regexp(&mut self) -> Result<TokenKind, LexError> {
+        self.bump();
+        let mut pattern = String::new();
+        let mut in_class = false;
+        loop {
+            let Some(c) = self.bump() else {
+                return self.error("unterminated regular expression");
+            };
+            match c {
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                    return self.error("unterminated regular expression")
+                }
+                '/' if !in_class => break,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '\\' => {
+                    pattern.push(c);
+                    match self.bump() {
+                        Some(n) if n != '\n' && n != '\r' => pattern.push(n),
+                        _ => return self.error("unterminated regular expression"),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            pattern.push(c);
+        }
+        let mut flags = String::new();
+        while let Some(c) = self.peek() {
+            if !is_id_part(c) {
+                break;
+            }
+            flags.push(c);
+            self.bump();
+        }
+        Ok(TokenKind::RegExp(pattern, flags))
     }
 
     fn identifier(&mut self) -> TokenKind {

@@ -129,12 +129,22 @@ pub enum ObjectKind {
     Native(Box<NativeFunction>),
     Generator(Box<GeneratorData>),
     Promise(Box<PromiseData>),
+    /// A regular expression.
+    RegExp(Box<RegExpData>),
     /// A Date holding its time value in milliseconds.
     Date(f64),
     /// A Map, Set, WeakMap or WeakSet.
     Collection(Box<CollectionData>),
     /// An iterator over a collection.
     CollectionIter(Box<CollectionIter>),
+}
+
+/// The compiled form of a regular expression and the text it came from.
+#[derive(Debug, Clone)]
+pub struct RegExpData {
+    pub regex: Rc<crate::regex::Regex>,
+    pub source: JsString,
+    pub flags: String,
 }
 
 /// How a collection compares keys (SameValueZero). Strings compare by content.
@@ -624,7 +634,7 @@ impl Heap {
                     Cell::Object(object) => {
                         work.extend(object.proto);
                         match &object.kind {
-                            ObjectKind::Ordinary | ObjectKind::Date(_) => {}
+                            ObjectKind::Ordinary | ObjectKind::Date(_) | ObjectKind::RegExp(_) => {}
                             ObjectKind::Collection(c) => {
                                 if c.weak {
                                     weak.push(handle);

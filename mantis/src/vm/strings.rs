@@ -29,7 +29,7 @@ pub(super) fn install(vm: &mut Vm) {
         Ok(vm.heap.alloc_string_utf16(out))
     });
 
-    let methods: [(&'static str, NativeFn); 33] = [
+    let methods: [(&'static str, NativeFn); 36] = [
         ("toString", |vm, t, _| this_str(vm, t).map(|(v, _)| v)),
         ("valueOf", |vm, t, _| this_str(vm, t).map(|(v, _)| v)),
         ("charAt", char_at),
@@ -55,6 +55,9 @@ pub(super) fn install(vm: &mut Vm) {
         ("padEnd", |vm, t, a| pad(vm, t, a, false)),
         ("repeat", repeat),
         ("split", split),
+        ("match", regexp::string_match),
+        ("matchAll", regexp::string_match_all),
+        ("search", regexp::string_search),
         ("concat", concat),
         ("replace", |vm, t, a| replace(vm, t, a, false)),
         ("replaceAll", |vm, t, a| replace(vm, t, a, true)),
@@ -366,6 +369,9 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
         None => usize::MAX,
     };
     let sep = arg(args, 0);
+    if let Some(re) = regexp::as_regexp(vm, sep) {
+        return regexp::string_split(vm, v, &s, re, limit);
+    }
     let mut parts: Vec<Value> = Vec::new();
     if sep.is_undefined() {
         parts.push(v);
@@ -451,6 +457,9 @@ fn expand_replacement(
 
 fn replace(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> RResult<Value> {
     let (subject, s) = this_str(vm, this)?;
+    if let Some(re) = regexp::as_regexp(vm, arg(args, 0)) {
+        return regexp::string_replace(vm, subject, &s, re, arg(args, 1), all);
+    }
     let pattern = units_arg(vm, arg(args, 0))?;
     let replacement = arg(args, 1);
     let is_fn = !matches!(vm.callable(replacement), Callable::No);

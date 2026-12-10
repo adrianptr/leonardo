@@ -165,6 +165,8 @@ pub enum MemberProp {
 pub enum Expr {
     Number(f64),
     String(String),
+    /// A regular expression literal with its pattern and flags.
+    RegExp(String, String),
     Bool(bool),
     Null,
     Ident(String),

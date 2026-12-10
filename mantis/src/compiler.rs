@@ -352,6 +352,7 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
     match e {
         Expr::Number(_)
         | Expr::String(_)
+        | Expr::RegExp(..)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
@@ -1750,6 +1751,16 @@ impl Compiler {
             Expr::String(s) => {
                 let k = self.constant(Constant::String(s.clone()));
                 self.emit(Op::LoadConst(dst, k));
+            }
+            Expr::RegExp(pattern, flags) => {
+                let pk = self.constant(Constant::String(pattern.clone()));
+                let fk = self.constant(Constant::String(flags.clone()));
+                let mark = self.f().next_reg;
+                let (a, b) = (self.alloc()?, self.alloc()?);
+                self.emit(Op::LoadConst(a, pk));
+                self.emit(Op::LoadConst(b, fk));
+                self.emit(Op::NewRegExp(dst, a, b));
+                self.f().next_reg = mark;
             }
             Expr::Bool(b) => {
                 self.emit(Op::LoadBool(dst, *b));

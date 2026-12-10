@@ -1108,6 +1108,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::String(s))
             }
+            TokenKind::RegExp(pattern, flags) => {
+                self.advance();
+                Ok(Expr::RegExp(pattern, flags))
+            }
             TokenKind::Template(strings, sources) => {
                 self.advance();
                 let mut exprs = Vec::with_capacity(sources.len());

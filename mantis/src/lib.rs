@@ -15,5 +15,6 @@ pub mod lexer;
 pub mod math;
 pub mod number;
 pub mod parser;
+pub mod regex;
 pub mod value;
 pub mod vm;
