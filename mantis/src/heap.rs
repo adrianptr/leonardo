@@ -8,6 +8,7 @@
 use crate::bytecode::Proto;
 use crate::value::{Handle, Value};
 use crate::vm::{RuntimeError, Vm};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -65,7 +66,7 @@ impl core::fmt::Debug for NativeFunction {
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<Value>),
-    Function(FunctionData),
+    Function(Box<FunctionData>),
     Native(NativeFunction),
 }
 
@@ -78,7 +79,9 @@ pub struct Object {
     pub kind: ObjectKind,
     pub extensible: bool,
     entries: Vec<(PropertyKey, Property)>,
-    index: Option<BTreeMap<PropertyKey, usize>>,
+    // Boxed on purpose: most objects have no index, and this keeps every cell small.
+    #[allow(clippy::box_collection)]
+    index: Option<Box<BTreeMap<PropertyKey, usize>>>,
 }
 
 impl Object {
@@ -137,7 +140,7 @@ impl Object {
             .enumerate()
             .map(|(i, (k, _))| (*k, i))
             .collect();
-        self.index = Some(map);
+        self.index = Some(Box::new(map));
     }
 
     /// Own property keys in insertion order.
@@ -292,7 +295,10 @@ impl Heap {
     }
 
     pub fn alloc_function(&mut self, proto: Option<Handle>, data: FunctionData) -> Handle {
-        self.alloc(Cell::Object(Object::new(proto, ObjectKind::Function(data))))
+        self.alloc(Cell::Object(Object::new(
+            proto,
+            ObjectKind::Function(Box::new(data)),
+        )))
     }
 
     /// Allocates a box for a captured variable. The handle is never exposed to scripts.
@@ -610,5 +616,19 @@ mod tests {
         heap.collect(&[Value::object(head)]);
         assert_eq!(heap.live_cells(), 100_001);
         let _ = root;
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn heap_cells_stay_small() {
+        let cell = core::mem::size_of::<Cell>();
+        let object = core::mem::size_of::<Object>();
+        std::println!("size_of Cell = {cell}, Object = {object}");
+        assert!(cell <= 96, "Cell grew to {cell} bytes");
     }
 }
