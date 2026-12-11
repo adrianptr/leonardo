@@ -1,6 +1,8 @@
 // The Leonardo boot script. It runs inside Mantis as soon as the kernel is up.
 
 console.log("Hello from JavaScript");
+const machine = Kernel.cpu.info();
+console.log(machine ? "Processors " + machine.enabled + " of " + machine.cpus : "No processor tables");
 
 // Errors carry stack traces once the debug module is loaded.
 Mantis.require("debug");

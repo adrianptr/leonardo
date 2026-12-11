@@ -22,6 +22,18 @@ Returns how many breakpoint exceptions were handled.
 
 Stops the processor for ever. It never returns.
 
+## Kernel.cpu
+
+What the firmware tables say about the processors. Nothing here starts a core, it only describes the machine.
+
+### Kernel.cpu.info()
+
+Returns an object with `cpus` (processors listed), `enabled` (the ones the firmware allows), `localApic` (address of the local interrupt controllers), `ioApics` and `overrides` (remapped legacy interrupts). Returns null when the firmware gave no tables.
+
+### Kernel.cpu.list()
+
+Returns an array with one object per processor, with `apicId` and `enabled`.
+
 ## Kernel.memory
 
 ### Kernel.memory.stats()

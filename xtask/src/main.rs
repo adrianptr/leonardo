@@ -74,7 +74,7 @@ fn qemu_command(esp: &Path) -> Result<Command, String> {
     let vars = root().join("target/OVMF_VARS.fd");
     fs::copy(OVMF_VARS, &vars).map_err(|e| format!("OVMF vars not found: {e}"))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-m", "256M"])
+    qemu.args(["-machine", "q35", "-m", "256M", "-smp", "4"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"))
         .arg("-drive")
@@ -171,6 +171,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Scheduler OK") {
         return Err("the scheduler demo did not finish".into());
+    }
+    if !log.contains("Processors 4 of 4") {
+        return Err("the processor tables were not read".into());
     }
     if !log.contains("Kernel page tables active") {
         return Err("the kernel did not switch to its own page tables".into());

@@ -32,6 +32,33 @@ pub fn install(vm: &mut Vm) {
             ("heapFreeBytes", heap_free as f64),
         ]))
     });
+    let cpu_object = vm.host_child(kernel, "cpu");
+    vm.host_function(cpu_object, "list", |vm, _, _| {
+        let mut items = alloc::vec::Vec::new();
+        if let Some(machine) = crate::acpi::machine() {
+            for cpu in &machine.cpus {
+                let object = vm.host_record(&[("apicId", f64::from(cpu.apic_id))]);
+                vm.host_set(object, "enabled", Value::bool(cpu.enabled));
+                items.push(object);
+            }
+        }
+        Ok(vm.host_array(items))
+    });
+    vm.host_function(cpu_object, "info", |vm, _, _| {
+        let Some(machine) = crate::acpi::machine() else {
+            return Ok(Value::NULL);
+        };
+        Ok(vm.host_record(&[
+            ("cpus", machine.cpus.len() as f64),
+            (
+                "enabled",
+                machine.cpus.iter().filter(|c| c.enabled).count() as f64,
+            ),
+            ("localApic", machine.local_apic as f64),
+            ("ioApics", machine.io_apics.len() as f64),
+            ("overrides", machine.overrides.len() as f64),
+        ]))
+    });
     let io = vm.host_child(kernel, "io");
     vm.host_function(io, "inb", |vm, _, a| {
         Ok(Value::number(f64::from(cpu::inb(port(vm, a, 0)?))))

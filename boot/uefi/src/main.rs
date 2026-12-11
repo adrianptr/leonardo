@@ -165,6 +165,32 @@ pub struct SystemTable {
     std_err: *mut c_void,
     runtime_services: *mut c_void,
     boot_services: *mut BootServices,
+    number_of_table_entries: usize,
+    configuration_table: *const ConfigurationTable,
+}
+
+/// An entry of the list of tables that the firmware hands over.
+#[repr(C)]
+pub struct ConfigurationTable {
+    guid: [u8; 16],
+    table: usize,
+}
+
+/// The identity of the ACPI 2.0 root pointer in that list.
+const ACPI_20_GUID: [u8; 16] = [
+    0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+];
+
+/// The address of the ACPI root pointer, 0 when the firmware has none.
+fn find_acpi(table: &SystemTable) -> usize {
+    for i in 0..table.number_of_table_entries {
+        // SAFETY: the firmware reports this many entries in its table.
+        let entry = unsafe { &*table.configuration_table.add(i) };
+        if entry.guid == ACPI_20_GUID {
+            return entry.table;
+        }
+    }
+    0
 }
 
 /// The firmware console, set once at startup for the print hook.
@@ -294,6 +320,7 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     }
     host::print("Leaving the firmware services\n");
     let framebuffer = find_framebuffer(services);
+    let acpi = find_acpi(table);
     let Some(map) = leave_firmware(image, services) else {
         host::print("The firmware did not let go\n");
         halt();
@@ -317,6 +344,9 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
         unsafe { leonardo_kernel_native::framebuffer::init(fb) };
     }
     host::print(BANNER);
+    // SAFETY: the firmware reported this address, its tables stay mapped
+    // as reserved memory and nothing changes them.
+    unsafe { leonardo_kernel_native::acpi::init(acpi) };
     host::print(if paged {
         "Kernel page tables active\n"
     } else {

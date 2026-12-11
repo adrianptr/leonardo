@@ -74,8 +74,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Preemption details left: saving SSE and floating point state at a switch once the target has SSE2
 - [x] Ring 3 and system calls, first step: process threads run in ring 3 with a kernel stack each (TSS rsp0 switched with the thread), all kernel services for processes go through int 0x80 (kernel/native/src/syscall.rs), exceptions in ring 3 end only that process
 - [x] Per process address spaces: own page tables per process, kernel memory supervisor only (except the engine code and read only data), the machine of a process is made in ring 3 inside its own heap, system calls copy data and check pointers, ending a process returns all its pages
-- [ ] Multicore (SMP): local APIC and IOAPIC, start of the other cores from the ACPI tables, per core data and timer, locks that mask interrupts in place of the single core preemption guard, a thread run queue per core, processes assigned to cores by the JavaScript scheduler, TLB handling with the page tables, Atomics and SharedArrayBuffer in Mantis, the ARM equivalent with the GIC and PSCI. Planned after memory management part 2 and the system calls, so the locking rules are designed once
-- [ ] Process isolation and system calls
+- [x] Multicore, first step: the boot code hands over the ACPI root pointer, kernel/native/src/acpi.rs reads the MADT (processors, controllers, interrupt overrides), Kernel.cpu.info() and Kernel.cpu.list(), the smoke test boots QEMU with 4 processors
+- [ ] Multicore (SMP), the rest: local APIC and IOAPIC, start of the other cores from the ACPI tables, per core data and timer, locks that mask interrupts in place of the single core preemption guard, a thread run queue per core, processes assigned to cores by the JavaScript scheduler, TLB handling with the page tables, Atomics and SharedArrayBuffer in Mantis, the ARM equivalent with the GIC and PSCI. Planned after memory management part 2 and the system calls, so the locking rules are designed once
 
 ## Phase 3 - Drivers
 

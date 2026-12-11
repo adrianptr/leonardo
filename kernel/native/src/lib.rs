@@ -11,6 +11,7 @@
 extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
+pub mod acpi;
 pub mod cpu;
 pub mod events;
 pub mod framebuffer;
