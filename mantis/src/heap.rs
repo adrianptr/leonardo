@@ -382,6 +382,75 @@ pub struct Heap {
     live: usize,
     allocated_since_gc: usize,
     threshold: usize,
+    /// Estimated bytes of the cells allocated since the last collection.
+    bytes_since_gc: usize,
+    /// Estimated bytes of the cells that survived the last collection.
+    live_bytes: usize,
+    /// Collections run so far.
+    collections: u64,
+    /// The most bytes the heap may use before `should_collect` asks for work.
+    limit: Option<usize>,
+}
+
+/// A count of cells and their estimated size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub count: usize,
+    pub bytes: usize,
+}
+
+/// What the heap holds, by kind of cell.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeapStats {
+    pub strings: Usage,
+    pub symbols: Usage,
+    pub objects: Usage,
+    pub arrays: Usage,
+    pub functions: Usage,
+    pub collections: Usage,
+    pub promises: Usage,
+    pub generators: Usage,
+    pub boxes: Usage,
+    pub other: Usage,
+    pub total: Usage,
+    pub collections_run: u64,
+}
+
+/// A rough size of a cell, the cell itself plus what it owns on the Rust heap.
+fn cell_bytes(cell: &Cell) -> usize {
+    let base = core::mem::size_of::<Cell>();
+    base + match cell {
+        Cell::Free(_) | Cell::Symbol(..) | Cell::Box(_) => 0,
+        Cell::String(s) | Cell::Interned(s) => s.capacity() * 2,
+        Cell::Object(o) => {
+            let entries = o.entries.capacity() * core::mem::size_of::<(PropertyKey, Property)>();
+            let index = o.index.as_ref().map_or(0, |i| i.len() * 48);
+            let kind = match &o.kind {
+                ObjectKind::Array(items) => items.capacity() * 8,
+                ObjectKind::Function(f) => {
+                    core::mem::size_of::<FunctionData>() + f.upvalues.capacity() * 4
+                }
+                ObjectKind::Native(_) => core::mem::size_of::<NativeFunction>(),
+                ObjectKind::Generator(g) => {
+                    core::mem::size_of::<GeneratorData>() + g.regs.capacity() * 8
+                }
+                ObjectKind::Promise(p) => {
+                    core::mem::size_of::<PromiseData>()
+                        + p.reactions.capacity() * core::mem::size_of::<Reaction>()
+                }
+                ObjectKind::Collection(c) => {
+                    core::mem::size_of::<CollectionData>()
+                        + c.entries.capacity() * 24
+                        + c.index.len() * 48
+                }
+                ObjectKind::RegExp(r) => core::mem::size_of::<RegExpData>() + r.source.len() * 2,
+                ObjectKind::ListIter(_) => core::mem::size_of::<ListIter>(),
+                ObjectKind::CollectionIter(_) => core::mem::size_of::<CollectionIter>(),
+                _ => 0,
+            };
+            entries + index + kind
+        }
+    }
 }
 
 impl Default for Heap {
@@ -403,12 +472,17 @@ impl Heap {
             live: 0,
             allocated_since_gc: 0,
             threshold: Self::INITIAL_THRESHOLD,
+            bytes_since_gc: 0,
+            live_bytes: 0,
+            collections: 0,
+            limit: None,
         }
     }
 
     fn alloc(&mut self, cell: Cell) -> Handle {
         self.live += 1;
         self.allocated_since_gc += 1;
+        self.bytes_since_gc += cell_bytes(&cell);
         if let Some(slot) = self.free_head {
             let Cell::Free(next) = self.cells[slot as usize] else {
                 unreachable!("free list points at a used cell")
@@ -431,6 +505,59 @@ impl Heap {
     /// True when enough was allocated since the last collection.
     pub fn should_collect(&self) -> bool {
         self.allocated_since_gc >= self.threshold
+            || self.limit.is_some_and(|l| {
+                self.live_bytes + self.bytes_since_gc >= l && self.bytes_since_gc >= l / 8
+            })
+    }
+
+    /// Sets the memory limit in bytes, or removes it.
+    pub fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+    }
+
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Estimated bytes of the cells that survived the last collection.
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    /// Estimated bytes in use, counting what was allocated since the last collection.
+    pub fn used_bytes(&self) -> usize {
+        self.live_bytes + self.bytes_since_gc
+    }
+
+    /// Counts the cells by kind with their estimated sizes.
+    pub fn stats(&self) -> HeapStats {
+        let mut stats = HeapStats {
+            collections_run: self.collections,
+            ..HeapStats::default()
+        };
+        for cell in &self.cells {
+            let bytes = cell_bytes(cell);
+            let slot = match cell {
+                Cell::Free(_) => continue,
+                Cell::String(_) | Cell::Interned(_) => &mut stats.strings,
+                Cell::Symbol(..) => &mut stats.symbols,
+                Cell::Box(_) => &mut stats.boxes,
+                Cell::Object(o) => match &o.kind {
+                    ObjectKind::Array(_) => &mut stats.arrays,
+                    ObjectKind::Function(_) | ObjectKind::Native(_) => &mut stats.functions,
+                    ObjectKind::Collection(_) => &mut stats.collections,
+                    ObjectKind::Promise(_) => &mut stats.promises,
+                    ObjectKind::Generator(_) => &mut stats.generators,
+                    ObjectKind::Ordinary => &mut stats.objects,
+                    _ => &mut stats.other,
+                },
+            };
+            slot.count += 1;
+            slot.bytes += bytes;
+            stats.total.count += 1;
+            stats.total.bytes += bytes;
+        }
+        stats
     }
 
     // Strings and symbols
@@ -786,13 +913,19 @@ impl Heap {
         // Interned strings are weak, so drop the entries whose cell died.
         let marks = &self.marks;
         self.interned.retain(|_, h| marks[h.0 as usize]);
+        let mut live_bytes = 0;
         for slot in 0..self.cells.len() {
-            if !self.marks[slot] && !matches!(self.cells[slot], Cell::Free(_)) {
+            if self.marks[slot] {
+                live_bytes += cell_bytes(&self.cells[slot]);
+            } else if !matches!(self.cells[slot], Cell::Free(_)) {
                 self.cells[slot] = Cell::Free(self.free_head);
                 self.free_head = Some(slot as u32);
                 self.live -= 1;
             }
         }
+        self.live_bytes = live_bytes;
+        self.bytes_since_gc = 0;
+        self.collections += 1;
         self.allocated_since_gc = 0;
         // Grow the threshold with the live set so collections stay amortized.
         self.threshold = (self.live * 2).max(Self::INITIAL_THRESHOLD);

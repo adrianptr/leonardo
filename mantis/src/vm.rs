@@ -24,6 +24,8 @@ mod collections;
 mod console;
 mod date;
 mod json;
+mod memory;
+mod modules;
 mod numbers;
 mod objects;
 mod regexp;
@@ -186,6 +188,16 @@ enum Job {
     },
 }
 
+/// Whether the heap is over its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutOfMemory {
+    None,
+    /// The next fuel check raises a catchable error.
+    Pending,
+    /// Far over the limit, the script is ended.
+    Fatal,
+}
+
 /// How many unhandled rejections are remembered for the host.
 const MAX_REJECTIONS: usize = 64;
 
@@ -226,6 +238,13 @@ pub struct Vm {
     cur_pc: usize,
     /// Remaining budget of backward jumps and calls.
     fuel: u64,
+    /// Fuel to give back after an out of memory error was raised.
+    saved_fuel: u64,
+    oom: OutOfMemory,
+    /// Optional modules that scripts asked for, by name.
+    modules: Vec<(&'static str, Value)>,
+    /// The modules scripts may ask for, or all of them when `None`.
+    allowed_modules: Option<Vec<String>>,
     /// Set when a generator frame suspended instead of returning.
     yielded: bool,
     /// Set by `AsyncYield` so the driver can tell a `yield` from an `await`.
@@ -353,6 +372,10 @@ impl Vm {
             native_depth: 0,
             cur_pc: 0,
             fuel: u64::MAX,
+            saved_fuel: 0,
+            oom: OutOfMemory::None,
+            modules: Vec::new(),
+            allowed_modules: None,
             yielded: false,
             async_yielded: false,
             returning: false,
@@ -393,6 +416,9 @@ impl Vm {
     /// one unit, and when none is left the script ends with `Error::Terminated`,
     /// which the script cannot catch. The default is practically unlimited.
     pub fn set_fuel(&mut self, fuel: u64) {
+        // A new budget from the host also clears a pending out of memory state,
+        // the next collection looks at the heap again.
+        self.oom = OutOfMemory::None;
         self.fuel = fuel;
     }
 
@@ -597,7 +623,7 @@ impl Vm {
         macro_rules! burn {
             () => {
                 if self.fuel == 0 {
-                    return Err(RuntimeError::Terminated);
+                    return Err(self.fuel_exhausted());
                 }
                 self.fuel -= 1;
             };
@@ -1522,6 +1548,14 @@ impl Vm {
     /// the register stack, the call frames, the pinned constants or the realm.
     fn maybe_collect(&mut self) {
         if self.heap.should_collect() {
+            self.collect_now();
+        }
+    }
+
+    /// Runs a collection and, when a memory limit is set and the live data is
+    /// still over it, arranges for the script to fail with an out of memory error.
+    pub(crate) fn collect_now(&mut self) {
+        {
             let mut roots: Vec<Value> = self.stack.clone();
             roots.extend(self.pinned.iter().copied());
             roots.push(self.callee);
@@ -1591,7 +1625,42 @@ impl Vm {
                 .map(Value::string),
             );
             roots.extend(r.errors.map(Value::object));
+            roots.extend(self.modules.iter().map(|(_, v)| *v));
             self.heap.collect(&roots);
+        }
+        let Some(limit) = self.heap.limit() else {
+            return;
+        };
+        let live = self.heap.live_bytes();
+        if live > limit {
+            // The error is raised at the next call or backward jump, through the
+            // fuel check, so the instructions stay as cheap as before.
+            if self.oom == OutOfMemory::None {
+                self.saved_fuel = self.fuel;
+                self.fuel = 0;
+                self.oom = OutOfMemory::Pending;
+            }
+            if live > limit + limit / 4 {
+                self.oom = OutOfMemory::Fatal;
+            }
+        } else if self.oom == OutOfMemory::Pending {
+            self.fuel = self.saved_fuel;
+            self.oom = OutOfMemory::None;
+        }
+    }
+
+    /// The error for a fuel check that found no fuel: the script ran out of
+    /// instructions, or the heap is over its limit.
+    #[cold]
+    fn fuel_exhausted(&mut self) -> RuntimeError {
+        match self.oom {
+            OutOfMemory::None | OutOfMemory::Fatal => RuntimeError::Terminated,
+            OutOfMemory::Pending => {
+                // Raised once, the script may catch it and free memory.
+                self.fuel = self.saved_fuel;
+                self.oom = OutOfMemory::None;
+                RuntimeError::Range("out of memory")
+            }
         }
     }
 
@@ -2669,6 +2738,7 @@ impl Vm {
         symbols::install(self);
         console::install(self);
         timers::install(self);
+        modules::install(self);
     }
 
     // Conversions
@@ -5754,6 +5824,58 @@ mod tests {
             .unwrap();
         NOW.fetch_add(5, Ordering::Relaxed);
         assert_eq!(vm.run_timers().unwrap(), None);
+    }
+
+    #[test]
+    fn memory_module() {
+        // Nothing exists until a script asks for it.
+        assert_eq!(
+            run("typeof Mantis + typeof Mantis.require + Mantis.modules().join()"),
+            "objectfunctionmemory"
+        );
+        assert_eq!(
+            run("let m = Mantis.require('memory'); let a = []; for (let i = 0; i < 100; i++) a.push('s' + i); let s = m.stats(); (s.cells > 100) + ',' + (s.byKind.strings.count >= 100) + ',' + (s.bytes > 1000) + ',' + (m.stats === Mantis.require('memory').stats) + ',' + typeof m.gc().freedCells"),
+            "true,true,true,true,number"
+        );
+        assert_eq!(
+            run("try { Mantis.require('nope'); } catch (e) { e instanceof RangeError }"),
+            "true"
+        );
+        // A host can hide modules.
+        let mut vm = Vm::new();
+        vm.allow_modules(&[]);
+        assert!(
+            vm.eval("try { Mantis.require('memory'); 'open' } catch (e) { 'closed' }")
+                .map(|v| vm.display(v))
+                .unwrap()
+                == "closed"
+        );
+    }
+
+    #[test]
+    fn memory_limit_raises_a_catchable_error() {
+        let mut vm = Vm::new();
+        vm.set_memory_limit(Some(2_000_000));
+        let v = vm
+            .eval("let kept = []; let r = 'none'; try { for (let i = 0; i < 100000; i++) kept.push({ a: i, b: 'x' + i }); } catch (e) { r = e instanceof RangeError ? e.message : 'other'; } kept = null; r")
+            .unwrap();
+        assert_eq!(vm.display(v), "out of memory");
+        // After the data is gone the machine works again.
+        vm.collect_now();
+        let v = vm
+            .eval("let t = 0; for (let i = 0; i < 1000; i++) t += i; t")
+            .unwrap();
+        assert_eq!(vm.display(v), "499500");
+    }
+
+    #[test]
+    fn memory_limit_far_exceeded_ends_the_script() {
+        let mut vm = Vm::new();
+        vm.set_memory_limit(Some(500_000));
+        let e = vm
+            .eval("let big = []; while (true) { try { big.push(new Array(1000).fill('x'.repeat(100))); } catch (e) {} }")
+            .unwrap_err();
+        assert!(matches!(e, Error::Terminated), "{e:?}");
     }
 
     #[test]
