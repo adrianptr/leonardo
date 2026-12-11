@@ -151,7 +151,12 @@ pub fn heap_usage() -> (usize, usize) {
 ///
 /// Errors never stop the kernel. They are written to the output and the loop goes on.
 #[cfg(target_arch = "x86_64")]
-pub fn start(entry: &str, modules: &[(&str, &str)]) -> ! {
+pub fn start(
+    entry: &str,
+    modules: &[(&str, &str)],
+    files: &'static [(&'static str, &'static str)],
+) -> ! {
+    runtime::set_files(files);
     host::serial_init();
     cpu::init();
     let mut vm = mantis::vm::Vm::new();

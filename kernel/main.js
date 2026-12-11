@@ -3,8 +3,6 @@
 
 import "./boot.js";
 import { input, layouts } from "./input.js";
-import it from "../system/layouts/it.js";
-import us from "../system/layouts/us.js";
 import { scan } from "./disks.js";
 import "./tests/filesystems.js";
 import "./tests/storage-devices.js";
@@ -15,8 +13,11 @@ import "./tests/swap.js";
 import "./tests/layouts.js";
 
 // The keyboard layouts that come with the system, more can be installed later.
-layouts.register(us);
-layouts.register(it);
+for (const name of Kernel.resources()) {
+  if (name.startsWith("system/layouts/")) {
+    layouts.load(Kernel.resource(name));
+  }
+}
 input.useLayout(layouts.fallback);
 
 scan.run();

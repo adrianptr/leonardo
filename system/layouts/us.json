@@ -1,0 +1,32 @@
+{
+  "name": "us",
+  "label": "English (US)",
+  "rows": [
+    [
+      2,
+      "1234567890-=",
+      "!@#$%^&*()_+"
+    ],
+    [
+      16,
+      "qwertyuiop[]",
+      "QWERTYUIOP{}"
+    ],
+    [
+      30,
+      "asdfghjkl;'`",
+      "ASDFGHJKL:\"~"
+    ],
+    [
+      43,
+      "\\zxcvbnm,./",
+      "|ZXCVBNM<>?"
+    ]
+  ],
+  "keys": {
+    "57": [
+      " ",
+      " "
+    ]
+  }
+}

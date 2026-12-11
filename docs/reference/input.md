@@ -8,13 +8,12 @@ The driver decodes scancode set 1, including the 0xE0 prefix, and tracks shift, 
 
 ## Layout packs
 
-A layout pack is a module outside the driver whose default export is a plain object. The system packs are in `system/layouts` (`us.js` and `it.js`) and `kernel/main.js` registers them at boot.
+A layout pack is a JSON file outside the driver, it only describes keys and runs no code. Every pack stands on its own and does not build on another one. The system packs are in `system/layouts` (`us.json` and `it.json`), they travel inside the boot image and `kernel/main.js` registers every file of that folder at boot through `Kernel.resources()` and `Kernel.resource(name)`. Scancodes are written in decimal because JSON has no hexadecimal.
 
 | Field | Meaning |
 | --- | --- |
 | name | The short name, such as `us` |
 | label | The name shown to people, such as `Italiano` |
-| base | Optional, the pack to start from, whatever the pack sets wins over it |
 | rows | Optional, a list of `[first scancode, normal characters, shifted characters]` runs |
 | keys | Optional, single keys by scancode as `[normal, shifted]` |
 
@@ -23,7 +22,8 @@ A layout pack is a module outside the driver whose default export is a plain obj
 | Member | Meaning |
 | --- | --- |
 | layouts.register(pack) | Adds or replaces a pack |
-| layouts.install(path) | Loads a pack from a module on a volume with `import()` and registers it, returns a promise for its name |
+| layouts.load(text) | Registers a pack from the text of a JSON file, returns its name |
+| layouts.install(path) | Reads a JSON pack from a volume and registers it, returns its name |
 | layouts.get(name), layouts.has(name), layouts.names() | Look at what is installed |
 | layouts.pick(name) | The layout wanted, or the fallback when it is not installed |
 | layouts.fallback | The layout to use when a wanted one is missing, `us` until the setup chooses the one of the install language |

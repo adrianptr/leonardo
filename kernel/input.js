@@ -5,7 +5,9 @@
 // listens for through Input.on. It is the only place that knows about the
 // controller, a USB driver can later produce the same events.
 
+import { Utf8 } from "./bytes.js";
 import { interrupts } from "./interrupts.js";
+import { vfs } from "./vfs.js";
 
 const DATA = 0x60;
 const STATUS = 0x64;
@@ -74,12 +76,17 @@ export class LayoutRegistry {
     this.#built.clear();
   }
 
-  // Loads a pack from a module on a volume, such as /system/layouts/de.js, and
-  // registers its default export. Returns a promise for the name of the layout.
-  async install(path) {
-    const module = await import(path);
-    this.register(module.default);
-    return module.default.name;
+  // Adds a pack from the text of a JSON file. Returns the name of the layout.
+  load(text) {
+    const pack = JSON.parse(text);
+    this.register(pack);
+    return pack.name;
+  }
+
+  // Reads a JSON pack from a volume, such as /system/layouts/de.json, and
+  // registers it. Returns the name of the layout.
+  install(path) {
+    return this.load(Utf8.decode(vfs.readFile(path)));
   }
 
   has(name) {
@@ -92,7 +99,7 @@ export class LayoutRegistry {
 
   // The layout of a pack, or null when there is no such pack.
   get(name) {
-    return this.#build(name, []);
+    return this.#build(name);
   }
 
   // The layout wanted, or the fallback when it is not installed.
@@ -100,7 +107,7 @@ export class LayoutRegistry {
     return this.get(name) || this.get(this.fallback);
   }
 
-  #build(name, chain) {
+  #build(name) {
     const built = this.#built.get(name);
     if (built) {
       return built;
@@ -109,17 +116,7 @@ export class LayoutRegistry {
     if (!pack) {
       return null;
     }
-    if (chain.includes(name)) {
-      throw new RangeError("layout " + name + " is its own base");
-    }
-    let keys = [];
-    if (pack.base !== undefined) {
-      const base = this.#build(pack.base, [...chain, name]);
-      if (!base) {
-        throw new RangeError("layout " + name + " needs the missing layout " + pack.base);
-      }
-      keys = base.keys.slice();
-    }
+    const keys = [];
     for (const [first, normal, shifted] of pack.rows || []) {
       for (let i = 0; i < normal.length; i++) {
         keys[first + i] = [normal[i], shifted[i]];

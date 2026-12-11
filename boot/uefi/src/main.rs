@@ -16,7 +16,19 @@ use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
 /// The modules of the kernel, every one by the name its imports use.
-const MODULES: [(&str, &str); 30] = [
+/// Data files that are not code, found by the kernel through Kernel.resource.
+const FILES: [(&str, &str); 2] = [
+    (
+        "system/layouts/us.json",
+        include_str!("../../../system/layouts/us.json"),
+    ),
+    (
+        "system/layouts/it.json",
+        include_str!("../../../system/layouts/it.json"),
+    ),
+];
+
+const MODULES: [(&str, &str); 28] = [
     ("main.js", include_str!("../../../kernel/main.js")),
     ("boot.js", include_str!("../../../kernel/boot.js")),
     (
@@ -34,14 +46,6 @@ const MODULES: [(&str, &str); 30] = [
     ("vfs.js", include_str!("../../../kernel/vfs.js")),
     ("modules.js", include_str!("../../../kernel/modules.js")),
     ("swap.js", include_str!("../../../kernel/swap.js")),
-    (
-        "system/layouts/us.js",
-        include_str!("../../../system/layouts/us.js"),
-    ),
-    (
-        "system/layouts/it.js",
-        include_str!("../../../system/layouts/it.js"),
-    ),
     ("services.js", include_str!("../../../kernel/services.js")),
     ("fat.js", include_str!("../../../kernel/fat.js")),
     ("exfat.js", include_str!("../../../kernel/exfat.js")),
@@ -420,7 +424,7 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     } else {
         "Firmware page tables kept\n"
     });
-    leonardo_kernel_native::start(ENTRY, &MODULES)
+    leonardo_kernel_native::start(ENTRY, &MODULES, &FILES)
 }
 
 fn halt() -> ! {

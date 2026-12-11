@@ -8,14 +8,12 @@ import { vfs } from "../vfs.js";
 
 const FOLDER = "/data/layouts";
 
-const PACK = `
-export default {
+const PACK = JSON.stringify({
   name: "test",
   label: "Test",
-  base: "it",
-  keys: { 0x10: ["ä", "Ä"] },
-};
-`;
+  rows: [[0x10, "q", "Q"]],
+  keys: { 0x28: ["\u00e0", "\u00b0"] },
+});
 
 // Presses and releases a key and returns the text it printed.
 function type(code) {
@@ -50,19 +48,19 @@ scan.onDone.push(() => {
     return;
   }
   vfs.mkdir(FOLDER);
-  vfs.writeFile(FOLDER + "/test.js", PACK);
-  layouts
-    .install(FOLDER + "/test.js")
-    .then(() => {
-      input.setLayout("test");
-      const installed = type(0x10) + type(0x28);
-      input.layout = before;
-      input.echo = echo;
-      if (installed !== "äà") {
-        failed("installed " + installed);
-        return;
-      }
-      console.log("Layouts ok", layouts.names().join(" "));
-    })
-    .catch((e) => failed(e.message));
+  vfs.writeFile(FOLDER + "/test.json", PACK);
+  try {
+    layouts.install(FOLDER + "/test.json");
+    input.setLayout("test");
+    const installed = type(0x10) + type(0x28);
+    input.layout = before;
+    input.echo = echo;
+    if (installed !== "q\u00e0") {
+      failed("installed " + installed);
+      return;
+    }
+    console.log("Layouts ok", layouts.names().join(" "));
+  } catch (e) {
+    failed(e.message);
+  }
 });

@@ -8,6 +8,28 @@ use mantis::vm::{RResult, RuntimeError, Vm};
 /// The vector `Kernel.dispatch` gets when processes sent messages to the kernel.
 pub const MAIL_VECTOR: u8 = 0x40;
 
+/// Data files that came with the boot image, by name. They are set once at boot.
+static FILES: core::sync::atomic::AtomicPtr<(&'static str, &'static str)> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static FILE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Remembers the data files of the boot image.
+pub fn set_files(files: &'static [(&'static str, &'static str)]) {
+    use core::sync::atomic::Ordering;
+    FILE_COUNT.store(files.len(), Ordering::SeqCst);
+    FILES.store(files.as_ptr().cast_mut(), Ordering::SeqCst);
+}
+
+fn files() -> &'static [(&'static str, &'static str)] {
+    use core::sync::atomic::Ordering;
+    let pointer = FILES.load(Ordering::SeqCst);
+    if pointer.is_null() {
+        return &[];
+    }
+    // SAFETY: the pointer and the count come from one static slice stored by set_files.
+    unsafe { core::slice::from_raw_parts(pointer, FILE_COUNT.load(Ordering::SeqCst)) }
+}
+
 /// Installs the `Kernel` object in the global scope.
 pub fn install(vm: &mut Vm) {
     let kernel = vm.host_object("Kernel");
@@ -20,6 +42,18 @@ pub fn install(vm: &mut Vm) {
     });
     vm.host_function(kernel, "breakpointsHandled", |_, _, _| {
         Ok(Value::number(cpu::breakpoints_handled() as f64))
+    });
+    // The names of the data files of the boot image, and the text of one of them.
+    vm.host_function(kernel, "resources", |vm, _, _| {
+        let items = files().iter().map(|(n, _)| vm.host_string(n)).collect();
+        Ok(vm.host_array(items))
+    });
+    vm.host_function(kernel, "resource", |vm, _, a| {
+        let name = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        Ok(match files().iter().find(|(n, _)| *n == name) {
+            Some((_, text)) => vm.host_string(text),
+            None => Value::UNDEFINED,
+        })
     });
     let module = vm.host_child(kernel, "module");
     // The names that a module imports, so a loader can fetch them before the module runs.
