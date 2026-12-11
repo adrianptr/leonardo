@@ -141,6 +141,13 @@ export class VirtualFileSystem {
     this.mounts.splice(index, 1);
   }
 
+  // Writes the pending changes of every mounted volume to the device.
+  flush() {
+    for (const mount of this.mounts) {
+      mount.volume.flush();
+    }
+  }
+
   stat(path) {
     const { volume, rest } = this.#resolve(path);
     return volume.stat(rest);

@@ -18,7 +18,7 @@ Mantis runs modern JavaScript. This page lists what is there and what is still m
 | Numbers | Number, Math, BigInt |
 | Text | String, RegExp with lookaround, JSON |
 | Collections | Array, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry |
-| Binary data | ArrayBuffer, typed arrays including BigInt64Array and BigUint64Array, DataView |
+| Binary data | ArrayBuffer, typed arrays including BigInt64Array and BigUint64Array, DataView, Uint8Array.prototype.toBase64 and Uint8Array.fromBase64 |
 | Async | Promise with subclassing, timers, queued jobs |
 | Other | Date, structuredClone, console |
 

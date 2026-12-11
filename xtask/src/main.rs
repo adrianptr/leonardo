@@ -545,6 +545,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Scheduler OK") {
         return Err("the scheduler demo did not finish".into());
     }
+    if !log.contains("Process files ok") {
+        return Err("a process could not use its files".into());
+    }
+    if !log.contains("Process file access denied") {
+        return Err("a process read a file it was not granted".into());
+    }
     if !log.contains("Processors 4 of 4") {
         return Err("the processor tables were not read".into());
     }

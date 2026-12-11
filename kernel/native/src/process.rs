@@ -23,6 +23,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use mantis::value::Value;
 use mantis::vm::{Error, RuntimeError, Vm};
 
@@ -143,6 +144,10 @@ struct Slot {
 
 struct Table {
     slots: Vec<Slot>,
+    /// Messages that processes sent to the kernel, process 0, the sender and the text.
+    kernel_mail: VecDeque<(u32, String)>,
+    /// Script that runs in every new process before its own source.
+    prelude: String,
     environment: Option<Environment>,
     /// The process whose code is running, 0 for the kernel itself. Where there
     /// are threads each processor knows its own, see `current`.
@@ -158,6 +163,8 @@ unsafe impl Sync for Global {}
 
 static TABLE: Global = Global(UnsafeCell::new(Table {
     slots: Vec::new(),
+    kernel_mail: VecDeque::new(),
+    prelude: String::new(),
     environment: None,
     current: 0,
 }));
@@ -258,6 +265,7 @@ mod ask {
             0 => Ok(()),
             1 => Err("no such process"),
             2 => Err("the process has ended"),
+            4 => Err("the message is too long"),
             _ => Err("the mailbox is full"),
         }
     }
@@ -384,7 +392,12 @@ pub fn spawn(
         name: name.to_string(),
         memory,
     });
-    let report = turn(pid, start_ms, Some(source));
+    let full = if table().prelude.is_empty() {
+        source.to_string()
+    } else {
+        format!("{}{SOURCE_MARK}{source}", table().prelude)
+    };
+    let report = turn(pid, start_ms, Some(&full));
     match report.state {
         State::Crashed => Err(report.error.unwrap_or_else(|| "the script failed".into())),
         _ => Ok(pid),
@@ -444,9 +457,50 @@ fn eat_stack(depth: usize) -> usize {
     below + unsafe { core::ptr::read_volatile(block.as_ptr()) } as usize
 }
 
-/// Puts a message in the mailbox of a process.
-pub fn send(from: u32, to: u32, text: String) -> Result<(), &'static str> {
+/// Set while messages for the kernel wait to be taken.
+static KERNEL_MAIL_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// The longest message, in bytes.
+const MAX_MESSAGE: usize = 8 << 20;
+
+/// Marks where the prelude ends and the source of the process begins.
+const SOURCE_MARK: &str = "\n//@@leonardo-source@@\n";
+
+/// Sets the script that runs in every new process before its own source.
+pub fn set_prelude(text: &str) {
     let _guard = Guard::new();
+    table().prelude = text.to_string();
+}
+
+/// True when processes sent messages that the kernel did not take yet.
+pub fn kernel_mail_pending() -> bool {
+    KERNEL_MAIL_PENDING.load(Ordering::Acquire)
+}
+
+/// Takes the messages that processes sent to the kernel, oldest first.
+pub fn take_kernel_mail() -> Vec<(u32, String)> {
+    let _guard = Guard::new();
+    KERNEL_MAIL_PENDING.store(false, Ordering::Release);
+    table().kernel_mail.drain(..).collect()
+}
+
+/// Puts a message in the mailbox of a process, or in the one of the kernel when `to` is 0.
+pub fn send(from: u32, to: u32, text: String) -> Result<(), &'static str> {
+    if text.len() > MAX_MESSAGE {
+        return Err("the message is too long");
+    }
+    let _guard = Guard::new();
+    if to == 0 {
+        if from == 0 {
+            return Err("the kernel cannot send to itself");
+        }
+        if table().kernel_mail.len() >= MAX_MAIL {
+            return Err("the mailbox is full");
+        }
+        table().kernel_mail.push_back((from, text));
+        KERNEL_MAIL_PENDING.store(true, Ordering::Release);
+        return Ok(());
+    }
     let Some(target) = slot(to) else {
         return Err("no such process");
     };
@@ -663,6 +717,7 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
                 Ok(()) => 0,
                 Err("no such process") => 1,
                 Err("the process has ended") => 2,
+                Err("the message is too long") => 4,
                 Err(_) => 3,
             },
             None => u64::MAX,
@@ -1078,7 +1133,10 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
     let begun = if vm.is_paused() {
         Some(vm.resume())
     } else {
-        source.map(|source| vm.eval(source))
+        source.map(|source| match source.split_once(SOURCE_MARK) {
+            Some((prelude, user)) => vm.eval(prelude).and_then(|_| vm.eval(user)),
+            None => vm.eval(source),
+        })
     };
     match begun {
         Some(Err(Error::Paused)) => return Ok(Step::Paused),

@@ -38,6 +38,10 @@ The volume with the longest matching mount path serves a request. Moving files b
 
 `kernel/ext.js` reads volumes of the ext family, any block size, extents or block maps, 32 and 64 bit descriptors, large folders and symbolic links (followed in paths, `readlink` on the volume gives the target). Writing is refused. The journal is not replayed and checksums are not verified, so a volume that was not shut down cleanly can show older data. Volumes with compression, inline data, encryption, case folding or meta block groups are not mounted.
 
+## Files in processes
+
+Processes reach the virtual file system through the `fs` object, see the process reference. The service checks every path against the grant of the process before it calls the virtual file system, and flushes the volumes after every change.
+
 ## Testing
 
 The smoke test builds a 176 MiB disk in the system temporary folder, a mounted project folder can be very slow for the emulator. Set `LEONARDO_KVM=1` to use hardware virtualization when the host allows it, the timing checks of the scheduler are tuned for the default emulation. The data partition gets `mkfs.fat`, the system mounts it on `/vda3`, creates, reads, renames and removes files and folders and then the host checks the volume with `fsck.fat` when it is installed. The exFAT partition is formatted by `mkfs.exfat`, exercised the same way and checked by `fsck.exfat`. The NTFS partition is formatted by `mkntfs` and filled with `ntfscp`, including a large file and 80 names in the root folder. The Linux partition is made by `mke2fs -d` from a folder with a large file, a folder of 600 files and a symbolic link, and the system reads it back from its mount point. Every data partition is mounted on a path named after it, for example `/vda3`.

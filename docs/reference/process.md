@@ -52,6 +52,14 @@ Runs turns of several processes at the same time, one on each processor, and ret
 
 Puts a message in the mailbox. The sender shows up as process 0. The value must have a JSON form. Throws when the process does not exist, has ended or its mailbox is full (1024 messages).
 
+### Kernel.process.takeMessages()
+
+Takes the messages that processes sent to process 0, the kernel, oldest first, as an array of `[pid, text]` entries where the text is JSON. Every new message also raises the event vector 0x40, so a service can use `interrupts.onVector(0x40, handler)` instead of polling. A message may be up to 8 MiB.
+
+### Kernel.process.setPrelude(text)
+
+Sets a script that runs in every process spawned from now on, before the source of the process. The file service uses it to give processes the `fs` object.
+
 ### Kernel.process.kill(pid)
 
 Ends a process, also when it is interrupted in the middle of a built in function. Returns true when it was ended, false when it did not exist or had already ended. Its stack and heap are returned to the machine. What the interrupted native code held on its own stack, a few small blocks, is lost until memory management for processes is finished.
@@ -82,7 +90,7 @@ Every process has a global `process` object and the standard library of the engi
 | --- | --- |
 | process.pid | Number of this process |
 | process.name | Name given at spawn |
-| process.send(pid, value) | Sends a message to another process, sending to process 0 is not supported yet |
+| process.send(pid, value) | Sends a message to another process, process 0 is the kernel, its services answer with a message |
 | process.exit(code) | Ends the process at once, it cannot be caught |
 | process.breakIn() | Debug aid. Runs an instruction that only the kernel may run, so the process ends as crashed with "the process caused an exception" and the kernel reports the exception |
 | process.peekKernel() | Debug aid. Reads a byte of kernel memory, which ring 3 cannot see, so the process ends as crashed with "the process caused an exception" |
@@ -92,6 +100,22 @@ Every process has a global `process` object and the standard library of the engi
 Output of `console.log` is prefixed with `[pid name]`.
 
 An error thrown by `process.onmessage` is printed and the process goes on.
+
+## Files in a process
+
+Every process has a global `fs` object whose calls return promises. It sends requests to the kernel and the file service in kernel/services.js answers them. A process has no access at all unless the spawn options say `fs: { read: [paths], write: [paths] }`, and every path covers the folders and files under it. A call outside the grant is rejected with "access denied". Binary data crosses the message as base64.
+
+| Call | Result |
+| --- | --- |
+| fs.readFile(path) | Uint8Array |
+| fs.readTextFile(path) | Text, read as UTF-8 |
+| fs.writeFile(path, data) | Writes a text or a Uint8Array |
+| fs.mkdir(path), fs.remove(path), fs.rename(from, to) | Change the volume, both paths of a rename need write access |
+| fs.stat(path) | `{ name, type, size, modified }` or null |
+| fs.list(path) | Array of the same entries |
+| fs.exists(path) | Boolean |
+
+A process that is waiting for an answer stays alive even without a message handler.
 
 ## Example
 

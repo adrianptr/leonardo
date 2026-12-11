@@ -139,6 +139,8 @@ class FileSystemTests {
 }
 
 class DiskScan {
+  static DEMO_PATH = "/data";
+
   constructor() {
     this.partitions = [];
   }
@@ -186,6 +188,10 @@ class DiskScan {
           FileSystemTests[test](path);
           vfs.unmount(path);
           console.log("Filesystem", volume.info.type, "ok", Math.round(Kernel.ticks()), "ms");
+          if (volume.info.type === "fat32") {
+            // This volume stays mounted for the demonstration of files in processes.
+            vfs.mount(DiskScan.DEMO_PATH, p);
+          }
         }
       } catch (e) {
         console.log("Filesystem failed", p.name, e.message || e);

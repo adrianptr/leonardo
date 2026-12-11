@@ -11,6 +11,11 @@ export class InterruptTable {
     Kernel.irq.enable(irq);
   }
 
+  // Calls handler(data) for every event of a vector that is not a hardware line.
+  onVector(vector, handler) {
+    this.handlers.set(vector, handler);
+  }
+
   dispatch(vector, data) {
     const handler = this.handlers.get(vector);
     if (handler) {

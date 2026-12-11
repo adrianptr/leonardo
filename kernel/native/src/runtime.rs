@@ -5,6 +5,9 @@ use crate::{cpu, events, host, memory, process};
 use mantis::value::Value;
 use mantis::vm::{RResult, RuntimeError, Vm};
 
+/// The vector `Kernel.dispatch` gets when processes sent messages to the kernel.
+pub const MAIL_VECTOR: u8 = 0x40;
+
 /// Installs the `Kernel` object in the global scope.
 pub fn install(vm: &mut Vm) {
     let kernel = vm.host_object("Kernel");
@@ -195,6 +198,21 @@ fn install_process(vm: &mut Vm, kernel: Value) {
         }
         Ok(vm.host_array(items))
     });
+    // The messages that processes sent to the kernel, as arrays of the sender and the text.
+    vm.host_function(table, "takeMessages", |vm, _, _| {
+        let mut list = alloc::vec::Vec::new();
+        for (from, text) in process::take_kernel_mail() {
+            let text = vm.host_string(&text);
+            list.push(vm.host_array(alloc::vec![Value::number(f64::from(from)), text]));
+        }
+        Ok(vm.host_array(list))
+    });
+    // Script that runs in every new process before its own source.
+    vm.host_function(table, "setPrelude", |vm, _, a| {
+        let text = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        process::set_prelude(&text);
+        Ok(Value::UNDEFINED)
+    });
     vm.host_function(table, "send", |vm, _, a| {
         let to = number(vm, a, 0)? as u32;
         let value = a.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -294,6 +312,16 @@ pub fn run(vm: &mut Vm) -> ! {
         while let Some(event) = events::pop() {
             dispatch(vm, event);
         }
+        // Processes that wrote to the kernel are answered by the system.
+        if process::kernel_mail_pending() {
+            dispatch(
+                vm,
+                events::Event {
+                    vector: MAIL_VECTOR,
+                    data: 0,
+                },
+            );
+        }
         if let Err(e) = vm.run_jobs() {
             host::print(&alloc::format!("job queue stopped, {e}\n"));
         }
@@ -303,7 +331,7 @@ pub fn run(vm: &mut Vm) -> ! {
         for reason in vm.take_unhandled_rejections() {
             host::print(&alloc::format!("unhandled rejection, {reason}\n"));
         }
-        if events::is_empty() && !vm.has_jobs() {
+        if events::is_empty() && !vm.has_jobs() && !process::kernel_mail_pending() {
             cpu::idle();
         }
     }

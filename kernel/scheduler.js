@@ -2,6 +2,11 @@
 // The kernel only provides the mechanism, Kernel.process, and every policy
 // choice lives here so it can change without touching native code.
 
+import { interrupts } from "./interrupts.js";
+import { files, installServices } from "./services.js";
+
+installServices(interrupts);
+
 // A process runs for at most this many milliseconds each time, then the
 // timer takes the processor from it wherever it is, even inside a native call.
 const SLICE = 4;
@@ -26,6 +31,9 @@ export class ProcessScheduler {
   spawn(name, source, options = {}) {
     const pid = Kernel.process.spawn(name, source, options);
     this.#statsOf(pid).priority = options.priority || 0;
+    if (options.fs) {
+      files.grant(pid, options.fs);
+    }
     return pid;
   }
 

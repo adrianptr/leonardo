@@ -13,7 +13,7 @@ Pointers in the arguments must lie in memory the process owns (its stack or its 
 | Name | Number | Arguments | Result |
 | --- | --- | --- | --- |
 | PRINT | 1 | address, length | 0 |
-| SEND | 2 | target, address, length | 0, or 1 no such process, 2 ended, 3 mailbox full |
+| SEND | 2 | target, address, length | 0, or 1 no such process, 2 ended, 3 mailbox full, 4 message too long (8 MiB). Target 0 is the kernel |
 | MAIL_COUNT | 3 | none | messages waiting |
 | MAIL_PEEK | 4 | none | sender in the high half and text length in the low half, or all ones |
 | MAIL_TAKE | 5 | address, length | 0, copies the oldest message |

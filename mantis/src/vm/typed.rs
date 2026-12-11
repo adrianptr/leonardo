@@ -367,6 +367,7 @@ pub(super) fn install(vm: &mut Vm) {
     vm.heap.delete(global, name);
     vm.define_native(typed_ctor, "from", typed_from);
     vm.define_native(typed_ctor, "of", typed_of);
+    vm.define_native(typed_ctor, "fromBase64", typed_from_base64);
     install_prototype(vm, typed_proto);
 
     for (index, kind) in TypedKind::ALL.into_iter().enumerate() {
@@ -625,6 +626,91 @@ fn typed_from(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     result
 }
 
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(char::from(BASE64[(n >> 18) as usize & 63]));
+        out.push(char::from(BASE64[(n >> 12) as usize & 63]));
+        out.push(if chunk.len() > 1 {
+            char::from(BASE64[(n >> 6) as usize & 63])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(BASE64[n as usize & 63])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Reads standard base64 with or without the padding, spaces and line breaks are skipped.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut padding = 0;
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                padding += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        if padding > 0 {
+            return None;
+        }
+        bits = (bits << 6) | u32::from(value);
+        count += 1;
+        if count == 4 {
+            out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+            bits = 0;
+            count = 0;
+        }
+    }
+    match count {
+        0 => {}
+        2 => out.push((bits >> 4) as u8),
+        3 => out.extend_from_slice(&[(bits >> 10) as u8, (bits >> 2) as u8]),
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn typed_to_base64(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+    let t = this_typed(vm, this)?.1;
+    if t.kind != TypedKind::Uint8 {
+        return Err(RuntimeError::Type("toBase64 needs a Uint8Array"));
+    }
+    let end = t.offset + t.length;
+    let text = base64_encode(&vm.buffer_bytes(t.buffer)[t.offset..end]);
+    Ok(vm.heap.alloc_string(&text))
+}
+
+fn typed_from_base64(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let source = arg(args, 0);
+    if source.as_string().is_none() {
+        return Err(RuntimeError::Type("fromBase64 needs a string"));
+    }
+    let text = vm.display(source);
+    let bytes = base64_decode(&text).ok_or(RuntimeError::Type("invalid base64 text"))?;
+    vm.host_uint8_array(&bytes)
+        .ok_or(RuntimeError::Internal("no Uint8Array"))
+}
+
 fn typed_of(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     build_from(vm, this, args)
 }
@@ -694,6 +780,7 @@ fn install_prototype(vm: &mut Vm, proto: Handle) {
     getter(vm, proto, "length", |vm, this, _| {
         Ok(Value::number(this_typed(vm, this)?.1.length as f64))
     });
+    vm.define_native(proto, "toBase64", typed_to_base64);
     vm.define_native(proto, "set", typed_set);
     vm.define_native(proto, "subarray", typed_subarray);
     vm.define_native(proto, "slice", typed_slice);
@@ -1007,4 +1094,37 @@ fn view_set(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let from = view.offset + at;
     vm.buffer_bytes_mut(view.buffer)[from..from + size].copy_from_slice(&raw[..size]);
     Ok(Value::UNDEFINED)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trip() {
+        for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            let encoded = base64_encode(text.as_bytes());
+            assert_eq!(base64_decode(&encoded).as_deref(), Some(text.as_bytes()));
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_decode("Zm8").as_deref(), Some(&b"fo"[..]));
+        assert_eq!(base64_decode("Zm 9v\nYg==").as_deref(), Some(&b"foob"[..]));
+        assert_eq!(base64_decode("Zm9v!"), None);
+        assert_eq!(base64_decode("Z"), None);
+    }
+
+    #[test]
+    fn base64_from_scripts() {
+        let mut vm = Vm::new();
+        let v = vm
+            .eval(
+                "const a = new Uint8Array([1, 2, 3, 250]); const t = a.toBase64();\
+                 t + ',' + Uint8Array.fromBase64(t).join() + ',' + a.subarray(1, 3).toBase64()",
+            )
+            .expect("script runs");
+        assert_eq!(vm.display(v), "AQID+g==,1,2,3,250,AgM=");
+        assert!(vm.eval("Uint8Array.fromBase64('***')").is_err());
+        assert!(vm.eval("new Int8Array(2).toBase64()").is_err());
+    }
 }
