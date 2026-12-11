@@ -71,6 +71,8 @@ struct LoopCtx {
     is_switch: bool,
     /// How many `finally` blocks were active when the loop began.
     finally_depth: usize,
+    /// The same for `continue`, which stays inside a loop that closes its iterator.
+    continue_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
 }
@@ -617,6 +619,7 @@ impl Compiler {
             Op::JumpIfNullish(r, _) => Op::JumpIfNullish(r, target),
             Op::JumpIfNotUndefined(r, _) => Op::JumpIfNotUndefined(r, target),
             Op::IterNext(r, _) => Op::IterNext(r, target),
+            Op::JumpUnlessReturning(_) => Op::JumpUnlessReturning(target),
             other => other,
         };
     }
@@ -1045,7 +1048,8 @@ impl Compiler {
     /// `finally` block in between.
     fn jump_out(&mut self, action: JumpAction) {
         let limit = match action {
-            JumpAction::Break(i) | JumpAction::Continue(i) => self.f().loops[i].finally_depth,
+            JumpAction::Break(i) => self.f().loops[i].finally_depth,
+            JumpAction::Continue(i) => self.f().loops[i].continue_depth,
             _ => 0,
         };
         let depth = self.f().finallys.len();
@@ -1095,6 +1099,11 @@ impl Compiler {
         result
     }
 
+    /// Binds the parts of a caught exception held in `reg` to a catch parameter pattern.
+    fn pending_catch_pattern(&mut self, pattern: &Pattern, reg: Reg) -> CResult<()> {
+        self.bind_pattern(pattern, reg, Some(VarKind::Let))
+    }
+
     fn try_statement(
         &mut self,
         block: &[Stmt],
@@ -1133,7 +1142,12 @@ impl Compiler {
                     self.declare(name, reg, false, true)?;
                     reg
                 }
-                Some(_) => return unsupported(),
+                Some(pattern) => {
+                    let reg = self.alloc()?;
+                    // The handler stores the exception in `reg` before the pattern runs.
+                    self.pending_catch_pattern(pattern, reg)?;
+                    reg
+                }
                 None => NO_REG,
             };
             let result = self.stmt_list(body);
@@ -1204,12 +1218,14 @@ impl Compiler {
             is_loop,
             is_switch: false,
             finally_depth,
+            continue_depth: finally_depth,
             breaks: Vec::new(),
             continues: Vec::new(),
         });
     }
 
-    /// A `for of` or `for in` loop.
+    /// A `for of` or `for in` loop. A `for of` loop closes its iterator when it
+    /// is left early, through a `finally` context of its own.
     fn for_each(&mut self, head: &ForHead, right: &Expr, body: &Stmt, keys: bool) -> CResult<()> {
         self.begin_loop(true);
         let it = self.alloc()?;
@@ -1220,8 +1236,20 @@ impl Compiler {
             self.emit(Op::ForInKeys(it, it));
         }
         self.emit(Op::IterStart(it));
+        let (kind_reg, value_reg) = (self.alloc()?, self.alloc()?);
+        if !keys {
+            self.f().finallys.push(FinallyCtx {
+                kind_reg,
+                value_reg,
+                entries: Vec::new(),
+                actions: Vec::new(),
+            });
+            let depth = self.f().finallys.len();
+            self.f().loops.last_mut().expect("loop").continue_depth = depth;
+        }
         let start = self.here();
         let exit = self.emit(Op::IterNext(it, 0));
+        let try_start = self.here();
         let mark = self.push_scope();
         // A fresh binding for every iteration, so closures capture each one.
         let result = self
@@ -1230,9 +1258,58 @@ impl Compiler {
         self.pop_scope(mark);
         result?;
         self.emit(Op::Jump(start));
+        if !keys {
+            self.close_on_exit(it, kind_reg, value_reg, try_start)?;
+        }
         let end = self.here();
         self.patch(exit, end);
         self.end_loop(start, end);
+        Ok(())
+    }
+
+    /// The code that runs when a `for of` loop is left by an exception, a break,
+    /// a return or a jump to an outer loop: it closes the iterator first.
+    fn close_on_exit(
+        &mut self,
+        it: Reg,
+        kind_reg: Reg,
+        value_reg: Reg,
+        try_start: u32,
+    ) -> CResult<()> {
+        let entry = self.here();
+        self.f().handlers.push(Handler {
+            start: try_start,
+            end: entry,
+            target: entry,
+            reg: value_reg,
+        });
+        self.emit(Op::LoadInt(kind_reg, 1));
+        let ctx = self.f().finallys.pop().expect("finally context");
+        let close_start = self.here();
+        for at in ctx.entries {
+            self.patch(at, close_start);
+        }
+        let one = self.alloc()?;
+        let cmp = self.alloc()?;
+        self.emit(Op::LoadInt(one, 1));
+        self.emit(Op::Binary(BinOp::StrictEq, cmp, kind_reg, one));
+        let skip = self.emit(Op::JumpIfFalse(cmp, 0));
+        self.emit(Op::IterClose(it, true));
+        self.emit(Op::Throw(value_reg));
+        self.patch_here(skip);
+        self.emit(Op::IterClose(it, false));
+        for (code, action) in ctx.actions {
+            let c = self.alloc()?;
+            self.emit(Op::LoadInt(c, code));
+            self.emit(Op::Binary(BinOp::StrictEq, cmp, kind_reg, c));
+            let skip = self.emit(Op::JumpIfFalse(cmp, 0));
+            let action = match action {
+                JumpAction::Return(_) => JumpAction::Return(value_reg),
+                other => other,
+            };
+            self.jump_out(action);
+            self.patch_here(skip);
+        }
         Ok(())
     }
 
@@ -1314,6 +1391,9 @@ impl Compiler {
                     if let Some(e) = element {
                         self.bind_pattern(e, it + 2, kind)?;
                     }
+                }
+                if rest.is_none() {
+                    self.emit(Op::IterClose(it, false));
                 }
                 if let Some(rest) = rest {
                     let array = self.alloc()?;
@@ -1808,13 +1888,17 @@ impl Compiler {
                         }
                     }
                     self.emit(Op::IterStart(it));
+                    // The register `io` carries the sent value in and the done flag out.
+                    let io = self.alloc()?;
+                    self.emit(Op::LoadUndefined(io));
                     let start = self.here();
-                    let exit = self.emit(Op::IterNext(it, 0));
-                    let scratch = self.alloc()?;
-                    self.emit(Op::Yield(it + 2, scratch));
+                    self.emit(Op::IterSend(it, io));
+                    let exit = self.emit(Op::JumpIfTrue(io, 0));
+                    self.emit(Op::Yield(it + 2, io));
+                    self.after_yield(io, Some(it))?;
                     self.emit(Op::Jump(start));
                     self.patch_here(exit);
-                    self.emit(Op::LoadUndefined(dst));
+                    self.emit(Op::Move(dst, it + 2));
                 } else {
                     let v = self.alloc()?;
                     match value {
@@ -1824,6 +1908,7 @@ impl Compiler {
                         }
                     }
                     self.emit(Op::Yield(v, dst));
+                    self.after_yield(dst, None)?;
                 }
             }
             Expr::Template(strings, exprs) => {
@@ -2192,6 +2277,19 @@ impl Compiler {
             self.emit(Op::GetProp(first, func, k));
             self.emit(Op::Call(dst, first, 2));
         }
+        Ok(())
+    }
+
+    /// After a generator's `yield`: when the generator was resumed by `return`,
+    /// close the delegate iterator if there is one and return the value, which
+    /// runs the `finally` blocks around the yield.
+    fn after_yield(&mut self, value: Reg, delegate: Option<Reg>) -> CResult<()> {
+        let skip = self.emit(Op::JumpUnlessReturning(0));
+        if let Some(it) = delegate {
+            self.emit(Op::IterClose(it, false));
+        }
+        self.jump_out(JumpAction::Return(value));
+        self.patch_here(skip);
         Ok(())
     }
 

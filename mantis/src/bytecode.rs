@@ -83,7 +83,16 @@ pub enum Op {
     ForInKeys(Reg, Reg),
     /// Starts iterating the value in `it`. An iteration uses three registers:
     /// the source in `it`, the position in `it + 1` and the current item in `it + 2`.
+    /// Placed after a generator's `yield`: jumps unless the generator was resumed
+    /// by `return`, in which case the code that follows returns the sent value.
+    JumpUnlessReturning(u32),
+    /// `IterSend(it, io)` for `yield*`: passes the value in `io` to the iterator's `next`,
+    /// loads the item (or the final value) into `it + 2` and stores whether it is done in `io`.
+    IterSend(Reg, Reg),
     IterStart(Reg),
+    /// `IterClose(it, quiet)`: calls the iterator's `return` method when the loop leaves
+    /// early. A quiet close ignores any error, as after a throw.
+    IterClose(Reg, bool),
     /// `IterNext(it, target)`: loads the next item into `it + 2`, or jumps to
     /// `target` when the source is exhausted.
     IterNext(Reg, u32),

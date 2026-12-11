@@ -217,6 +217,8 @@ pub struct Vm {
     fuel: u64,
     /// Set when a generator frame suspended instead of returning.
     yielded: bool,
+    /// Set when a generator is resumed by `return`, read by `JumpUnlessReturning`.
+    returning: bool,
     /// The native function being called, for natives that carry data.
     callee: Value,
     /// State of `Math.random`.
@@ -313,6 +315,7 @@ impl Vm {
             cur_pc: 0,
             fuel: u64::MAX,
             yielded: false,
+            returning: false,
             callee: Value::UNDEFINED,
             rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
@@ -704,8 +707,61 @@ impl Vm {
                             reg!(r + 1) = n;
                         }
                     }
-                    None => pc = target as usize,
+                    None => {
+                        // An exhausted iterator needs no closing.
+                        if reg!(r + 1).as_object().is_some() {
+                            reg!(r + 1) = Value::UNDEFINED;
+                        }
+                        pc = target as usize;
+                    }
                 },
+                Op::IterSend(r, io) => {
+                    let (src, state, sent) = (reg!(r), reg!(r + 1), reg!(io));
+                    if state.as_object().is_none() {
+                        match self.iter_advance(src, state)? {
+                            Some((item, next)) => {
+                                reg!(r + 2) = item;
+                                if let Some(n) = next {
+                                    reg!(r + 1) = n;
+                                }
+                                reg!(io) = Value::FALSE;
+                            }
+                            None => {
+                                reg!(r + 2) = Value::UNDEFINED;
+                                reg!(io) = Value::TRUE;
+                            }
+                        }
+                    } else {
+                        let result = self.call_value(state, src, &[sent])?;
+                        if result.as_object().is_none() {
+                            return Err(RuntimeError::Type("iterator result is not an object"));
+                        }
+                        let done = self.get_value(result, Key::Name(self.realm.done))?;
+                        let done = self.to_boolean(done);
+                        reg!(r + 2) = self.get_value(result, Key::Name(self.realm.value))?;
+                        reg!(io) = Value::bool(done);
+                        if done {
+                            reg!(r + 1) = Value::UNDEFINED;
+                        }
+                    }
+                }
+                Op::JumpUnlessReturning(t) => {
+                    if core::mem::take(&mut self.returning) {
+                        // Falls through to the code that returns the value.
+                    } else {
+                        pc = t as usize;
+                    }
+                }
+                Op::IterClose(r, quiet) => {
+                    if reg!(r + 1).as_object().is_some() {
+                        let it = reg!(r);
+                        reg!(r + 1) = Value::UNDEFINED;
+                        let closed = self.close_iterator(it);
+                        if !quiet {
+                            closed?;
+                        }
+                    }
+                }
                 Op::IterStep(r) => match self.iter_advance(reg!(r), reg!(r + 1))? {
                     Some((item, next)) => {
                         reg!(r + 2) = item;
@@ -713,7 +769,12 @@ impl Vm {
                             reg!(r + 1) = n;
                         }
                     }
-                    None => reg!(r + 2) = Value::UNDEFINED,
+                    None => {
+                        reg!(r + 2) = Value::UNDEFINED;
+                        if reg!(r + 1).as_object().is_some() {
+                            reg!(r + 1) = Value::UNDEFINED;
+                        }
+                    }
                 },
                 Op::GeneratorStart(r) => {
                     let h = closure.ok_or(RuntimeError::Internal("closure"))?;
@@ -1942,7 +2003,7 @@ impl Vm {
             (GeneratorState::Done, Resume::Next) => return Ok((Value::UNDEFINED, true)),
             (GeneratorState::Done, Resume::Return) => return Ok((arg, true)),
             (GeneratorState::Done, Resume::Throw) => return Err(RuntimeError::Thrown(arg)),
-            (GeneratorState::SuspendedStart | GeneratorState::SuspendedYield, Resume::Return) => {
+            (GeneratorState::SuspendedStart, Resume::Return) => {
                 data.state = GeneratorState::Done;
                 data.regs = Vec::new();
                 return Ok((arg, true));
@@ -1957,9 +2018,12 @@ impl Vm {
         if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
             return Err(RuntimeError::StackOverflow);
         }
-        if state == GeneratorState::SuspendedYield && mode == Resume::Next {
+        if state == GeneratorState::SuspendedYield && mode != Resume::Throw {
+            // The value lands where the yield expression's result goes. After a
+            // return the code that follows the yield returns it.
             let dst = data.resume_dst as usize;
             data.regs[dst] = arg;
+            self.returning = mode == Resume::Return;
         }
         data.state = GeneratorState::Running;
         let regs = core::mem::take(&mut data.regs);
@@ -1988,6 +2052,7 @@ impl Vm {
         self.native_depth -= 1;
         self.cur_pc = saved_pc;
         self.stack.truncate(base);
+        self.returning = false;
         let yielded = core::mem::take(&mut self.yielded);
         match result {
             Ok(v) => {
@@ -2040,6 +2105,22 @@ impl Vm {
         }
         let next = self.get_value(it, Key::Name(self.realm.next))?;
         Ok((it, next))
+    }
+
+    /// Calls the `return` method of an iterator that a loop leaves early.
+    fn close_iterator(&mut self, it: Value) -> RResult<()> {
+        let name = self.heap.intern("return");
+        let method = self.get_value(it, Key::Name(name))?;
+        if method.is_undefined() || method.is_null() {
+            return Ok(());
+        }
+        let result = self.call_value(method, it, &[])?;
+        if result.as_object().is_none() {
+            return Err(RuntimeError::Type(
+                "iterator return result is not an object",
+            ));
+        }
+        Ok(())
     }
 
     /// Advances an iteration started by `IterStart`. For arrays and strings the
@@ -5025,6 +5106,87 @@ mod tests {
         assert_eq!(
             run("function f(a, b) {} f.name + f.length + (class K {}).name"),
             "f2K"
+        );
+    }
+
+    #[test]
+    fn iterators_are_closed_on_early_exit() {
+        let setup = "let log = []; function mk(n) { let i = 0; return { [Symbol.iterator]() { return this; }, next() { return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { log.push('closed'); return {}; } }; } ";
+        let run_log = |body: &str| run(&format!("{setup}{body} log.join()"));
+        // Break, return, throw and an outer continue close the iterator.
+        assert_eq!(
+            run_log("for (let x of mk(5)) { if (x == 1) break; }"),
+            "closed"
+        );
+        assert_eq!(
+            run_log("function f() { for (let x of mk(5)) { return x; } } f();"),
+            "closed"
+        );
+        assert_eq!(
+            run_log("try { for (let x of mk(5)) { throw 1; } } catch (e) {}"),
+            "closed"
+        );
+        assert_eq!(
+            run_log("outer: for (let a of [1, 2]) { for (let x of mk(5)) { continue outer; } }"),
+            "closed,closed"
+        );
+        // Normal completion and continue do not close.
+        assert_eq!(
+            run_log("for (let x of mk(3)) { if (x == 1) continue; }"),
+            ""
+        );
+        // An error from return replaces a break but not a throw.
+        assert_eq!(
+            run("let it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { throw 'late'; } }; let r; try { for (let x of it) { break; } } catch (e) { r = e; } try { for (let x of it) { throw 'first'; } } catch (e) { r += e; } r"),
+            "latefirst"
+        );
+        // Destructuring closes an iterator it did not exhaust.
+        assert_eq!(run_log("let [a, b] = mk(5);"), "closed");
+        assert_eq!(run_log("let [a, ...rest] = mk(3);"), "");
+        assert_eq!(run_log("let [a, b, c, d] = mk(2);"), "");
+        // Generators run their finally blocks when closed by a loop.
+        assert_eq!(
+            run("let log = []; function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } for (let x of g()) { break; } log.join()"),
+            "fin"
+        );
+    }
+
+    #[test]
+    fn generator_return_and_delegation() {
+        assert_eq!(
+            run("let log = []; function* g() { try { yield 1; yield 2; } finally { log.push('f'); } } let i = g(); i.next(); let r = i.return(9); log.join() + JSON.stringify(r) + JSON.stringify(i.next())"),
+            "f{\"value\":9,\"done\":true}{\"done\":true}"
+        );
+        // A finally block can override the return value.
+        assert_eq!(
+            run("function* g() { try { yield 1; } finally { return 7; } } let i = g(); i.next(); i.return(5).value"),
+            "7"
+        );
+        // Returning from an outer generator closes the inner one first.
+        assert_eq!(
+            run("let log = []; function* a() { try { yield 1; } finally { log.push('a'); } } function* b() { try { yield* a(); } finally { log.push('b'); } } let i = b(); i.next(); i.return(0); log.join()"),
+            "a,b"
+        );
+        // Sent values reach the inner generator and its return value is the result.
+        assert_eq!(
+            run("function* a() { let s = yield 1; return s + '!'; } function* b() { let r = yield* a(); yield r; } let i = b(); i.next(); i.next('x').value"),
+            "x!"
+        );
+        assert_eq!(
+            run("function* o2() { yield 9; return 'R'; } function* o() { yield* [1, 2]; yield* 'ab'; let r = yield* o2(); yield r; } [...o()].join()"),
+            "1,2,a,b,9,R"
+        );
+    }
+
+    #[test]
+    fn catch_parameter_patterns() {
+        assert_eq!(
+            run("let r; try { throw { a: 1, b: [2, 3] }; } catch ({ a, b: [x, y] }) { r = a + x + y; } r"),
+            "6"
+        );
+        assert_eq!(
+            run("let r; try { throw [5, 6]; } catch ([p, q = 1]) { r = p + q; } r"),
+            "11"
         );
     }
 

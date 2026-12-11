@@ -32,9 +32,11 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Switch statements and untagged template literals (tagged templates still missing)
 - [x] Destructuring (declarations, assignments, parameters, nested, defaults, rest) and for-in and for-of over arrays and strings
 - [x] Symbols (Symbol(), Symbol.iterator), the iterator protocol for for-of, spread and destructuring, and the arguments object
-- [ ] Closing iterators on early exit (return method), Symbol.for, well known symbols besides iterator, destructuring in catch clauses, releasing pinned constants of finished chunks
+- [x] Closing iterators on early exit (for of and array destructuring), destructuring in catch clauses
+- [ ] Still open here: well known symbols besides iterator, releasing pinned constants of finished chunks, closing an iterator when a destructuring default throws
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
-- [ ] Generator gaps: return does not run finally blocks, yield* ignores sent values and the inner return value
+- [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
+- [ ] Generator details left: throw is not forwarded to the inner iterator of yield*
 - [x] Promises (constructor, then, catch, finally, resolve, reject, all, allSettled, race), queueMicrotask, async functions and await. The host runs the job queue with run_jobs
 - [ ] Promise gaps: Promise.any, unhandled rejection reporting to the host, async generators, for await, top level await, subclassing Promise
 - [x] Standard library: Math, Number, Boolean, String, Array, Object statics, JSON, Map, Set, WeakMap, WeakSet, Date, RegExp
