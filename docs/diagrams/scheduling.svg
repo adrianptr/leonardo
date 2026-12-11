@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 520" role="img" aria-label="Four lanes, one per core, over time. Core 0 runs the kernel JavaScript and the scheduler, then every core runs one process turn in parallel. The timer of each core interrupts the processes at the end of the slice."><style>
+:root {
+    --bg: #f7f8fa;
+    --panel: #ffffff;
+    --fg: #1f2933;
+    --muted: #5b6673;
+    --line: #9aa5b1;
+    --accent: #2f6fdb;
+    --accent-fill: #e3edfc;
+    --soft-fill: #eef0f3;
+  }
+@media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d;
+      --panel: #1c2128;
+      --fg: #e6e9ee;
+      --muted: #9aa5b1;
+      --line: #5b6673;
+      --accent: #6c9cf0;
+      --accent-fill: #1d2c47;
+      --soft-fill: #232a33;
+    }
+  }
+.box { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .box-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .zone { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .line { stroke: var(--line); stroke-width: 1.5; fill: none; }
+  .line-accent { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+  .title { font-size: 14px; font-weight: 600; fill: var(--fg); }
+  .text { font-size: 12px; fill: var(--muted); }
+  .label { font-size: 11px; fill: var(--muted); }
+  .accent-text { font-size: 12px; fill: var(--accent); }
+  .box-soft { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .tick { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 4; }
+  .slot { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .slot-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .slot-text { font-size: 11px; font-weight: 600; fill: var(--fg); }
+  .arrow-head { fill: var(--line); }
+  .arrow-head-accent { fill: var(--accent); }
+</style>
+      <defs>
+        <marker id="h4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head"/>
+        </marker>
+        <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head-accent"/>
+        </marker>
+      </defs>
+      <text class="label" x="136" y="40">time</text>
+      <line class="line" x1="168" y1="36" x2="688" y2="36" marker-end="url(#h4)"/>
+      <text class="title" x="16" y="86">Core 0</text>
+      <text class="label" x="16" y="102">boot</text>
+      <line class="line" x1="88" y1="112" x2="704" y2="112"/>
+      <text class="title" x="16" y="150">Core 1</text>
+      <line class="line" x1="88" y1="176" x2="704" y2="176"/>
+      <text class="title" x="16" y="214">Core 2</text>
+      <line class="line" x1="88" y1="240" x2="704" y2="240"/>
+      <text class="title" x="16" y="278">Core 3</text>
+      <line class="line" x1="88" y1="304" x2="704" y2="304"/>
+      <rect class="slot-accent" x="96" y="64" width="80" height="40" rx="4"/>
+      <text class="slot-text" x="136" y="88" text-anchor="middle">scheduler</text>
+      <rect class="slot" x="184" y="64" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="216" y="88" text-anchor="middle">A</text>
+      <rect class="slot" x="184" y="128" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="216" y="152" text-anchor="middle">B</text>
+      <rect class="slot" x="184" y="192" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="216" y="216" text-anchor="middle">C</text>
+      <rect class="slot" x="184" y="256" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="216" y="280" text-anchor="middle">D</text>
+      <rect class="slot" x="256" y="64" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="288" y="88" text-anchor="middle">E</text>
+      <rect class="slot" x="256" y="128" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="288" y="152" text-anchor="middle">F</text>
+      <rect class="slot-accent" x="328" y="64" width="80" height="40" rx="4"/>
+      <text class="slot-text" x="368" y="88" text-anchor="middle">events</text>
+      <rect class="slot-accent" x="416" y="64" width="80" height="40" rx="4"/>
+      <text class="slot-text" x="456" y="88" text-anchor="middle">scheduler</text>
+      <rect class="slot" x="504" y="64" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="536" y="88" text-anchor="middle">A</text>
+      <rect class="slot" x="504" y="128" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="536" y="152" text-anchor="middle">B</text>
+      <rect class="slot" x="504" y="192" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="536" y="216" text-anchor="middle">C</text>
+      <rect class="slot" x="504" y="256" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="536" y="280" text-anchor="middle">D</text>
+      <rect class="slot" x="576" y="64" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="608" y="88" text-anchor="middle">E</text>
+      <rect class="slot" x="576" y="128" width="64" height="40" rx="4"/>
+      <text class="slot-text" x="608" y="152" text-anchor="middle">F</text>
+      <line class="tick" x1="248" y1="56" x2="248" y2="312"/>
+      <line class="tick" x1="320" y1="56" x2="320" y2="312"/>
+      <line class="tick" x1="568" y1="56" x2="568" y2="312"/>
+      <line class="tick" x1="640" y1="56" x2="640" y2="312"/>
+      <text class="label" x="248" y="332" text-anchor="middle">timer</text>
+      <text class="label" x="320" y="332" text-anchor="middle">timer</text>
+      <text class="label" x="568" y="332" text-anchor="middle">timer</text>
+      <text class="label" x="640" y="332" text-anchor="middle">timer</text>
+      <text class="label" x="96" y="352">one scheduler round every 5 ms</text>
+      <rect class="box" x="16" y="368" width="224" height="140" rx="8"/>
+      <text class="title" x="32" y="392">A process is a thread</text>
+      <text class="text" x="32" y="416">A user stack and a kernel stack,</text>
+      <text class="text" x="32" y="436">each with a guard page,</text>
+      <text class="text" x="32" y="456">and its own page tables.</text>
+      <text class="text" x="32" y="476">An error in ring 3</text>
+      <text class="text" x="32" y="496">stops only that process.</text>
+      <rect class="box" x="248" y="368" width="224" height="140" rx="8"/>
+      <text class="title" x="264" y="392">The scheduler is JavaScript</text>
+      <text class="text" x="264" y="416">Every 5 ms it lists the ready ones,</text>
+      <text class="text" x="264" y="436">sorts them by priority and by</text>
+      <text class="text" x="264" y="456">who ran least, and splits them into</text>
+      <text class="text" x="264" y="476">groups as big as the core count.</text>
+      <text class="text" x="264" y="496">Each group runs together.</text>
+      <rect class="box" x="480" y="368" width="224" height="140" rx="8"/>
+      <text class="title" x="496" y="392">Native code is the mechanism</text>
+      <text class="text" x="496" y="416">The timer of each core stops the</text>
+      <text class="text" x="496" y="436">thread at the end of its</text>
+      <text class="text" x="496" y="456">4 ms slice, even inside a native</text>
+      <text class="text" x="496" y="476">function. One recursive lock</text>
+      <text class="text" x="496" y="496">guards the shared tables.</text>
+    </svg>

@@ -55,3 +55,31 @@ Decisions so far:
 | tools | Build and run scripts |
 | docs | Documentation |
 | assets | Logo and other static resources |
+
+## Diagrams
+
+The files are in [diagrams](diagrams). They follow the light and dark theme of the viewer.
+
+### From power on to processes
+
+The firmware loads one efi file that holds the boot code, the native kernel, Mantis and the JavaScript sources of the kernel. The kernel stays in memory after the firmware is gone and hosts Mantis, which runs `main.js` and later starts the processes.
+
+![Boot chain](diagrams/boot.svg)
+
+### Kernel layers
+
+Every layer of ring 0 talks only to the one below it. Processes in ring 3 reach the native kernel with system calls and messages and never see the kernel JavaScript.
+
+![Kernel layers](diagrams/layers.svg)
+
+### How a driver works
+
+A driver is a JavaScript class that extends a common interface and touches the hardware only through `Kernel.device`, which checks every access against the regions registered for that device. The driver waits for the disk by polling today.
+
+![A file read through the drivers](diagrams/drivers.svg)
+
+### Threads, cores and the scheduler
+
+Every process is a kernel thread. The scheduler is JavaScript and runs on the boot core. It groups the ready processes as wide as the core count and the timer of each core ends the slice.
+
+![Threads, cores and the scheduler](diagrams/scheduling.svg)

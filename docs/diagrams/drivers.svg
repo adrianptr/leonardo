@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 504" role="img" aria-label="The path of a file read, from the process to the file service, the volume, the block device, the virtio driver and the disk. The classes involved are on the right."><style>
+:root {
+    --bg: #f7f8fa;
+    --panel: #ffffff;
+    --fg: #1f2933;
+    --muted: #5b6673;
+    --line: #9aa5b1;
+    --accent: #2f6fdb;
+    --accent-fill: #e3edfc;
+    --soft-fill: #eef0f3;
+  }
+@media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d;
+      --panel: #1c2128;
+      --fg: #e6e9ee;
+      --muted: #9aa5b1;
+      --line: #5b6673;
+      --accent: #6c9cf0;
+      --accent-fill: #1d2c47;
+      --soft-fill: #232a33;
+    }
+  }
+.box { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .box-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .zone { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .line { stroke: var(--line); stroke-width: 1.5; fill: none; }
+  .line-accent { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+  .title { font-size: 14px; font-weight: 600; fill: var(--fg); }
+  .text { font-size: 12px; fill: var(--muted); }
+  .label { font-size: 11px; fill: var(--muted); }
+  .accent-text { font-size: 12px; fill: var(--accent); }
+  .box-soft { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .tick { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 4; }
+  .slot { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .slot-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .slot-text { font-size: 11px; font-weight: 600; fill: var(--fg); }
+  .arrow-head { fill: var(--line); }
+  .arrow-head-accent { fill: var(--accent); }
+</style>
+      <defs>
+        <marker id="h3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head"/>
+        </marker>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head-accent"/>
+        </marker>
+      </defs>
+<rect class="box" x="32" y="24" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="46">Process</text>
+      <text class="text" x="48" y="66">fs.readFile on a file of the data volume</text>
+<rect class="box-accent" x="32" y="104" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="126">File service in the kernel</text>
+      <text class="text" x="48" y="146">Checks the grants, then calls vfs.readFile</text>
+<rect class="box-accent" x="32" y="184" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="206">File system volume</text>
+      <text class="text" x="48" y="226">Fat, ExFat, Ext or Ntfs find the clusters of the file</text>
+<rect class="box-accent" x="32" y="264" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="286">Block device</text>
+      <text class="text" x="48" y="306">Partition adds the offset of the partition</text>
+<rect class="box-accent" x="32" y="344" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="366">Virtio driver in JavaScript</text>
+      <text class="text" x="48" y="386">Prepares the request, 8 sectors at a time</text>
+<rect class="box" x="32" y="424" width="400" height="56" rx="8"/>
+      <text class="title" x="48" y="446">Kernel.device and the disk</text>
+      <text class="text" x="48" y="466">MMIO and DMA only on registered regions</text>
+      <line class="line" x1="232" y1="80" x2="232" y2="102" marker-end="url(#h3)"/>
+      <text class="label" x="244" y="95">message to the kernel</text>
+      <line class="line" x1="232" y1="160" x2="232" y2="182" marker-end="url(#h3)"/>
+      <text class="label" x="244" y="175">vfs.readFile</text>
+      <line class="line" x1="232" y1="240" x2="232" y2="262" marker-end="url(#h3)"/>
+      <text class="label" x="244" y="255">read(settore, numero)</text>
+      <line class="line" x1="232" y1="320" x2="232" y2="342" marker-end="url(#h3)"/>
+      <text class="label" x="244" y="335">readSectors</text>
+      <line class="line" x1="232" y1="400" x2="232" y2="422" marker-end="url(#h3)"/>
+      <text class="label" x="244" y="415">writes the register, then waits</text>
+      <path class="line-accent" d="M432 452 H456 V52 H432" marker-end="url(#a3)"/>
+      <text class="accent-text" x="464" y="276">The result goes back</text>
+      <text class="accent-text" x="464" y="292">the same way</text>
+      <rect class="box-soft" x="488" y="320" width="216" height="104" rx="8"/>
+      <text class="title" x="504" y="344">The wait is polling today</text>
+      <text class="text" x="504" y="368">The driver checks the ring</text>
+      <text class="text" x="504" y="388">of answers in a loop.</text>
+      <text class="text" x="504" y="408">Interrupts come later.</text>
+      <rect class="box" x="488" y="24" width="216" height="232" rx="8"/>
+      <text class="title" x="504" y="48">The classes</text>
+      <text class="accent-text" x="504" y="76">BlockDevice</text>
+      <text class="text" x="504" y="94">VirtioDisk and Partition</text>
+      <text class="accent-text" x="504" y="124">Volume</text>
+      <text class="text" x="504" y="142">Fat, ExFat, Ext, Ntfs</text>
+      <text class="accent-text" x="504" y="172">FileSystemDriver</text>
+      <text class="text" x="504" y="190">Recognizes and mounts a volume</text>
+      <text class="accent-text" x="504" y="220">vfs</text>
+      <text class="text" x="504" y="238">Table of mount points</text>
+    </svg>

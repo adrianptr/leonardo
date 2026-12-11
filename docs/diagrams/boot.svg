@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 504" role="img" aria-label="Boot chain, UEFI firmware, boot code, native kernel, Mantis in the kernel, kernel JavaScript, processes. The second to fourth steps are one efi file."><style>
+:root {
+    --bg: #f7f8fa;
+    --panel: #ffffff;
+    --fg: #1f2933;
+    --muted: #5b6673;
+    --line: #9aa5b1;
+    --accent: #2f6fdb;
+    --accent-fill: #e3edfc;
+    --soft-fill: #eef0f3;
+  }
+@media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d;
+      --panel: #1c2128;
+      --fg: #e6e9ee;
+      --muted: #9aa5b1;
+      --line: #5b6673;
+      --accent: #6c9cf0;
+      --accent-fill: #1d2c47;
+      --soft-fill: #232a33;
+    }
+  }
+.box { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .box-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .zone { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .line { stroke: var(--line); stroke-width: 1.5; fill: none; }
+  .line-accent { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+  .title { font-size: 14px; font-weight: 600; fill: var(--fg); }
+  .text { font-size: 12px; fill: var(--muted); }
+  .label { font-size: 11px; fill: var(--muted); }
+  .accent-text { font-size: 12px; fill: var(--accent); }
+  .box-soft { fill: var(--soft-fill); stroke: var(--line); stroke-width: 1; }
+  .tick { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 4; }
+  .slot { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+  .slot-accent { fill: var(--accent-fill); stroke: var(--accent); stroke-width: 1; }
+  .slot-text { font-size: 11px; font-weight: 600; fill: var(--fg); }
+  .arrow-head { fill: var(--line); }
+  .arrow-head-accent { fill: var(--accent); }
+</style>
+      <defs>
+        <marker id="h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head"/>
+        </marker>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" class="arrow-head-accent"/>
+        </marker>
+      </defs>
+<rect class="box" x="40" y="24" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="46">UEFI firmware</text>
+      <text class="text" x="56" y="66">Loads the efi file from disk and calls efi_main</text>
+<rect class="box" x="40" y="104" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="126">boot/uefi</text>
+      <text class="text" x="56" y="146">Sets up heap, framebuffer and ACPI, then leaves the firmware</text>
+<rect class="box" x="40" y="184" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="206">Native kernel in Rust</text>
+      <text class="text" x="56" y="226">Memory, page tables, APIC, 4 cores, timers, threads</text>
+<rect class="box-accent" x="40" y="264" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="286">Mantis in the kernel</text>
+      <text class="text" x="56" y="306">Virtual machine with the Kernel object, runs main.js</text>
+<rect class="box-accent" x="40" y="344" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="366">Kernel JavaScript</text>
+      <text class="text" x="56" y="386">Drivers, file systems, scheduler and services</text>
+<rect class="box" x="40" y="424" width="360" height="56" rx="8"/>
+      <text class="title" x="56" y="446">Processes</text>
+      <text class="text" x="56" y="466">One Mantis virtual machine each, in ring 3</text>
+      <line class="line" x1="220" y1="80" x2="220" y2="102" marker-end="url(#h1)"/>
+      <text class="label" x="232" y="95">efi_main</text>
+      <line class="line" x1="220" y1="160" x2="220" y2="182" marker-end="url(#h1)"/>
+      <text class="label" x="232" y="175">ExitBootServices</text>
+      <line class="line" x1="220" y1="240" x2="220" y2="262" marker-end="url(#h1)"/>
+      <text class="label" x="232" y="255">start with the modules</text>
+      <line class="line" x1="220" y1="320" x2="220" y2="342" marker-end="url(#h1)"/>
+      <text class="label" x="232" y="335">run_module main.js</text>
+      <line class="line" x1="220" y1="400" x2="220" y2="422" marker-end="url(#h1)"/>
+      <text class="label" x="232" y="415">scheduler.spawn</text>
+      <path class="line-accent" d="M420 108 H432 V316 H420"/>
+      <text class="accent-text" x="448" y="196">One efi file</text>
+      <text class="text" x="448" y="216">Holds the boot code, native kernel,</text>
+      <text class="text" x="448" y="232">Mantis and the JavaScript sources</text>
+      <text class="text" x="448" y="248">embedded in the file.</text>
+    </svg>
