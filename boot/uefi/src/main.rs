@@ -1,8 +1,8 @@
 //! UEFI boot application for Leonardo.
 //!
 //! It asks the firmware for memory, hands it to the kernel allocator, prints
-//! on the firmware console and the serial port, and then starts the kernel,
-//! which runs the boot script written in JavaScript.
+//! on the firmware console, leaves the firmware services and starts the
+//! kernel, which runs the boot script written in JavaScript.
 
 #![no_std]
 #![no_main]
@@ -49,6 +49,21 @@ pub struct BootServices {
     restore_tpl: usize,
     allocate_pages:
         extern "efiapi" fn(kind: u32, memory_type: u32, pages: usize, memory: *mut u64) -> usize,
+    free_pages: usize,
+    get_memory_map: extern "efiapi" fn(
+        size: *mut usize,
+        map: *mut u8,
+        key: *mut usize,
+        descriptor_size: *mut usize,
+        descriptor_version: *mut u32,
+    ) -> usize,
+    // Entries 5 to 25 of the table are not used.
+    unused: [usize; 21],
+    exit_boot_services: extern "efiapi" fn(image: Handle, key: usize) -> usize,
+    // Entries 27 and 28.
+    unused_after_exit: [usize; 2],
+    set_watchdog_timer:
+        extern "efiapi" fn(timeout: usize, code: u64, data_size: usize, data: *const u16) -> usize,
 }
 
 #[repr(C)]
@@ -129,11 +144,45 @@ fn init_heap(services: &BootServices) -> bool {
     false
 }
 
+/// Size of the buffer that receives the memory map, in pages.
+const MAP_PAGES: usize = 32;
+
+/// Ends the firmware services. After this the firmware console is gone and the
+/// kernel owns the machine. Returns false when the firmware refuses.
+fn leave_firmware(image: Handle, services: &BootServices) -> bool {
+    // The firmware would reset the machine after a while if the watchdog stayed on.
+    (services.set_watchdog_timer)(0, 0, 0, core::ptr::null());
+    let mut buffer: u64 = 0;
+    if (services.allocate_pages)(ALLOCATE_ANY_PAGES, LOADER_DATA, MAP_PAGES, &mut buffer) != 0 {
+        return false;
+    }
+    // The map can change between asking for it and leaving, so ask again when
+    // the firmware says the key is stale. Nothing may print in between.
+    for _ in 0..4 {
+        let mut size = MAP_PAGES * PAGE_SIZE;
+        let (mut key, mut descriptor_size, mut version) = (0usize, 0usize, 0u32);
+        let status = (services.get_memory_map)(
+            &mut size,
+            buffer as *mut u8,
+            &mut key,
+            &mut descriptor_size,
+            &mut version,
+        );
+        if status != 0 {
+            return false;
+        }
+        if (services.exit_boot_services)(image, key) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[no_mangle]
 /// # Safety
 ///
 /// Must be called only by the UEFI firmware with a valid system table pointer.
-pub unsafe extern "efiapi" fn efi_main(_image: Handle, table: *mut SystemTable) -> usize {
+pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -> usize {
     // SAFETY: guaranteed by the caller contract above.
     let table = unsafe { &*table };
     CON_OUT.store(table.con_out, Ordering::Relaxed);
@@ -145,9 +194,13 @@ pub unsafe extern "efiapi" fn efi_main(_image: Handle, table: *mut SystemTable) 
         host::print("No memory for the kernel heap\n");
         halt();
     }
-    leonardo_kernel::start(BOOT_SCRIPT);
-    host::print("Leonardo ready\n");
-    halt()
+    host::print("Leaving the firmware services\n");
+    if !leave_firmware(image, services) {
+        host::print("The firmware did not let go\n");
+        halt();
+    }
+    host::clear_console();
+    leonardo_kernel::start(BOOT_SCRIPT)
 }
 
 fn halt() -> ! {

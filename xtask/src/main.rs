@@ -125,6 +125,20 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
         }
     }
     let mut result = Ok(());
+    if ready && !screenshot {
+        // Type two keys through the monitor, the keyboard driver in JavaScript must report them.
+        result = type_keys(&socket, &["l", "e"]);
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if fs::read_to_string(&log).is_ok_and(|text| text.contains("key \"e\"")) {
+                break;
+            }
+        }
+        let typed = fs::read_to_string(&log).is_ok_and(|t| t.contains("key \"l\""));
+        if result.is_ok() && !typed {
+            result = Err("the keyboard driver did not report the typed keys".into());
+        }
+    }
     if ready && screenshot {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         result = take_screenshot(&socket);
@@ -159,6 +173,17 @@ fn clean_serial(text: &str) -> String {
         .filter(|l| !l.starts_with("BdsDxe"))
         .map(|l| format!("{l}\n"))
         .collect()
+}
+
+/// Types keys on the emulated keyboard through the QEMU monitor.
+fn type_keys(socket: &Path, keys: &[&str]) -> Result<(), String> {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    for key in keys {
+        writeln!(stream, "sendkey {key}").map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// Asks QEMU for a screen dump and converts it to a PNG file.

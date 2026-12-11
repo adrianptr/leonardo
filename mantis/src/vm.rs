@@ -29,6 +29,7 @@ mod objects;
 mod regexp;
 mod strings;
 mod symbols;
+mod timers;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -87,7 +88,7 @@ impl From<RuntimeError> for Error {
     }
 }
 
-type RResult<T> = Result<T, RuntimeError>;
+pub type RResult<T> = Result<T, RuntimeError>;
 
 /// Maximum depth of nested calls.
 const MAX_FRAMES: usize = 10_000;
@@ -243,6 +244,10 @@ pub struct Vm {
     output: Option<fn(&str)>,
     /// Milliseconds since the epoch, supplied by the host for `Date`.
     clock: fn() -> f64,
+    /// The time that timers follow, in milliseconds.
+    monotonic: fn() -> f64,
+    timers: Vec<timers::Timer>,
+    next_timer: u32,
     /// Compiled patterns by source and flags, so loops do not compile again.
     regex_cache: BTreeMap<(JsString, String), Rc<crate::regex::Regex>>,
     /// Symbols made by `Symbol.for`.
@@ -357,6 +362,9 @@ impl Vm {
             rejections: Vec::new(),
             output: None,
             clock: || 0.0,
+            monotonic: || 0.0,
+            timers: Vec::new(),
+            next_timer: 0,
             regex_cache: BTreeMap::new(),
             symbol_registry: BTreeMap::new(),
         };
@@ -391,6 +399,7 @@ impl Vm {
     /// Sets the source of the current time, in milliseconds since the epoch.
     pub fn set_clock(&mut self, clock: fn() -> f64) {
         self.clock = clock;
+        self.monotonic = clock;
     }
 
     /// Seeds `Math.random`. The kernel can feed it from a hardware source.
@@ -1517,6 +1526,9 @@ impl Vm {
             roots.extend(self.pinned.iter().copied());
             roots.push(self.callee);
             roots.extend(self.rejections.iter().map(|h| Value::object(*h)));
+            for timer in &self.timers {
+                roots.extend(timer.roots());
+            }
             for job in &self.jobs {
                 match *job {
                     Job::Reaction {
@@ -2656,6 +2668,7 @@ impl Vm {
         regexp::install(self);
         symbols::install(self);
         console::install(self);
+        timers::install(self);
     }
 
     // Conversions
@@ -5714,6 +5727,33 @@ mod tests {
              Map(1) { 1 => 'a' } Set(2) { 1, 2 } Error: bad [class K] [Function (anonymous)]\n\
              { n: 1, self: [Circular] } Symbol(s)\n"
         );
+    }
+
+    #[test]
+    fn timers_run_when_the_host_asks() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn now() -> f64 {
+            NOW.load(Ordering::Relaxed) as f64
+        }
+        let mut vm = Vm::new();
+        vm.set_monotonic(now);
+        vm.eval("globalThis.out = []; setTimeout((a, b) => out.push('t' + a + b), 10, 1, 2); let n = 0; globalThis.iv = setInterval(() => { out.push('i'); if (++n == 3) clearInterval(iv); }, 5); let gone = setTimeout(() => out.push('never'), 7); clearTimeout(gone); setTimeout(() => Promise.resolve().then(() => out.push('micro')), 1);").unwrap();
+        assert_eq!(vm.run_timers().unwrap(), Some(1.0));
+        let mut steps = 0;
+        while let Some(wait) = vm.run_timers().unwrap() {
+            NOW.fetch_add(wait.max(1.0) as u64, Ordering::Relaxed);
+            steps += 1;
+            assert!(steps < 20);
+        }
+        let out = vm.eval("out.join()").unwrap();
+        assert_eq!(vm.display(out), "micro,i,t12,i,i");
+        assert!(!vm.has_timers());
+        // A throwing callback is reported and the machine goes on.
+        vm.eval("setTimeout(() => { throw new Error('late'); }, 1);")
+            .unwrap();
+        NOW.fetch_add(5, Ordering::Relaxed);
+        assert_eq!(vm.run_timers().unwrap(), None);
     }
 
     #[test]

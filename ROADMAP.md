@@ -57,7 +57,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 ## Phase 2 - Kernel core in JavaScript
 
 - [ ] Memory management
-- [ ] Interrupts and timers
+- [x] Interrupts and timers (leave the firmware services, own GDT, TSS and IDT, exception reports, remapped PIC, PIT at 1 kHz, keyboard interrupt, event queue, JavaScript dispatch through Kernel.dispatch, setTimeout and setInterval in Mantis, event loop with idle)
+- [ ] Interrupt details left: APIC and IOAPIC instead of the legacy controller, tickless idle, floating point and SSE state (the UEFI target is soft float, a custom target with SSE2 will speed Mantis up and needs state saving on context switches), ARM interrupt controller
 - [ ] Scheduler and multitasking
 - [ ] Process isolation and system calls
 

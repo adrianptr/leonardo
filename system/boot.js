@@ -1,26 +1,55 @@
 // The Leonardo boot script. It runs inside Mantis as soon as the kernel is up.
 
-class Greeter {
-  #name;
+console.log("Hello from JavaScript");
 
-  constructor(name) {
-    this.#name = name;
+// Hardware events reach the system through Kernel.dispatch(vector, data).
+// Drivers register themselves in this table, keyed by interrupt vector.
+const handlers = new Map();
+Kernel.dispatch = (vector, data) => {
+  const handler = handlers.get(vector);
+  if (handler) {
+    handler(data);
   }
+};
 
-  greet() {
-    return `Hello from ${this.#name}`;
-  }
+function onInterrupt(irq, handler) {
+  handlers.set(0x20 + irq, handler);
+  Kernel.irq.enable(irq);
 }
 
-function fib(n) {
-  return n < 2 ? n : fib(n - 1) + fib(n - 2);
-}
+// A small keyboard driver for the PS/2 controller, scancode set 1.
+const keymap = "\0\x1b1234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+const typed = [];
+onInterrupt(1, (scancode) => {
+  if (scancode & 0x80) {
+    return;
+  }
+  const key = keymap[scancode];
+  if (key && key !== "\0") {
+    typed.push(key);
+    console.log("key", JSON.stringify(key));
+  }
+});
 
-const greeter = new Greeter("JavaScript");
-console.log(greeter.greet());
-console.log("fib(20) is", fib(20));
-console.log("Today is", new Date().toISOString());
-console.log({ name: "Leonardo", parts: ["boot", "mantis", "system"] });
+// Interrupts and the exception table work.
+const before = Kernel.breakpointsHandled();
+Kernel.breakpoint();
+console.log("Breakpoints handled", Kernel.breakpointsHandled() - before);
+
+// Timers follow the hardware tick.
+const started = Kernel.ticks();
+let count = 0;
+const id = setInterval(() => {
+  count++;
+  console.log("Tick", count, "after", Math.round(Kernel.ticks() - started), "ms");
+  if (count === 3) {
+    clearInterval(id);
+    setTimeout(() => {
+      console.log("Timers OK");
+      console.log("Leonardo ready");
+    }, 50);
+  }
+}, 100);
 
 async function main() {
   await null;

@@ -13,6 +13,11 @@ pub fn set_console(console: fn(&str)) {
     CONSOLE.store(console as usize, Ordering::Relaxed);
 }
 
+/// Goes back to the serial port, for when the firmware console is gone.
+pub fn clear_console() {
+    CONSOLE.store(0, Ordering::Relaxed);
+}
+
 /// Prints text on the console, or on the serial port when there is no console.
 pub fn print(text: &str) {
     let console = CONSOLE.load(Ordering::Relaxed);
@@ -36,21 +41,30 @@ impl Write for Serial {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn outb(port: u16, value: u8) {
-    // SAFETY: port output has no memory effects.
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack));
+use crate::cpu::{inb, outb};
+
+/// Sets COM1 to 115200 baud, 8 data bits, no parity, one stop bit, with the FIFO on.
+pub fn serial_init() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        outb(0x3F9, 0x00);
+        outb(0x3FB, 0x80);
+        outb(0x3F8, 0x01);
+        outb(0x3F9, 0x00);
+        outb(0x3FB, 0x03);
+        outb(0x3FA, 0xC7);
+        outb(0x3FC, 0x0B);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn inb(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: port input has no memory effects.
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack));
+fn serial_byte(byte: u8) {
+    // Wait for room in the transmitter, but not forever when no port is there.
+    let mut spins = 0;
+    while inb(0x3FD) & 0x20 == 0 && spins < 100_000 {
+        spins += 1;
     }
-    value
+    outb(0x3F8, byte);
 }
 
 /// Writes text to COM1, turning each line feed into a carriage return and a line feed.
@@ -58,9 +72,9 @@ pub fn serial_print(text: &str) {
     #[cfg(target_arch = "x86_64")]
     for byte in text.bytes() {
         if byte == b'\n' {
-            outb(0x3F8, b'\r');
+            serial_byte(b'\r');
         }
-        outb(0x3F8, byte);
+        serial_byte(byte);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = text;
