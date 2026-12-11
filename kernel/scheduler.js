@@ -106,6 +106,9 @@ Kernel.process.send(overflow, "go");
 // Tries an instruction that only the kernel may run, ring 3 stops it.
 const intruder = Scheduler.spawn("intruder", "process.onmessage = () => process.breakIn();");
 Kernel.process.send(intruder, "go");
+// Tries to read memory of the kernel, which ring 3 cannot see.
+const snoop = Scheduler.spawn("snoop", "process.onmessage = () => process.peekKernel();");
+Kernel.process.send(snoop, "go");
 Scheduler.spawn("native", `
   try { /(a+)+$/.test("a".repeat(17) + "b"); } catch (e) { console.log("native call gave up"); }
   console.log("native call done");
@@ -119,6 +122,17 @@ Scheduler.spawn("heartbeat", `
   }, 10);
 `);
 Scheduler.spawn("sleeper", `setTimeout(() => console.log("sleeper woke up"), 60);`);
+
+// Processes that come and go must give all their memory back to the machine.
+// The first round warms up tables that the kernel keeps, only the later ones count.
+let before = 0;
+for (let i = 0; i < 11; i++) {
+  if (i === 1) before = Kernel.memory.stats().freePages;
+  const temp = Scheduler.spawn("temp", "const data = []; for (let i = 0; i < 2000; i++) data.push('x' + i); process.onmessage = () => {};");
+  Kernel.process.kill(temp);
+}
+const after = Kernel.memory.stats().freePages;
+console.log("Memory returned", after === before ? "all" : "not all, " + (before - after) + " pages missing");
 
 const wait = setInterval(() => {
   const live = Kernel.process.list().filter((p) => p.state === "ready" || p.state === "waiting");

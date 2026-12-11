@@ -28,9 +28,79 @@ pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod thread;
 
+/// The allocator of the whole image. Kernel code uses the kernel heap. Code
+/// that runs in ring 3 uses the heap of its own process, which lives in the
+/// private memory of the process and grows with a system call.
+#[cfg(not(test))]
+struct Allocator {
+    kernel: heap::Heap,
+}
+
 #[cfg(not(test))]
 #[global_allocator]
-static ALLOCATOR: heap::Heap = heap::Heap::new();
+static ALLOCATOR: Allocator = Allocator {
+    kernel: heap::Heap::new(),
+};
+
+#[cfg(not(test))]
+impl Allocator {
+    fn in_ring3() -> bool {
+        let cs: u16;
+        // SAFETY: reading the code segment has no side effects.
+        unsafe {
+            core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags))
+        };
+        cs & 3 == 3
+    }
+
+    /// The heap of the process that is running, in its own memory.
+    fn process_heap() -> &'static heap::Heap {
+        // SAFETY: the kernel maps a zeroed page for it at this address before
+        // the process starts, and all zeros is a heap with no memory yet.
+        let heap = unsafe { &*(paging::HEAP_BASE as *const heap::Heap) };
+        heap.ensure_grow(grow_process_heap);
+        heap
+    }
+}
+
+// SAFETY: both heaps follow the GlobalAlloc contract, and a block is given
+// back to the heap that its address says it came from.
+#[cfg(not(test))]
+unsafe impl core::alloc::GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        // SAFETY: forwarded from the caller contract.
+        unsafe {
+            if Self::in_ring3() {
+                Self::process_heap().alloc(layout)
+            } else {
+                self.kernel.alloc(layout)
+            }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        // SAFETY: forwarded from the caller contract.
+        unsafe {
+            if ptr as usize >= paging::PRIVATE_BASE {
+                Self::process_heap().dealloc(ptr, layout)
+            } else {
+                self.kernel.dealloc(ptr, layout)
+            }
+        }
+    }
+}
+
+/// Smallest chunk a process heap asks for, 256 KiB.
+#[cfg(not(test))]
+const PROCESS_GROW_BYTES: usize = 256 * 1024;
+
+/// Asks the kernel for more memory for the heap of the running process.
+#[cfg(not(test))]
+fn grow_process_heap(size: usize) -> Option<(usize, usize)> {
+    let bytes = size.max(PROCESS_GROW_BYTES).div_ceil(memory::PAGE_SIZE) * memory::PAGE_SIZE;
+    let base = syscall::call(syscall::GROW, bytes as u64, 0, 0) as usize;
+    (base != 0).then_some((base, bytes))
+}
 
 /// Hands the allocator its memory. Must be called once, before anything allocates.
 ///
@@ -40,8 +110,8 @@ static ALLOCATOR: heap::Heap = heap::Heap::new();
 #[cfg(not(test))]
 pub unsafe fn init_heap(base: *mut u8, size: usize) {
     // SAFETY: forwarded from the caller contract.
-    unsafe { ALLOCATOR.init(base, size) };
-    ALLOCATOR.set_grow(grow_heap);
+    unsafe { ALLOCATOR.kernel.init(base, size) };
+    ALLOCATOR.kernel.set_grow(grow_heap);
 }
 
 /// Smallest chunk the heap takes from the page allocator, 4 MiB.
@@ -59,7 +129,7 @@ fn grow_heap(size: usize) -> Option<(usize, usize)> {
 /// Bytes the kernel heap manages and bytes of it that were never handed out.
 #[cfg(not(test))]
 pub fn heap_usage() -> (usize, usize) {
-    (ALLOCATOR.capacity(), ALLOCATOR.free_bytes())
+    (ALLOCATOR.kernel.capacity(), ALLOCATOR.kernel.free_bytes())
 }
 
 /// The host tests use the system allocator, so there is nothing to report.

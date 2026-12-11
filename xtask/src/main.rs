@@ -181,6 +181,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("intruder crashed, the process caused an exception") {
         return Err("a privileged instruction in a process was not contained".into());
     }
+    if !log.contains("Memory returned all") {
+        return Err("memory of ended processes was not given back".into());
+    }
+    if !log.contains("snoop crashed, the process caused an exception") {
+        return Err("a process could read memory of the kernel".into());
+    }
     let done = log
         .find("native call done")
         .ok_or("the long native call never finished")?;

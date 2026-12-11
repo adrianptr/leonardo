@@ -27,6 +27,8 @@ const PAGE: usize = crate::memory::PAGE_SIZE;
 /// Pages of the kernel stack that serves a thread while it is in the kernel,
 /// 64 KiB.
 const KERNEL_STACK_PAGES: usize = 16;
+/// Where the user stack starts in the memory of a process, after a guard page.
+const STACK_BASE: usize = crate::paging::PRIVATE_BASE + PAGE;
 /// What the stack is filled with, to see how deep a thread went.
 const PAINT: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 /// The vector of the software interrupt that switches threads.
@@ -63,10 +65,14 @@ pub struct Thread {
     saved: AtomicPtr<Context>,
     /// While above zero the thread is not switched away from.
     preempt: AtomicU32,
-    /// The lowest address of the user stack. Below it lies a guard page.
+    /// Where the user stack is in physical memory, for measuring its use.
     stack: usize,
-    /// The top of the kernel stack. Under the user stack lies a second guard.
+    /// The first byte of the block of the kernel stack, a guard page.
+    kernel_guard: usize,
+    /// The top of the kernel stack.
     kernel_top: usize,
+    /// The memory of the process, which this thread runs in.
+    space: Option<crate::paging::AddressSpace>,
 }
 
 // SAFETY: the kernel runs on one core, and the fields are atomics.
@@ -76,7 +82,9 @@ static KERNEL: Thread = Thread {
     saved: AtomicPtr::new(core::ptr::null_mut()),
     preempt: AtomicU32::new(0),
     stack: 0,
+    kernel_guard: 0,
     kernel_top: 0,
+    space: None,
 };
 
 /// The thread that runs, null for the kernel thread.
@@ -145,17 +153,24 @@ fn switch() {
 impl Thread {
     /// Makes a thread that starts in `entry` with `arg` as its argument. The
     /// function must never return, it parks when it has nothing to do.
-    pub fn new(entry: extern "sysv64" fn(usize) -> !, arg: usize) -> Option<Box<Thread>> {
-        // From the lowest address, a guard page, the user stack, a second
-        // guard page and the kernel stack. The guards are unmapped so that
-        // running off the end of a stack faults instead of damaging memory.
-        let pages = 1 + STACK_PAGES + 1 + KERNEL_STACK_PAGES;
-        let guard = crate::memory::alloc_pages(pages)?;
-        let base = guard + PAGE;
-        let kernel_guard = base + STACK_BYTES;
+    pub fn new(
+        entry: extern "sysv64" fn(usize) -> !,
+        arg: usize,
+        memory_limit: usize,
+    ) -> Option<Box<Thread>> {
+        // The kernel stack has a guard page under it, unmapped so that running
+        // off the end faults instead of damaging memory.
+        let kernel_guard = crate::memory::alloc_pages(1 + KERNEL_STACK_PAGES)?;
         let kernel_top = kernel_guard + PAGE + KERNEL_STACK_PAGES * PAGE;
-        crate::paging::unmap_page(guard);
         crate::paging::unmap_page(kernel_guard);
+        // The user stack lives in the memory of the process, with a page left
+        // unmapped under it as the guard.
+        let mut space = crate::paging::AddressSpace::new()?;
+        let base = space.allocate(STACK_BASE, STACK_PAGES)?;
+        space.set_stack(STACK_BASE, STACK_BYTES);
+        let state = space.start_heap(memory_limit)?;
+        // SAFETY: the page is ours, the number of the process goes after the state.
+        unsafe { ((state + 2048) as *mut u64).write(arg as u64) };
         // SAFETY: the pages are ours and the size is the stack size.
         unsafe {
             let words = base as *mut u64;
@@ -165,7 +180,7 @@ impl Thread {
         }
         // The thread starts as if it had been called, so the stack pointer is
         // 8 bytes below a multiple of 16.
-        let sp = base + STACK_BYTES - 16 + 8;
+        let sp = STACK_BASE + STACK_BYTES - 16 + 8;
         let context = (kernel_top - 16 - core::mem::size_of::<Context>()) & !15;
         let initial = Context {
             r15: 0,
@@ -195,8 +210,20 @@ impl Thread {
             saved: AtomicPtr::new(context as *mut Context),
             preempt: AtomicU32::new(0),
             stack: base,
+            kernel_guard,
             kernel_top,
+            space: Some(space),
         }))
+    }
+
+    /// True when the range lies in memory that this thread's process owns.
+    pub fn owns(&self, address: usize, bytes: usize) -> bool {
+        self.space.as_ref().is_some_and(|s| s.owns(address, bytes))
+    }
+
+    /// Adds memory to the heap of the process, see `AddressSpace::grow_heap`.
+    pub fn grow_heap(&mut self, bytes: usize) -> Option<usize> {
+        self.space.as_mut()?.grow_heap(bytes)
     }
 
     /// Bytes of the stack that the thread has used so far.
@@ -215,10 +242,9 @@ impl Thread {
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        if self.stack != 0 {
-            crate::paging::remap_page(self.stack - PAGE);
-            crate::paging::remap_page(self.stack + STACK_BYTES);
-            crate::memory::free_pages(self.stack - PAGE, 1 + STACK_PAGES + 1 + KERNEL_STACK_PAGES);
+        if self.kernel_guard != 0 {
+            crate::paging::remap_page(self.kernel_guard);
+            crate::memory::free_pages(self.kernel_guard, 1 + KERNEL_STACK_PAGES);
         }
     }
 }
@@ -237,13 +263,6 @@ pub fn run(thread: &Thread, ms: u64) -> Exit {
         r if r == Exit::Faulted as u8 => Exit::Faulted,
         _ => Exit::Preempted,
     }
-}
-
-/// Gives the processor back to the kernel thread until the next `run`.
-/// Called by a process thread when its turn is done.
-pub fn park() {
-    REASON.store(Exit::Parked as u8, Ordering::Relaxed);
-    switch();
 }
 
 /// True when the code that calls this runs in a process thread.
@@ -372,6 +391,7 @@ fn save(thread: &Thread, context: *mut Context) {
 /// Makes the kernel thread the one that runs.
 fn to_kernel() -> *mut Context {
     CURRENT.store(core::ptr::null_mut(), Ordering::Relaxed);
+    crate::paging::activate(crate::paging::kernel_root());
     KERNEL.saved.load(Ordering::Relaxed)
 }
 
@@ -409,6 +429,9 @@ extern "sysv64" fn leonardo_switch_tick(context: *mut Context) -> *mut Context {
         // SAFETY: `run` got the pointer from a live thread.
         unsafe {
             cpu::set_kernel_stack((*next).kernel_top as u64);
+            if let Some(space) = &(*next).space {
+                crate::paging::activate(space.root());
+            }
             (*next).saved.load(Ordering::Relaxed)
         }
     } else {
@@ -441,8 +464,8 @@ extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext, vector: u64) 
     let fault = unsafe { &*context };
     let thread = current();
     if !is_kernel() && vector == 14 {
-        let user = thread.stack.wrapping_sub(PAGE) as u64;
-        let kernel = (thread.stack + STACK_BYTES) as u64;
+        let user = crate::paging::PRIVATE_BASE as u64;
+        let kernel = thread.kernel_guard as u64;
         let on = |start: u64| address >= start && address < start + PAGE as u64;
         if on(user) || on(kernel) {
             REASON.store(Exit::Overflowed as u8, Ordering::Relaxed);
@@ -479,6 +502,16 @@ extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext, vector: u64) 
 extern "sysv64" fn leonardo_syscall_tick(context: *mut Context) -> *mut Context {
     // SAFETY: the entry code just pushed the context.
     let c = unsafe { &mut *context };
+    if c.rax == crate::syscall::PARK {
+        // The turn is done, the thread waits here until it is called again.
+        c.rax = 0;
+        save(current(), context);
+        REASON.store(Exit::Parked as u8, Ordering::Relaxed);
+        return to_kernel();
+    }
+    // A call is never cut in half. Whoever ends the process finds the kernel
+    // structures complete, with nothing taken and not yet recorded.
+    let _guard = crate::preempt::Guard::new();
     c.rax = crate::syscall::dispatch(c.rax, c.rdi, c.rsi, c.rdx);
     context
 }

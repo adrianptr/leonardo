@@ -21,23 +21,37 @@ pub const PRINT: u64 = 1;
 /// length of the text. Returns 0, or 1 when there is no such process, 2 when
 /// it ended and 3 when its mailbox is full.
 pub const SEND: u64 = 2;
-/// The number of messages waiting for the process in the first argument.
+/// The number of messages waiting for the process.
 pub const MAIL_COUNT: u64 = 3;
-/// Takes the oldest message of the process in the first argument. Returns a
-/// boxed pair of the sender and the text, or 0 when there is none.
-pub const MAIL_TAKE: u64 = 4;
-/// Asks for the end of the process in the first argument.
-pub const EXIT: u64 = 5;
-/// Hands in what a turn found out. Arguments are the process and a boxed
-/// result.
-pub const REPORT: u64 = 6;
-/// Returns the machine of the process in the first argument, which its thread
-/// runs, or 0 when it is gone.
-pub const BEGIN: u64 = 7;
-/// Takes the script that the next turn runs, as a boxed option of text.
-pub const SOURCE: u64 = 8;
+/// Describes the oldest message, with the sender in the high half and the
+/// length of the text in the low half, or all ones when there is none.
+pub const MAIL_PEEK: u64 = 4;
+/// Takes the oldest message. Arguments are the address and the length of a
+/// buffer for the text, which must be as long as `MAIL_PEEK` said.
+pub const MAIL_TAKE: u64 = 5;
+/// With 0 asks for the end of the process, with 1 returns whether it was
+/// asked for and clears the request.
+pub const EXIT: u64 = 6;
+/// Hands in what a turn found out. The argument is the address of a `Wire`.
+pub const REPORT: u64 = 7;
+/// Describes the script of the next turn, by its length plus one, 0 for none.
+pub const SOURCE_LENGTH: u64 = 8;
+/// Takes the script. Arguments are the address and the length of a buffer.
+pub const SOURCE_TAKE: u64 = 9;
 /// The wall clock in milliseconds, as the bits of a float.
-pub const CLOCK: u64 = 9;
+pub const CLOCK: u64 = 10;
+/// The time since the kernel started in milliseconds, as the bits of a float.
+pub const MONOTONIC: u64 = 11;
+/// Gives the process more heap. The argument is the number of bytes, a
+/// multiple of the page size. Returns where the new memory starts, or 0.
+pub const GROW: u64 = 12;
+/// Writes the memory limit and the name of the process to a buffer. The
+/// argument is the address of an `Info`.
+pub const INFO: u64 = 13;
+
+/// Gives the processor back to the kernel until the process is called for its
+/// next turn. Handled by the thread code, as it switches threads.
+pub const PARK: u64 = 14;
 
 /// Makes a system call.
 #[inline]

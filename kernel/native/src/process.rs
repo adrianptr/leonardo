@@ -136,6 +136,9 @@ struct Slot {
     cpu_limit_us: Option<u64>,
     heap_bytes: usize,
     name: String,
+    /// The heap limit the spawner asked for.
+    #[cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
+    memory: usize,
 }
 
 struct Table {
@@ -191,6 +194,21 @@ fn print_prefixed(text: &str) {
     }
 }
 
+/// Makes the machine of a process. On the real machine this runs in ring 3,
+/// inside the memory of the process, so the machine never exists anywhere else.
+fn create(pid: u32, name: &str, memory: usize) -> Box<Process> {
+    let mut vm = Box::new(Vm::new());
+    vm.set_output(ask::say);
+    vm.set_clock(ask::clock);
+    vm.set_monotonic(ask::monotonic);
+    vm.seed_random(ask::entropy());
+    vm.set_memory_limit(Some(memory));
+    vm.set_preemptible(true);
+    vm.set_script_name(name);
+    install_process_object(&mut vm, pid, name);
+    Box::new(Process { vm })
+}
+
 // What process code asks of the kernel. On the machine itself a process runs
 // in ring 3 and every one of these is a system call. Where there are no
 // threads (the host tests) they call the kernel directly.
@@ -198,8 +216,8 @@ fn print_prefixed(text: &str) {
 #[cfg(all(target_arch = "x86_64", not(test)))]
 mod ask {
     use crate::syscall::{self, call};
-    use alloc::boxed::Box;
     use alloc::string::String;
+    use alloc::vec;
 
     pub fn say(text: &str) {
         call(syscall::PRINT, text.as_ptr() as u64, text.len() as u64, 0);
@@ -207,6 +225,20 @@ mod ask {
 
     pub fn clock() -> f64 {
         f64::from_bits(call(syscall::CLOCK, 0, 0, 0))
+    }
+
+    pub fn monotonic() -> f64 {
+        f64::from_bits(call(syscall::MONOTONIC, 0, 0, 0))
+    }
+
+    pub fn entropy() -> u64 {
+        crate::host::entropy()
+    }
+
+    /// The number of this process, which the kernel left in its memory.
+    pub fn current() -> u32 {
+        // SAFETY: the kernel wrote the number to this page before the process started.
+        unsafe { (crate::paging::PID_ADDRESS as *const u64).read_volatile() as u32 }
     }
 
     pub fn post(to: u32, text: &str) -> Result<(), &'static str> {
@@ -223,22 +255,47 @@ mod ask {
         }
     }
 
-    pub fn request_exit(pid: u32) {
-        call(syscall::EXIT, u64::from(pid), 0, 0);
+    pub fn request_exit(_pid: u32) {
+        call(syscall::EXIT, 0, 0, 0);
     }
 
-    pub fn take_exit(pid: u32) -> bool {
-        call(syscall::EXIT, u64::from(pid), 1, 0) != 0
+    pub fn take_exit(_pid: u32) -> bool {
+        call(syscall::EXIT, 1, 0, 0) != 0
     }
 
-    pub fn mail_count(pid: u32) -> usize {
-        call(syscall::MAIL_COUNT, u64::from(pid), 0, 0) as usize
+    pub fn mail_count(_pid: u32) -> usize {
+        call(syscall::MAIL_COUNT, 0, 0, 0) as usize
     }
 
-    pub fn mail_take(pid: u32) -> Option<(u32, String)> {
-        let pointer = call(syscall::MAIL_TAKE, u64::from(pid), 0, 0) as *mut (u32, String);
-        // SAFETY: the kernel boxed the pair and gave up its ownership.
-        (!pointer.is_null()).then(|| *unsafe { Box::from_raw(pointer) })
+    pub fn mail_take(_pid: u32) -> Option<(u32, String)> {
+        let peek = call(syscall::MAIL_PEEK, 0, 0, 0);
+        if peek == u64::MAX {
+            return None;
+        }
+        let (from, length) = ((peek >> 32) as u32, (peek & 0xFFFF_FFFF) as usize);
+        let mut buffer = vec![0u8; length];
+        call(
+            syscall::MAIL_TAKE,
+            buffer.as_mut_ptr() as u64,
+            length as u64,
+            0,
+        );
+        Some((from, String::from_utf8_lossy(&buffer).into_owned()))
+    }
+
+    pub fn take_source(_pid: u32) -> Option<String> {
+        let length = call(syscall::SOURCE_LENGTH, 0, 0, 0);
+        if length == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; length as usize - 1];
+        call(
+            syscall::SOURCE_TAKE,
+            buffer.as_mut_ptr() as u64,
+            buffer.len() as u64,
+            0,
+        );
+        Some(String::from_utf8_lossy(&buffer).into_owned())
     }
 }
 
@@ -252,6 +309,18 @@ mod ask {
 
     pub fn clock() -> f64 {
         table().environment.map_or(0.0, |e| (e.clock)())
+    }
+
+    pub fn monotonic() -> f64 {
+        now()
+    }
+
+    pub fn entropy() -> u64 {
+        table().environment.map_or(0, |e| (e.entropy)())
+    }
+
+    pub fn current() -> u32 {
+        super::current()
     }
 
     pub fn post(to: u32, text: &str) -> Result<(), &'static str> {
@@ -288,20 +357,12 @@ pub fn spawn(
     start_ms: u64,
     cpu_limit_ms: Option<u64>,
 ) -> Result<u32, String> {
-    let environment = table().environment.ok_or("processes are not set up")?;
-    let mut vm = Box::new(Vm::new());
-    vm.set_output(ask::say);
-    vm.set_clock(ask::clock);
-    vm.set_monotonic(environment.monotonic);
-    vm.seed_random((environment.entropy)());
-    vm.set_memory_limit(Some(memory));
-    vm.set_preemptible(true);
-    vm.set_script_name(name);
+    table().environment.ok_or("processes are not set up")?;
     let pid = table().slots.len() as u32 + 1;
-    install_process_object(&mut vm, pid, name);
-    let thread = make_thread(pid)?;
+    let thread = make_thread(pid, memory)?;
+    let process = first_process(pid, name, memory);
     table().slots.push(Slot {
-        process: Some(Box::new(Process { vm })),
+        process,
         thread,
         source: None,
         result: None,
@@ -314,6 +375,7 @@ pub fn spawn(
         cpu_limit_us: cpu_limit_ms.map(|ms| ms.saturating_mul(1000)),
         heap_bytes: 0,
         name: name.to_string(),
+        memory,
     });
     let report = turn(pid, start_ms, Some(source));
     match report.state {
@@ -337,7 +399,7 @@ fn install_process_object(vm: &mut Vm, pid: u32, name: &str) {
         Ok(Value::UNDEFINED)
     });
     vm.host_function(process, "exit", |_, _, _| {
-        ask::request_exit(current());
+        ask::request_exit(ask::current());
         Err(RuntimeError::Terminated)
     });
     vm.host_function(process, "breakIn", |_, _, _| {
@@ -347,6 +409,11 @@ fn install_process_object(vm: &mut Vm, pid: u32, name: &str) {
             core::arch::asm!("cli");
         }
         Ok(Value::UNDEFINED)
+    });
+    vm.host_function(process, "peekKernel", |_, _, _| {
+        // SAFETY: none, this is meant to fault when ring 3 reads kernel data.
+        let byte = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(TABLE) as *const u8) };
+        Ok(Value::number(f64::from(byte)))
     });
     vm.host_function(process, "overflowStack", |_, _, _| {
         #[cfg(all(target_arch = "x86_64", not(test)))]
@@ -474,67 +541,151 @@ fn apply(pid: u32, executed: Executed, used_us: u64, put_back: Option<Box<Proces
 // Where there are threads
 
 #[cfg(all(target_arch = "x86_64", not(test)))]
-fn make_thread(pid: u32) -> Result<Option<Box<Thread>>, String> {
-    Thread::new(process_thread, pid as usize)
+fn make_thread(pid: u32, memory: usize) -> Result<Option<Box<Thread>>, String> {
+    // Besides the objects of the script, the heap holds the compiled code and
+    // the bookkeeping of the allocator, so the limit leaves room for them.
+    let heap_limit = memory.saturating_mul(2).saturating_add(8 * 1024 * 1024);
+    Thread::new(process_thread, pid as usize, heap_limit)
         .map(Some)
         .ok_or_else(|| "there is no memory for another thread".to_string())
 }
 
-/// The body of every process thread, which runs in ring 3. Runs a turn, tells
-/// the kernel what it found out, parks, and does it again when the kernel
-/// thread calls for it.
+/// The machine of a process is made by its own thread.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn first_process(_pid: u32, _name: &str, _memory: usize) -> Option<Box<Process>> {
+    None
+}
+
+/// What a process tells the kernel at the end of a turn, as plain numbers so
+/// the kernel can copy it out of the memory of the process.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+#[repr(C)]
+pub(crate) struct Wire {
+    state: u64,
+    paused: u64,
+    has_wake: u64,
+    wake: f64,
+    heap_bytes: u64,
+    error: u64,
+    error_length: u64,
+}
+
+/// What the kernel tells a new process about itself.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+#[repr(C)]
+pub(crate) struct Start {
+    memory: u64,
+    name_length: u64,
+    name: [u8; 64],
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+const STATES: [State; 5] = [
+    State::Ready,
+    State::Waiting,
+    State::Idle,
+    State::Exited,
+    State::Crashed,
+];
+
+/// The body of every process thread, which runs in ring 3. It makes the
+/// machine of the process, then runs a turn, tells the kernel what it found
+/// out, parks, and does it again when the kernel thread calls for it.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 extern "sysv64" fn process_thread(pid: usize) -> ! {
     use crate::syscall::{self, call};
     let pid = pid as u32;
+    let mut start = Start {
+        memory: 0,
+        name_length: 0,
+        name: [0; 64],
+    };
+    call(syscall::INFO, &mut start as *mut Start as u64, 0, 0);
+    let name = String::from_utf8_lossy(&start.name[..start.name_length as usize]).into_owned();
+    let mut process = create(pid, &name, start.memory as usize);
     loop {
-        let process = call(syscall::BEGIN, u64::from(pid), 0, 0) as *mut Process;
-        let source = call(syscall::SOURCE, u64::from(pid), 0, 0) as *mut Option<String>;
-        // SAFETY: the kernel boxed the option and gave up its ownership.
-        let source = *unsafe { Box::from_raw(source) };
-        // SAFETY: the process stays in its slot while its thread exists, and
-        // only this thread uses it.
-        let executed = execute(unsafe { &mut *process }, pid, source.as_deref());
-        let executed = Box::into_raw(Box::new(executed));
-        call(syscall::REPORT, u64::from(pid), executed as u64, 0);
-        crate::thread::park();
+        let source = ask::take_source(pid);
+        let executed = execute(&mut process, pid, source.as_deref());
+        let error = executed.error.unwrap_or_default();
+        let wire = Wire {
+            state: STATES
+                .iter()
+                .position(|s| *s == executed.state)
+                .unwrap_or(4) as u64,
+            paused: u64::from(executed.paused),
+            has_wake: u64::from(executed.wake_in.is_some()),
+            wake: executed.wake_in.unwrap_or(0.0),
+            heap_bytes: executed.heap_bytes as u64,
+            error: error.as_ptr() as u64,
+            error_length: error.len() as u64,
+        };
+        call(syscall::REPORT, &wire as *const Wire as u64, 0, 0);
+        call(syscall::PARK, 0, 0, 0);
     }
 }
 
-/// The kernel side of the system calls that processes make.
+/// The text of a range in the memory of the running process, if it owns it.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn user_bytes(address: u64, length: u64) -> Option<&'static mut [u8]> {
+    let (address, length) = (address as usize, length as usize);
+    let thread = slot(table().current)?.thread.as_ref()?;
+    if !thread.owns(address, length) {
+        return None;
+    }
+    // SAFETY: the range is mapped in the tables that are active now, and the
+    // process that owns it cannot run while the kernel serves its call.
+    Some(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) })
+}
+
+/// The kernel side of the system calls that processes make. Every call works
+/// on the process that made it, so a process cannot touch another one.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     use crate::syscall as n;
-    let pid = a as u32;
+    let pid = table().current;
     match number {
-        n::PRINT => {
-            // SAFETY: the caller passes a text of its own, in memory it shares with us.
-            let bytes = unsafe { core::slice::from_raw_parts(a as *const u8, b as usize) };
-            print_prefixed(&String::from_utf8_lossy(bytes));
-            0
-        }
-        n::SEND => {
-            // SAFETY: as above.
-            let bytes = unsafe { core::slice::from_raw_parts(b as *const u8, c as usize) };
-            match send(current(), pid, String::from_utf8_lossy(bytes).into_owned()) {
+        n::PRINT => match user_bytes(a, b) {
+            Some(bytes) => {
+                print_prefixed(&String::from_utf8_lossy(bytes));
+                0
+            }
+            None => u64::MAX,
+        },
+        n::SEND => match user_bytes(b, c) {
+            Some(bytes) => match send(pid, a as u32, String::from_utf8_lossy(bytes).into_owned()) {
                 Ok(()) => 0,
                 Err("no such process") => 1,
                 Err("the process has ended") => 2,
                 Err(_) => 3,
-            }
-        }
+            },
+            None => u64::MAX,
+        },
         n::MAIL_COUNT => {
             let _guard = Guard::new();
             slot(pid).map_or(0, |s| s.mail.len() as u64)
         }
-        n::MAIL_TAKE => match next_mail(pid) {
-            Some(mail) => Box::into_raw(Box::new(mail)) as u64,
-            None => 0,
-        },
+        n::MAIL_PEEK => {
+            let _guard = Guard::new();
+            match slot(pid).and_then(|s| s.mail.front()) {
+                Some((from, text)) => u64::from(*from) << 32 | text.len() as u64,
+                None => u64::MAX,
+            }
+        }
+        n::MAIL_TAKE => {
+            let Some(buffer) = user_bytes(a, b) else {
+                return u64::MAX;
+            };
+            let Some((_, text)) = next_mail(pid) else {
+                return u64::MAX;
+            };
+            let count = text.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&text.as_bytes()[..count]);
+            0
+        }
         n::EXIT => {
             let _guard = Guard::new();
             match slot(pid) {
-                Some(s) if b == 1 => u64::from(core::mem::take(&mut s.exit_requested)),
+                Some(s) if a == 1 => u64::from(core::mem::take(&mut s.exit_requested)),
                 Some(s) => {
                     s.exit_requested = true;
                     0
@@ -543,27 +694,81 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
             }
         }
         n::REPORT => {
-            // SAFETY: the process boxed the result and gave up its ownership.
-            let executed = *unsafe { Box::from_raw(b as *mut Executed) };
+            let Some(bytes) = user_bytes(a, core::mem::size_of::<Wire>() as u64) else {
+                return u64::MAX;
+            };
+            // SAFETY: the range is as long as a `Wire` and the process wrote one.
+            let wire = unsafe { (bytes.as_ptr() as *const Wire).read_unaligned() };
+            let error = if wire.error_length == 0 {
+                None
+            } else {
+                user_bytes(wire.error, wire.error_length)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+            };
+            let executed = Executed {
+                state: STATES
+                    .get(wire.state as usize)
+                    .copied()
+                    .unwrap_or(State::Crashed),
+                error,
+                wake_in: (wire.has_wake != 0).then_some(wire.wake),
+                heap_bytes: wire.heap_bytes as usize,
+                paused: wire.paused != 0,
+            };
             let _guard = Guard::new();
             if let Some(s) = slot(pid) {
                 s.result = Some(executed);
             }
             0
         }
-        n::BEGIN => {
+        n::SOURCE_LENGTH => {
             let _guard = Guard::new();
-            match slot(pid).and_then(|s| s.process.as_mut()) {
-                Some(p) => &mut **p as *mut Process as u64,
-                None => 0,
-            }
+            slot(pid)
+                .and_then(|s| s.source.as_ref())
+                .map_or(0, |t| t.len() as u64 + 1)
         }
-        n::SOURCE => {
+        n::SOURCE_TAKE => {
+            let Some(buffer) = user_bytes(a, b) else {
+                return u64::MAX;
+            };
             let _guard = Guard::new();
-            let source = slot(pid).and_then(|s| s.source.take());
-            Box::into_raw(Box::new(source)) as u64
+            let Some(text) = slot(pid).and_then(|s| s.source.take()) else {
+                return u64::MAX;
+            };
+            let count = text.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&text.as_bytes()[..count]);
+            0
         }
         n::CLOCK => table().environment.map_or(0.0, |e| (e.clock)()).to_bits(),
+        n::MONOTONIC => now().to_bits(),
+        n::GROW => {
+            let Some(thread) = slot(pid).and_then(|s| s.thread.as_mut()) else {
+                return 0;
+            };
+            thread
+                .grow_heap(a as usize)
+                .map_or(0, |address| address as u64)
+        }
+        n::INFO => {
+            let Some(bytes) = user_bytes(a, core::mem::size_of::<Start>() as u64) else {
+                return u64::MAX;
+            };
+            let Some(s) = slot(pid) else {
+                return u64::MAX;
+            };
+            let mut start = Start {
+                memory: s.memory as u64,
+                name_length: 0,
+                name: [0; 64],
+            };
+            let name = s.name.as_bytes();
+            let count = name.len().min(start.name.len());
+            start.name[..count].copy_from_slice(&name[..count]);
+            start.name_length = count as u64;
+            // SAFETY: the range is as long as a `Start`.
+            unsafe { (bytes.as_mut_ptr() as *mut Start).write_unaligned(start) };
+            0
+        }
         _ => u64::MAX,
     }
 }
@@ -634,8 +839,13 @@ pub fn stack_used(_pid: u32) -> Option<usize> {
 // Where there are none
 
 #[cfg(not(all(target_arch = "x86_64", not(test))))]
-fn make_thread(_pid: u32) -> Result<Option<Box<Thread>>, String> {
+fn make_thread(_pid: u32, _memory: usize) -> Result<Option<Box<Thread>>, String> {
     Ok(None)
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn first_process(pid: u32, name: &str, memory: usize) -> Option<Box<Process>> {
+    Some(create(pid, name, memory))
 }
 
 #[cfg(not(all(target_arch = "x86_64", not(test))))]

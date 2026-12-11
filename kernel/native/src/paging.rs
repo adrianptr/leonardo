@@ -7,9 +7,9 @@
 //!
 //! - Nothing is executable except the code of the kernel image.
 //! - The code and the read only data of the image cannot be written.
-//! - Every page is also open to ring 3 for now. Processes run in ring 3 but
-//!   still share these tables, so the user bit is set everywhere. The next
-//!   step is a table per process that leaves the kernel out.
+//! - Ring 3 can reach only the code and read only data of the image, which
+//!   hold the engine that processes run, and the memory of its own process.
+//!   Every process has its own tables that share these for the kernel part.
 //! - The first page is unmapped, so a null pointer faults.
 //! - Single pages can be unmapped, which is how guard pages under the stacks
 //!   of the process threads work.
@@ -108,7 +108,7 @@ unsafe fn map_range(start: usize, bytes: usize) -> bool {
                 return false;
             };
             if slot.read() & PRESENT == 0 {
-                slot.write(address as u64 | PRESENT | WRITE | USER | HUGE | NO_EXECUTE);
+                slot.write(address as u64 | PRESENT | WRITE | HUGE | NO_EXECUTE);
             }
         }
         address += HUGE_SIZE;
@@ -133,7 +133,7 @@ unsafe fn page_entry(address: usize) -> Option<*mut u64> {
         if value & HUGE != 0 {
             let table = new_table()?;
             let base = value & ADDRESS & !((HUGE_SIZE as u64) - 1);
-            let flags = value & (WRITE | NO_EXECUTE | USER) | PRESENT;
+            let flags = (value & (WRITE | NO_EXECUTE)) | PRESENT;
             for i in 0..ENTRIES {
                 entry(table, i).write((base + (i * PAGE_SIZE) as u64) | flags);
             }
@@ -151,7 +151,7 @@ fn flush(address: usize) {
 
 /// How a page of the image may be used.
 fn image_flags(write: bool, execute: bool) -> u64 {
-    PRESENT | USER | if write { WRITE } else { 0 } | if execute { 0 } else { NO_EXECUTE }
+    PRESENT | if write { WRITE } else { USER } | if execute { 0 } else { NO_EXECUTE }
 }
 
 /// Reads the sections of the loaded image and sets the rules of its pages.
@@ -218,7 +218,11 @@ unsafe fn protect_image() -> bool {
                 };
                 let mut value = slot.read() | PRESENT;
                 if write {
+                    // Data of the kernel is closed to ring 3, code and
+                    // read only data stay open because processes run the
+                    // engine that lives in the image.
                     value |= WRITE;
+                    value &= !USER;
                 }
                 if execute {
                     value &= !NO_EXECUTE;
@@ -332,8 +336,178 @@ pub fn remap_page(address: usize) {
     // SAFETY: as in `unmap_page`.
     unsafe {
         if let Some(slot) = page_entry(address) {
-            slot.write(address as u64 | PRESENT | WRITE | USER | NO_EXECUTE);
+            slot.write(address as u64 | PRESENT | WRITE | NO_EXECUTE);
         }
     }
     flush(address);
+}
+
+// Address spaces of processes
+
+/// The first byte of the part of the address space that belongs to one
+/// process. It is the last slot of the lower half, far above any memory or
+/// device the kernel maps, so every table can share the kernel below it.
+pub const PRIVATE_BASE: usize = 255 << 39;
+
+/// Where the heap of a process starts. The first page holds the state of the
+/// allocator and the number of the process, the memory comes after it.
+pub const HEAP_BASE: usize = PRIVATE_BASE + (1 << 30);
+/// Where in the first heap page the number of the process is kept.
+pub const PID_ADDRESS: usize = HEAP_BASE + 2048;
+
+/// Switches to another set of page tables.
+pub fn activate(root: usize) {
+    // SAFETY: the callers pass the root of tables that map the kernel, the
+    // code that runs now included.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+}
+
+/// The tables the kernel itself runs on, 0 before `init_uefi`.
+pub fn kernel_root() -> usize {
+    ROOT.load(Ordering::Relaxed)
+}
+
+/// The part of memory that belongs to one process, and the tables that map
+/// it. Everything the kernel maps is shared with it by pointing at the same
+/// lower level tables, what the process owns lives from `PRIVATE_BASE` up and
+/// goes back to the machine when the value is dropped.
+pub struct AddressSpace {
+    root: usize,
+    tables: alloc::vec::Vec<usize>,
+    /// Blocks of memory the process owns, as physical address and pages.
+    blocks: alloc::vec::Vec<(usize, usize)>,
+    /// Pages the heap has after its first one.
+    heap_pages: usize,
+    /// The most pages the heap may have.
+    heap_limit: usize,
+    /// Where the stack of the process is.
+    stack: (usize, usize),
+}
+
+impl AddressSpace {
+    /// Makes tables that map the kernel and nothing else yet.
+    pub fn new() -> Option<AddressSpace> {
+        let kernel = kernel_root();
+        if kernel == 0 {
+            return None;
+        }
+        let root = new_table()?;
+        // SAFETY: both are live tables of 512 entries and the slot is below the private one.
+        unsafe {
+            for i in 0..(PRIVATE_BASE >> 39) {
+                entry(root, i).write(entry(kernel, i).read());
+            }
+        }
+        Some(AddressSpace {
+            root,
+            tables: alloc::vec![root],
+            blocks: alloc::vec::Vec::new(),
+            heap_pages: 0,
+            heap_limit: 0,
+            stack: (0, 0),
+        })
+    }
+
+    /// The root of the tables, what goes into cr3.
+    pub fn root(&self) -> usize {
+        self.root
+    }
+
+    /// Takes `pages` zeroed pages from the machine, maps them readable and
+    /// writable but not executable at `address`, and returns where they are
+    /// in physical memory.
+    pub fn allocate(&mut self, address: usize, pages: usize) -> Option<usize> {
+        let physical = memory::alloc_pages(pages)?;
+        // SAFETY: the pages are ours.
+        unsafe { core::ptr::write_bytes(physical as *mut u8, 0, pages * PAGE_SIZE) };
+        self.blocks.push((physical, pages));
+        for i in 0..pages {
+            if !self.map_page(address + i * PAGE_SIZE, physical + i * PAGE_SIZE) {
+                return None;
+            }
+        }
+        Some(physical)
+    }
+
+    fn map_page(&mut self, address: usize, physical: usize) -> bool {
+        debug_assert!(address >= PRIVATE_BASE);
+        let mut table = self.root;
+        for shift in [39, 30, 21] {
+            // SAFETY: the table is one of ours and the index is masked to 9 bits.
+            let slot = unsafe { entry(table, (address >> shift) & 511) };
+            // SAFETY: as above.
+            let value = unsafe { slot.read() };
+            if value & PRESENT == 0 {
+                let Some(next) = new_table() else {
+                    return false;
+                };
+                self.tables.push(next);
+                // SAFETY: the slot is an entry of a live table.
+                unsafe { slot.write(next as u64 | PRESENT | WRITE | USER) };
+                table = next;
+            } else {
+                table = (value & ADDRESS) as usize;
+            }
+        }
+        // SAFETY: the last level table is one of ours.
+        unsafe {
+            entry(table, (address >> 12) & 511)
+                .write(physical as u64 | PRESENT | WRITE | USER | NO_EXECUTE);
+        }
+        true
+    }
+
+    /// Sets up the heap, with the page for the allocator state, and the most
+    /// bytes it may grow to. Returns where the state page is in physical
+    /// memory.
+    pub fn start_heap(&mut self, limit_bytes: usize) -> Option<usize> {
+        self.heap_limit = limit_bytes / PAGE_SIZE;
+        self.allocate(HEAP_BASE, 1)
+    }
+
+    /// Adds `bytes` to the end of the heap and returns where they begin, or
+    /// None when the limit is reached or memory has run out.
+    pub fn grow_heap(&mut self, bytes: usize) -> Option<usize> {
+        let pages = bytes.div_ceil(PAGE_SIZE);
+        if pages == 0 || self.heap_pages + pages > self.heap_limit {
+            return None;
+        }
+        let address = HEAP_BASE + PAGE_SIZE + self.heap_pages * PAGE_SIZE;
+        self.allocate(address, pages)?;
+        self.heap_pages += pages;
+        Some(address)
+    }
+
+    /// Tells where the stack is, for `owns`.
+    pub fn set_stack(&mut self, start: usize, bytes: usize) {
+        self.stack = (start, bytes);
+    }
+
+    /// True when the whole range lies in memory the process owns.
+    pub fn owns(&self, address: usize, bytes: usize) -> bool {
+        let Some(end) = address.checked_add(bytes) else {
+            return false;
+        };
+        let (stack, stack_bytes) = self.stack;
+        let heap_end = HEAP_BASE + PAGE_SIZE * (1 + self.heap_pages);
+        (address >= stack && end <= stack + stack_bytes)
+            || (address >= HEAP_BASE && end <= heap_end)
+    }
+
+    /// Pages the process owns, tables not counted.
+    pub fn pages(&self) -> usize {
+        self.blocks.iter().map(|b| b.1).sum()
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        for &(physical, pages) in &self.blocks {
+            memory::free_pages(physical, pages);
+        }
+        // The first table is the root, the others come after.
+        for &table in &self.tables {
+            memory::free_pages(table, 1);
+        }
+    }
 }

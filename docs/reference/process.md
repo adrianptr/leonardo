@@ -81,6 +81,7 @@ Every process has a global `process` object and the standard library of the engi
 | process.send(pid, value) | Sends a message to another process, sending to process 0 is not supported yet |
 | process.exit(code) | Ends the process at once, it cannot be caught |
 | process.breakIn() | Debug aid. Runs an instruction that only the kernel may run, so the process ends as crashed with "the process caused an exception" and the kernel reports the exception |
+| process.peekKernel() | Debug aid. Reads a byte of kernel memory, which ring 3 cannot see, so the process ends as crashed with "the process caused an exception" |
 | process.overflowStack() | Debug aid. Recurses natively until the stack guard stops the process, which ends as crashed with "the stack of the process overflowed" |
 | process.onmessage | Set it to `(from, data) => {...}` to receive messages |
 

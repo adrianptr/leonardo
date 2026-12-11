@@ -33,6 +33,10 @@ struct State {
     /// Bytes of every chunk the heap ever received.
     capacity: usize,
     grow: Option<Grow>,
+    /// Whether the kernel threads must be kept from switching in the middle of
+    /// a change. A heap that belongs to one process is all zeros when it is
+    /// made, so zero means no guard.
+    guarded: bool,
 }
 
 /// Provides a new chunk for at least the given number of bytes, as address and size.
@@ -70,6 +74,7 @@ impl Heap {
                 end: 0,
                 capacity: 0,
                 grow: None,
+                guarded: true,
             }),
         }
     }
@@ -92,6 +97,13 @@ impl Heap {
     pub fn set_grow(&self, grow: Grow) {
         // SAFETY: single threaded access.
         unsafe { (*self.state.get()).grow = Some(grow) };
+    }
+
+    /// Sets the function that supplies memory, unless one is set already.
+    pub fn ensure_grow(&self, grow: Grow) {
+        // SAFETY: the heap is used by one thread at a time.
+        let state = unsafe { &mut *self.state.get() };
+        state.grow.get_or_insert(grow);
     }
 
     /// Total bytes the heap manages.
@@ -251,9 +263,9 @@ unsafe impl GlobalAlloc for Heap {
             return null_mut();
         }
         // A thread switch in the middle would let another thread see half a change.
-        let _guard = crate::preempt::Guard::new();
         // SAFETY: single threaded access.
         let state = unsafe { &mut *self.state.get() };
+        let _guard = state.guarded.then(crate::preempt::Guard::new);
         if layout.size() <= MAX_SMALL {
             let class = class_of(layout.size());
             let head = state.classes[class];
@@ -268,9 +280,9 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _guard = crate::preempt::Guard::new();
         // SAFETY: single threaded access.
         let state = unsafe { &mut *self.state.get() };
+        let _guard = state.guarded.then(crate::preempt::Guard::new);
         if layout.size() <= MAX_SMALL {
             let class = class_of(layout.size());
             let block = ptr as *mut Free;
