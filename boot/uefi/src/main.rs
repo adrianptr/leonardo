@@ -301,6 +301,15 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     // SAFETY: the map buffer was filled by the firmware and stays reserved
     // as loader data, so the page allocator never hands it out.
     unsafe { leonardo_kernel_native::memory::init_uefi(map.base, map.size, map.stride) };
+    // SAFETY: same map, and the allocator was just started.
+    let paged = unsafe {
+        leonardo_kernel_native::paging::init_uefi(
+            map.base,
+            map.size,
+            map.stride,
+            framebuffer.map(|fb| (fb.base, fb.stride * 4 * fb.height)),
+        )
+    };
     host::clear_console();
     if let Some(fb) = framebuffer {
         // SAFETY: the firmware reported this memory as the screen, it stays mapped
@@ -308,6 +317,11 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
         unsafe { leonardo_kernel_native::framebuffer::init(fb) };
     }
     host::print(BANNER);
+    host::print(if paged {
+        "Kernel page tables active\n"
+    } else {
+        "Firmware page tables kept\n"
+    });
     leonardo_kernel_native::start(&SCRIPTS)
 }
 

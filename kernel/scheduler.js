@@ -100,6 +100,9 @@ const deep = Scheduler.spawn("deep", `
   console.log("deep done", depth);
   process.onmessage = () => {};
 `);
+// Runs off the end of its stack, the guard page stops it and nothing else.
+const overflow = Scheduler.spawn("overflow", "process.onmessage = () => process.overflowStack();");
+Kernel.process.send(overflow, "go");
 Scheduler.spawn("native", `
   try { /(a+)+$/.test("a".repeat(17) + "b"); } catch (e) { console.log("native call gave up"); }
   console.log("native call done");

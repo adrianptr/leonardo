@@ -131,6 +131,7 @@ const STACK_SIZE: usize = 16 * 1024;
 struct Stack(#[allow(dead_code)] [u8; STACK_SIZE]);
 
 static mut DOUBLE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
+static mut PAGE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
 static mut TSS: Tss = Tss {
     reserved0: 0,
     rsp: [0; 3],
@@ -153,6 +154,8 @@ fn load_segments() {
     unsafe {
         let stack_top = core::ptr::addr_of!(DOUBLE_FAULT_STACK) as u64 + STACK_SIZE as u64;
         (*core::ptr::addr_of_mut!(TSS)).ist[0] = stack_top;
+        let fault_top = core::ptr::addr_of!(PAGE_FAULT_STACK) as u64 + STACK_SIZE as u64;
+        (*core::ptr::addr_of_mut!(TSS)).ist[1] = fault_top;
         let tss_base = core::ptr::addr_of!(TSS) as u64;
         let tss_limit = core::mem::size_of::<Tss>() as u64 - 1;
         let gdt = &mut *core::ptr::addr_of_mut!(GDT);
@@ -287,11 +290,20 @@ pub fn breakpoints_handled() -> u64 {
 }
 
 fn report_exception(vector: usize, frame: &InterruptFrame, code: Option<u64>) {
+    let (rip, cs, rflags, rsp) = (frame.rip, frame.cs, frame.rflags, frame.rsp);
+    print_exception(vector, rip, cs, rflags, rsp, code);
+}
+
+/// Reports a page fault that the entry code in the thread module found fatal.
+pub(crate) fn report_fault(vector: usize, rip: u64, cs: u64, rflags: u64, rsp: u64, code: u64) {
+    print_exception(vector, rip, cs, rflags, rsp, Some(code));
+}
+
+fn print_exception(vector: usize, rip: u64, cs: u64, rflags: u64, rsp: u64, code: Option<u64>) {
     let cr2: u64;
     // SAFETY: reading cr2 has no side effects.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     let name = EXCEPTION_NAMES.get(vector).copied().unwrap_or("unknown");
-    let (rip, cs, rflags, rsp) = (frame.rip, frame.cs, frame.rflags, frame.rsp);
     host::print(&alloc::format!(
         "\nEXCEPTION {vector} {name}\n  rip {rip:#x} cs {cs:#x} rflags {rflags:#x} rsp {rsp:#x}\n"
     ));
@@ -332,7 +344,6 @@ exception_with_code!(invalid_tss, 10);
 exception_with_code!(segment_not_present, 11);
 exception_with_code!(stack_fault, 12);
 exception_with_code!(general_protection, 13);
-exception_with_code!(page_fault, 14);
 exception!(x87_floating_point, 16);
 exception_with_code!(alignment_check, 17);
 exception!(simd_floating_point, 19);
@@ -488,7 +499,11 @@ fn init_idt() {
     set_gate(11, segment_not_present as *const () as usize, 0);
     set_gate(12, stack_fault as *const () as usize, 0);
     set_gate(13, general_protection as *const () as usize, 0);
-    set_gate(14, page_fault as *const () as usize, 0);
+    set_gate(
+        14,
+        crate::thread::leonardo_fault_entry as *const () as usize,
+        2,
+    );
     set_gate(16, x87_floating_point as *const () as usize, 0);
     set_gate(17, alignment_check as *const () as usize, 0);
     set_gate(18, machine_check as *const () as usize, 0);

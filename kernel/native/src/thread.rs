@@ -23,10 +23,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, 
 /// Bytes of stack of a process thread, 512 KiB.
 pub const STACK_BYTES: usize = 512 * 1024;
 const STACK_PAGES: usize = STACK_BYTES / crate::memory::PAGE_SIZE;
+const PAGE: usize = crate::memory::PAGE_SIZE;
 /// What the stack is filled with, to see how deep a thread went.
 const PAINT: u64 = 0xA5A5_A5A5_A5A5_A5A5;
-/// Words at the bottom of the stack that must stay untouched.
-const CANARY_WORDS: usize = 8;
 /// The vector of the software interrupt that switches threads.
 pub const SWITCH_VECTOR: usize = 0x81;
 
@@ -61,6 +60,7 @@ pub struct Thread {
     saved: AtomicPtr<Context>,
     /// While above zero the thread is not switched away from.
     preempt: AtomicU32,
+    /// The lowest address of the stack. Below it lies the guard page.
     stack: usize,
 }
 
@@ -91,6 +91,8 @@ pub enum Exit {
     Parked,
     /// Its slice was over and it still has work.
     Preempted,
+    /// It touched the guard page under its stack and cannot go on.
+    Overflowed,
 }
 
 fn current() -> &'static Thread {
@@ -136,7 +138,11 @@ impl Thread {
     /// Makes a thread that starts in `entry` with `arg` as its argument. The
     /// function must never return, it parks when it has nothing to do.
     pub fn new(entry: extern "sysv64" fn(usize) -> !, arg: usize) -> Option<Box<Thread>> {
-        let base = crate::memory::alloc_pages(STACK_PAGES)?;
+        // One more page at the bottom is the guard, unmapped so that running
+        // off the end of the stack faults instead of damaging other memory.
+        let guard = crate::memory::alloc_pages(STACK_PAGES + 1)?;
+        let base = guard + PAGE;
+        crate::paging::unmap_page(guard);
         // SAFETY: the pages are ours and the size is the stack size.
         unsafe {
             let words = base as *mut u64;
@@ -180,13 +186,6 @@ impl Thread {
         }))
     }
 
-    /// True while the bottom of the stack is untouched.
-    pub fn stack_intact(&self) -> bool {
-        let words = self.stack as *const u64;
-        // SAFETY: the stack belongs to the thread until it is dropped.
-        (0..CANARY_WORDS).all(|i| unsafe { words.add(i).read_volatile() } == PAINT)
-    }
-
     /// Bytes of the stack that the thread has used so far.
     pub fn stack_used(&self) -> usize {
         let words = self.stack as *const u64;
@@ -204,7 +203,8 @@ impl Thread {
 impl Drop for Thread {
     fn drop(&mut self) {
         if self.stack != 0 {
-            crate::memory::free_pages(self.stack, STACK_PAGES);
+            crate::paging::remap_page(self.stack - PAGE);
+            crate::memory::free_pages(self.stack - PAGE, STACK_PAGES + 1);
         }
     }
 }
@@ -217,10 +217,10 @@ pub fn run(thread: &Thread, ms: u64) -> Exit {
     DEADLINE.store(cpu::ticks() + ms.max(1), Ordering::Relaxed);
     switch();
     DEADLINE.store(u64::MAX, Ordering::Relaxed);
-    if REASON.load(Ordering::Relaxed) == Exit::Parked as u8 {
-        Exit::Parked
-    } else {
-        Exit::Preempted
+    match REASON.load(Ordering::Relaxed) {
+        r if r == Exit::Parked as u8 => Exit::Parked,
+        r if r == Exit::Overflowed as u8 => Exit::Overflowed,
+        _ => Exit::Preempted,
     }
 }
 
@@ -283,12 +283,14 @@ global_asm!(
 
     SWITCH_ENTRY leonardo_timer_entry, leonardo_timer_tick
     SWITCH_ENTRY leonardo_switch_entry, leonardo_switch_tick
+    SWITCH_ENTRY leonardo_fault_entry, leonardo_fault_tick
     "#
 );
 
 extern "C" {
     pub fn leonardo_timer_entry();
     pub fn leonardo_switch_entry();
+    pub fn leonardo_fault_entry();
 }
 
 fn save(thread: &Thread, context: *mut Context) {
@@ -337,4 +339,37 @@ extern "sysv64" fn leonardo_switch_tick(context: *mut Context) -> *mut Context {
     } else {
         to_kernel()
     }
+}
+
+/// What a page fault leaves on the stack, after the registers that the entry
+/// code pushed.
+#[repr(C)]
+struct FaultContext {
+    registers: [u64; 15],
+    code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+}
+
+/// The page fault. A thread that ran off its stack onto the guard page is
+/// stopped and the kernel thread continues. Any other fault is a bug in the
+/// kernel, which is reported before the machine halts.
+#[no_mangle]
+extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext) -> *mut Context {
+    let address: u64;
+    // SAFETY: reading cr2 has no side effects.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
+    // SAFETY: the entry code just pushed the context.
+    let fault = unsafe { &*context };
+    let thread = current();
+    let guard = thread.stack.wrapping_sub(PAGE) as u64;
+    if !is_kernel() && address >= guard && address < guard + PAGE as u64 {
+        REASON.store(Exit::Overflowed as u8, Ordering::Relaxed);
+        // The thread is not resumed, it is dropped by its owner.
+        return to_kernel();
+    }
+    cpu::report_fault(14, fault.rip, fault.cs, fault.rflags, fault.rsp, fault.code);
+    cpu::halt_forever()
 }

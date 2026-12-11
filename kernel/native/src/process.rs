@@ -257,6 +257,26 @@ fn install_process_object(vm: &mut Vm, pid: u32, name: &str) {
         }
         Err(RuntimeError::Terminated)
     });
+    vm.host_function(process, "overflowStack", |_, _, _| {
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        return Ok(Value::number(eat_stack(0) as f64));
+        #[cfg(not(all(target_arch = "x86_64", not(test))))]
+        Err(RuntimeError::Type("this machine has no stack guard"))
+    });
+}
+
+/// Recurses until the stack is gone, which the guard page turns into the end
+/// of the process. Used to check that the guard works.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+#[inline(never)]
+#[allow(unconditional_recursion)]
+fn eat_stack(depth: usize) -> usize {
+    let mut block = [0u8; 1024];
+    // SAFETY: writing the first byte of a local array.
+    unsafe { core::ptr::write_volatile(block.as_mut_ptr(), depth as u8) };
+    let below = eat_stack(depth + 1);
+    // SAFETY: reading it back keeps the array alive across the call.
+    below + unsafe { core::ptr::read_volatile(block.as_ptr()) } as usize
 }
 
 /// Puts a message in the mailbox of a process.
@@ -417,13 +437,11 @@ fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
     let start = crate::cpu::ticks();
     // SAFETY: the thread stays alive until the process ends, and nothing ends
     // it while it runs.
-    let _ = crate::thread::run(unsafe { &*thread }, ms);
+    let exit = crate::thread::run(unsafe { &*thread }, ms);
     let used_us = (crate::cpu::ticks() - start) * 1000;
     table().current = previous;
-    // SAFETY: as above.
-    let intact = unsafe { &*thread }.stack_intact();
     let executed = match slot(pid).and_then(|s| s.result.take()) {
-        _ if !intact => Executed {
+        _ if exit == crate::thread::Exit::Overflowed => Executed {
             state: State::Crashed,
             error: Some("the stack of the process overflowed".to_string()),
             wake_in: None,

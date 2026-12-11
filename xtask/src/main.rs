@@ -166,6 +166,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Scheduler OK") {
         return Err("the scheduler demo did not finish".into());
     }
+    if !log.contains("Kernel page tables active") {
+        return Err("the kernel did not switch to its own page tables".into());
+    }
+    if !log.contains("overflow crashed, the stack of the process overflowed") {
+        return Err("a stack overflow in a process was not contained".into());
+    }
     let done = log
         .find("native call done")
         .ok_or("the long native call never finished")?;

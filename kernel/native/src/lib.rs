@@ -17,6 +17,8 @@ pub mod framebuffer;
 pub mod heap;
 pub mod host;
 pub mod memory;
+#[cfg(target_arch = "x86_64")]
+pub mod paging;
 pub mod preempt;
 pub mod process;
 #[cfg(target_arch = "x86_64")]
