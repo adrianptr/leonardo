@@ -11,7 +11,7 @@ The scheduler is written in JavaScript, in `kernel/scheduler.js`. The kernel onl
 
 ## The scheduler object
 
-`scheduler` is exported by `kernel/scheduler.js` (`import { scheduler } from "./scheduler.js"`), an instance of the class `ProcessScheduler`. `startScheduler()` starts the rounds and the demonstration lives in `kernel/demo.js`.
+`scheduler` is exported by `kernel/scheduler.js` (`import { scheduler } from "./scheduler.js"`), an instance of the class `ProcessScheduler`. `startScheduler()` starts the rounds and the demonstration lives in `kernel/tests/scheduler.js`.
 
 | Member | Meaning |
 | --- | --- |

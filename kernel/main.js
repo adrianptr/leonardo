@@ -1,6 +1,11 @@
-// The entry point of the kernel. It loads the parts of the system in order.
+// The entry point of the kernel. It loads the parts of the system in order,
+// then the demonstrations and checks that the smoke test relies on.
 
 import "./boot.js";
 import "./input.js";
-import "./disks.js";
-import "./demo.js";
+import { scan } from "./disks.js";
+import "./tests/filesystems.js";
+import "./tests/scheduler.js";
+import "./tests/process-files.js";
+
+scan.run();

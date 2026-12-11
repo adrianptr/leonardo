@@ -31,7 +31,7 @@ A driver extends the class and implements `readSectors` and `writeSectors`. `Vir
 
 ## Partitions
 
-`PartitionTable.read(disk)` reads the primary GUID partition table, checks both checksums and returns `Partition` objects. A `Partition` is a `BlockDevice` that works on a window of its `parent` and also has `first`, `type`, `kind` (system, swap, efi, data, linux or unknown), `guid` and `label`. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js` runs the probe, the scan and the mounts at boot and keeps the partitions in `storage.partitions`.
+`PartitionTable.read(disk)` reads the primary GUID partition table, checks both checksums and returns `Partition` objects. A `Partition` is a `BlockDevice` that works on a window of its `parent` and also has `first`, `type`, `kind` (system, swap, efi, data, linux or unknown), `guid` and `label`. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js (the scan, its checks live in kernel/tests/filesystems.js)` runs the probe, the scan and the mounts at boot and keeps the partitions in `storage.partitions`.
 
 ## Helpers
 
