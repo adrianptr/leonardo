@@ -89,6 +89,18 @@ pub enum Op {
     /// `IterSend(it, io)` for `yield*`: passes the value in `io` to the iterator's `next`,
     /// loads the item (or the final value) into `it + 2` and stores whether it is done in `io`.
     IterSend(Reg, Reg),
+    /// Like `GeneratorStart` for an async generator.
+    AsyncGeneratorStart(Reg),
+    /// `AsyncYield(value, dst)`: a real `yield` of an async generator, as opposed to `await`.
+    AsyncYield(Reg, Reg),
+    /// `AsyncIterStart(it)` for `for await`: opens `Symbol.asyncIterator`, or the plain iterator
+    /// as a fallback, and records which one in `it + 3`.
+    AsyncIterStart(Reg),
+    /// `AsyncIterCall(it, dst)`: calls the iterator's `next` method.
+    AsyncIterCall(Reg, Reg),
+    /// `AsyncIterResult(it, io)`: reads a result object in `io`, stores its value in
+    /// `it + 2` and whether it is done in `io`.
+    AsyncIterResult(Reg, Reg),
     IterStart(Reg),
     /// `IterClose(it, quiet)`: calls the iterator's `return` method when the loop leaves
     /// early. A quiet close ignores any error, as after a throw.
@@ -221,6 +233,7 @@ pub struct Chunk {
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
     pub is_generator: bool,
+    pub is_async: bool,
     /// The function reads `arguments`: the register after the parameters holds them.
     pub uses_arguments: bool,
     pub is_script: bool,
@@ -242,6 +255,7 @@ pub struct Proto {
     /// A class constructor, which cannot be called without `new`.
     pub is_class: bool,
     pub is_generator: bool,
+    pub is_async: bool,
     /// The function reads `arguments`: the register after the parameters holds them.
     pub uses_arguments: bool,
     pub is_script: bool,

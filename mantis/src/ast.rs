@@ -28,6 +28,8 @@ pub struct Declarator {
 pub struct ForHead {
     pub kind: Option<VarKind>,
     pub target: Pattern,
+    /// `for await (... of ...)`
+    pub is_await: bool,
 }
 
 /// Initializer of a classic for loop.

@@ -3,9 +3,9 @@
 use crate::bytecode::*;
 use crate::compiler::{compile, CompileError};
 use crate::heap::{
-    FunctionData, GeneratorData, GeneratorState, Heap, JsString, NativeFn, NativeFunction,
-    ObjectKind, PromiseData, PromiseState, Property, PropertyKey, Reaction, CONFIGURABLE,
-    DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
+    AsyncRequest, FunctionData, GeneratorData, GeneratorState, Heap, JsString, NativeFn,
+    NativeFunction, ObjectKind, PromiseData, PromiseState, Property, PropertyKey, Reaction,
+    CONFIGURABLE, DEFAULT_FLAGS, ENUMERABLE, WRITABLE,
 };
 use crate::number;
 use crate::parser::{parse, ParseError};
@@ -144,6 +144,9 @@ struct Realm {
     /// The well known symbol `Symbol.iterator`.
     iterator_symbol: Value,
     generator_prototype: Handle,
+    async_generator_prototype: Handle,
+    /// The well known symbol `Symbol.asyncIterator`.
+    async_iterator_symbol: Value,
     promise_prototype: Handle,
     regexp_prototype: Handle,
     /// Shared by the iterators of arrays, strings, maps and sets.
@@ -177,6 +180,9 @@ enum Job {
         then: Value,
     },
 }
+
+/// How many unhandled rejections are remembered for the host.
+const MAX_REJECTIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resume {
@@ -217,6 +223,8 @@ pub struct Vm {
     fuel: u64,
     /// Set when a generator frame suspended instead of returning.
     yielded: bool,
+    /// Set by `AsyncYield` so the driver can tell a `yield` from an `await`.
+    async_yielded: bool,
     /// Set when a generator is resumed by `return`, read by `JumpUnlessReturning`.
     returning: bool,
     /// The native function being called, for natives that carry data.
@@ -225,6 +233,8 @@ pub struct Vm {
     rng: u64,
     /// Promise jobs waiting to run, see `run_jobs`.
     jobs: VecDeque<Job>,
+    /// Promises rejected while nothing was waiting for them, for the host to report.
+    rejections: Vec<Handle>,
     /// Milliseconds since the epoch, supplied by the host for `Date`.
     clock: fn() -> f64,
     /// Compiled patterns by source and flags, so loops do not compile again.
@@ -266,6 +276,7 @@ impl Vm {
         let global = plain(&mut heap);
         let error_proto = plain(&mut heap);
         let generator_prototype = plain(&mut heap);
+        let async_generator_prototype = plain(&mut heap);
         let promise_prototype = plain(&mut heap);
         let regexp_prototype = plain(&mut heap);
         let iterator_prototype = plain(&mut heap);
@@ -279,6 +290,8 @@ impl Vm {
         ];
         let iterator_description = heap.intern("Symbol.iterator");
         let iterator_symbol = heap.alloc_symbol(Some(iterator_description));
+        let async_description = heap.intern("Symbol.asyncIterator");
+        let async_iterator_symbol = heap.alloc_symbol(Some(async_description));
         let realm = Realm {
             object_prototype,
             function_prototype,
@@ -299,6 +312,8 @@ impl Vm {
             value: heap.intern("value"),
             iterator_symbol,
             generator_prototype,
+            async_generator_prototype,
+            async_iterator_symbol,
             promise_prototype,
             regexp_prototype,
             iterator_prototype,
@@ -309,16 +324,18 @@ impl Vm {
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
-            pinned: alloc::vec![iterator_symbol],
+            pinned: alloc::vec![iterator_symbol, async_iterator_symbol],
             realm,
             native_depth: 0,
             cur_pc: 0,
             fuel: u64::MAX,
             yielded: false,
+            async_yielded: false,
             returning: false,
             callee: Value::UNDEFINED,
             rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
+            rejections: Vec::new(),
             clock: || 0.0,
             regex_cache: BTreeMap::new(),
             symbol_registry: BTreeMap::new(),
@@ -399,6 +416,7 @@ impl Vm {
             is_arrow: chunk.is_arrow,
             is_class: chunk.is_class,
             is_generator: chunk.is_generator,
+            is_async: chunk.is_async,
             uses_arguments: chunk.uses_arguments,
             is_script: chunk.is_script,
             name: chunk.name.clone(),
@@ -793,9 +811,98 @@ impl Vm {
                             resume_dst: 0,
                             state: GeneratorState::SuspendedStart,
                             promise: None,
+                            async_gen: None,
                         },
                     );
                     reg!(r) = Value::object(g);
+                }
+                Op::AsyncGeneratorStart(r) => {
+                    let h = closure.ok_or(RuntimeError::Internal("closure"))?;
+                    let regs = self.stack[base..base + proto.num_regs as usize].to_vec();
+                    let protov =
+                        self.object_get(h, Key::Name(self.realm.prototype), Value::object(h))?;
+                    let gproto = protov
+                        .as_object()
+                        .unwrap_or(self.realm.async_generator_prototype);
+                    self.maybe_collect();
+                    let g = self.heap.alloc_generator(
+                        Some(gproto),
+                        GeneratorData {
+                            closure: h,
+                            regs,
+                            pc: pc + 1,
+                            resume_dst: 0,
+                            state: GeneratorState::SuspendedStart,
+                            promise: None,
+                            async_gen: Some(Box::default()),
+                        },
+                    );
+                    reg!(r) = Value::object(g);
+                }
+                Op::AsyncYield(v, d) => {
+                    self.async_yielded = true;
+                    let value = reg!(v);
+                    let g = self
+                        .frames
+                        .last()
+                        .and_then(|f| f.generator)
+                        .ok_or(RuntimeError::Internal("yield outside of a generator"))?;
+                    let regs = self.stack[base..base + proto.num_regs as usize].to_vec();
+                    if let ObjectKind::Generator(data) = &mut self.heap.object_mut(g).kind {
+                        data.regs = regs;
+                        data.pc = pc;
+                        data.resume_dst = d;
+                        data.state = GeneratorState::SuspendedYield;
+                    }
+                    self.yielded = true;
+                    if let Some(result) =
+                        self.leave_frame(value, stop, &mut proto, &mut base, &mut pc, &mut closure)
+                    {
+                        return Ok(result);
+                    }
+                }
+                Op::AsyncIterStart(r) => {
+                    let v = reg!(r);
+                    let method = if v.as_object().is_some() {
+                        let key =
+                            Key::Symbol(self.realm.async_iterator_symbol.heap_handle().unwrap());
+                        self.get_value(v, key)?
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let is_async = !method.is_undefined() && !method.is_null();
+                    let (it, next) = if is_async {
+                        if matches!(self.callable(method), Callable::No) {
+                            return Err(RuntimeError::Type("value is not async iterable"));
+                        }
+                        let it = self.call_value(method, v, &[])?;
+                        if it.as_object().is_none() {
+                            return Err(RuntimeError::Type("iterator is not an object"));
+                        }
+                        (it, self.get_value(it, Key::Name(self.realm.next))?)
+                    } else {
+                        self.open_any_iterator(v)?
+                    };
+                    reg!(r) = it;
+                    reg!(r + 1) = next;
+                    reg!(r + 3) = Value::bool(is_async);
+                }
+                Op::AsyncIterCall(r, d) => {
+                    let (it, next) = (reg!(r), reg!(r + 1));
+                    reg!(d) = self.call_value(next, it, &[])?;
+                }
+                Op::AsyncIterResult(r, io) => {
+                    let result = reg!(io);
+                    if result.as_object().is_none() {
+                        return Err(RuntimeError::Type("iterator result is not an object"));
+                    }
+                    let done = self.get_value(result, Key::Name(self.realm.done))?;
+                    let done = self.to_boolean(done);
+                    reg!(r + 2) = self.get_value(result, Key::Name(self.realm.value))?;
+                    reg!(io) = Value::bool(done);
+                    if done {
+                        reg!(r + 1) = Value::UNDEFINED;
+                    }
                 }
                 Op::AsyncStart(r) => {
                     let h = closure.ok_or(RuntimeError::Internal("closure"))?;
@@ -811,6 +918,7 @@ impl Vm {
                             resume_dst: 0,
                             state: GeneratorState::SuspendedStart,
                             promise: Some(promise),
+                            async_gen: None,
                         },
                     );
                     // Both objects stay reachable through the register while the body runs.
@@ -1388,6 +1496,7 @@ impl Vm {
             let mut roots: Vec<Value> = self.stack.clone();
             roots.extend(self.pinned.iter().copied());
             roots.push(self.callee);
+            roots.extend(self.rejections.iter().map(|h| Value::object(*h)));
             for job in &self.jobs {
                 match *job {
                     Job::Reaction {
@@ -1425,6 +1534,7 @@ impl Vm {
                 r.number_prototype,
                 r.boolean_prototype,
                 r.generator_prototype,
+                r.async_generator_prototype,
                 r.promise_prototype,
                 r.regexp_prototype,
                 r.iterator_prototype,
@@ -1634,7 +1744,13 @@ impl Vm {
         if matches!(&self.heap.object(function).kind, ObjectKind::Function(f) if f.proto.is_generator)
         {
             // Generator functions have a prototype that inherits from the generator prototype.
-            let proto = self.heap.alloc_object(Some(self.realm.generator_prototype));
+            let parent = if matches!(&self.heap.object(function).kind, ObjectKind::Function(f) if f.proto.is_async)
+            {
+                self.realm.async_generator_prototype
+            } else {
+                self.realm.generator_prototype
+            };
+            let proto = self.heap.alloc_object(Some(parent));
             self.heap.define(
                 function,
                 PropertyKey::String(self.realm.prototype),
@@ -2044,6 +2160,7 @@ impl Vm {
         let saved_pc = self.cur_pc;
         self.native_depth += 1;
         self.yielded = false;
+        self.async_yielded = false;
         let result = if mode == Resume::Throw && !self.unwind(arg, stop) {
             Err(RuntimeError::Thrown(arg))
         } else {
@@ -2081,6 +2198,18 @@ impl Vm {
         self.define_data(object, Key::Name(vk), value);
         self.define_data(object, Key::Name(dk), Value::bool(done));
         Value::object(object)
+    }
+
+    /// Like `open_iterator` but also accepts strings, for `for await`.
+    fn open_any_iterator(&mut self, value: Value) -> RResult<(Value, Value)> {
+        if value.as_string().is_none() {
+            return self.open_iterator(value);
+        }
+        let key = Key::Symbol(self.realm.iterator_symbol.heap_handle().unwrap());
+        let method = self.get_value(value, key)?;
+        let it = self.call_value(method, value, &[])?;
+        let next = self.get_value(it, Key::Name(self.realm.next))?;
+        Ok((it, next))
     }
 
     /// Gets an iterator from `value[Symbol.iterator]()`, with its `next` method.
@@ -2441,6 +2570,24 @@ impl Vm {
             },
         );
 
+        let agp = self.realm.async_generator_prototype;
+        self.define_native(agp, "next", async_generator_next);
+        self.define_native(agp, "return", async_generator_return);
+        self.define_native(agp, "throw", async_generator_throw);
+        let async_iter_fn = self.heap.alloc_native(
+            Some(self.realm.function_prototype),
+            NativeFunction::new("[Symbol.asyncIterator]", return_this),
+        );
+        let async_sym = self.realm.async_iterator_symbol.heap_handle().unwrap();
+        self.heap.define(
+            agp,
+            PropertyKey::Symbol(async_sym),
+            Property::Data {
+                value: Value::object(async_iter_fn),
+                flags: WRITABLE | CONFIGURABLE,
+            },
+        );
+
         let pp = self.realm.promise_prototype;
         let promise_ctor = self.define_native(global, "Promise", promise_constructor);
         self.define_native(pp, "then", promise_then);
@@ -2459,6 +2606,8 @@ impl Vm {
         let symbol_ctor = self.define_native(global, "Symbol", builtin_symbol);
         let iterator = self.realm.iterator_symbol;
         self.define_value(symbol_ctor, "iterator", iterator);
+        let async_iterator = self.realm.async_iterator_symbol;
+        self.define_value(symbol_ctor, "asyncIterator", async_iterator);
 
         self.define_value(global, "globalThis", Value::object(global));
         numbers::install(self);
@@ -2879,6 +3028,22 @@ error_constructor!(builtin_syntax_error, ErrorKind::Syntax);
 
 // Promises and async functions
 impl Vm {
+    /// The reasons of promises that were rejected and still have no handler, as
+    /// text. The host calls this after `run_jobs` and reports them; each rejection
+    /// is reported once.
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        let list = core::mem::take(&mut self.rejections);
+        let mut out = Vec::new();
+        for p in list {
+            let reason = match &self.heap.object(p).kind {
+                ObjectKind::Promise(d) if !d.handled => d.value,
+                _ => continue,
+            };
+            out.push(self.display(reason));
+        }
+        out
+    }
+
     /// Runs the queued promise jobs until none is left. The host calls this after
     /// a script ran, and whenever it wants pending callbacks to continue.
     /// Only a terminated script (see `set_fuel`) stops it early, leaving the
@@ -2985,6 +3150,13 @@ impl Vm {
         data.state = state;
         data.value = value;
         let reactions = core::mem::take(&mut data.reactions);
+        if state == PromiseState::Rejected && reactions.is_empty() && !data.handled {
+            // Keep a bounded list; the oldest entries are dropped first.
+            if self.rejections.len() >= MAX_REJECTIONS {
+                self.rejections.remove(0);
+            }
+            self.rejections.push(p);
+        }
         for r in reactions {
             let (handler, reject) = match state {
                 PromiseState::Fulfilled => (r.on_fulfilled, false),
@@ -3054,6 +3226,7 @@ impl Vm {
         let ObjectKind::Promise(data) = &mut self.heap.object_mut(p).kind else {
             return;
         };
+        data.handled = true;
         match data.state {
             PromiseState::Pending => data.reactions.push(Reaction {
                 on_fulfilled,
@@ -3133,6 +3306,13 @@ impl Vm {
 
     /// Runs an async function body up to its next `await` or its end.
     fn async_step(&mut self, g: Handle, mode: Resume, arg: Value) -> RResult<()> {
+        if matches!(&self.heap.object(g).kind, ObjectKind::Generator(d) if d.async_gen.is_some()) {
+            let at = self.pinned.len();
+            self.pinned.extend([Value::object(g), arg]);
+            let result = self.async_generator_step(g, mode, arg);
+            self.pinned.truncate(at);
+            return result;
+        }
         let promise = match &self.heap.object(g).kind {
             ObjectKind::Generator(d) => d.promise,
             _ => None,
@@ -3144,6 +3324,132 @@ impl Vm {
         let result = self.async_step_inner(g, promise, mode, arg);
         self.pinned.truncate(at);
         result
+    }
+
+    /// Handles a call to `next`, `return` or `throw` on an async generator: the
+    /// request is queued and answered with a promise.
+    fn async_generator_request(&mut self, this: Value, mode: u8, arg: Value) -> RResult<Value> {
+        let g = this
+            .as_object()
+            .filter(|h| matches!(&self.heap.object(*h).kind, ObjectKind::Generator(d) if d.async_gen.is_some()))
+            .ok_or(RuntimeError::Type("receiver is not an async generator"))?;
+        let promise = self.new_promise();
+        let at = self.pinned.len();
+        self.pinned
+            .extend([Value::object(g), Value::object(promise), arg]);
+        if let ObjectKind::Generator(d) = &mut self.heap.object_mut(g).kind {
+            if let Some(a) = &mut d.async_gen {
+                a.queue.push(AsyncRequest {
+                    mode,
+                    value: arg,
+                    promise,
+                });
+            }
+        }
+        let result = self.async_generator_drain(g);
+        self.pinned.truncate(at);
+        result?;
+        Ok(Value::object(promise))
+    }
+
+    /// Answers queued requests until the generator has to run or the queue is empty.
+    fn async_generator_drain(&mut self, g: Handle) -> RResult<()> {
+        loop {
+            let (state, request) = match &self.heap.object(g).kind {
+                ObjectKind::Generator(d) => match &d.async_gen {
+                    Some(a) if !a.busy && !a.queue.is_empty() => (d.state, a.queue[0]),
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            let finished = state == GeneratorState::Done
+                || (state == GeneratorState::SuspendedStart && request.mode != 0);
+            if !finished {
+                if let ObjectKind::Generator(d) = &mut self.heap.object_mut(g).kind {
+                    if let Some(a) = &mut d.async_gen {
+                        a.busy = true;
+                    }
+                }
+                let mode = match request.mode {
+                    0 => Resume::Next,
+                    1 => Resume::Return,
+                    _ => Resume::Throw,
+                };
+                return self.async_generator_step(g, mode, request.value);
+            }
+            if let ObjectKind::Generator(d) = &mut self.heap.object_mut(g).kind {
+                d.state = GeneratorState::Done;
+                d.regs = Vec::new();
+            }
+            self.async_generator_settle(g, request.mode, request.value);
+        }
+    }
+
+    /// Removes the first request of the queue and answers it.
+    fn async_generator_pop(&mut self, g: Handle) -> Option<AsyncRequest> {
+        match &mut self.heap.object_mut(g).kind {
+            ObjectKind::Generator(d) => d.async_gen.as_mut().and_then(|a| {
+                a.busy = false;
+                (!a.queue.is_empty()).then(|| a.queue.remove(0))
+            }),
+            _ => None,
+        }
+    }
+
+    /// Answers a request that a finished generator receives.
+    fn async_generator_settle(&mut self, g: Handle, mode: u8, value: Value) {
+        let Some(request) = self.async_generator_pop(g) else {
+            return;
+        };
+        match mode {
+            2 => self.reject_promise(request.promise, value),
+            0 => {
+                let r = self.iter_result(Value::UNDEFINED, true);
+                let _ = self.resolve_promise(request.promise, r);
+            }
+            _ => {
+                let r = self.iter_result(value, true);
+                let _ = self.resolve_promise(request.promise, r);
+            }
+        }
+    }
+
+    /// Runs an async generator until its next `yield`, `await` or the end.
+    fn async_generator_step(&mut self, g: Handle, mode: Resume, arg: Value) -> RResult<()> {
+        match self.generator_resume_raw(Value::object(g), mode, arg) {
+            Ok((value, finished)) => {
+                let yielded = core::mem::take(&mut self.async_yielded);
+                if finished || yielded {
+                    if let Some(request) = self.async_generator_pop(g) {
+                        let r = self.iter_result(value, finished);
+                        self.resolve_promise(request.promise, r)?;
+                    }
+                    return self.async_generator_drain(g);
+                }
+                // `await value`: continue when the value settles.
+                let awaited = self.coerce_promise(value)?;
+                self.pinned.push(Value::object(awaited));
+                let data = [
+                    Value::object(g),
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                ];
+                let on_fulfilled = self.native_with_data("await", async_fulfilled, data);
+                self.pinned.push(on_fulfilled);
+                let on_rejected = self.native_with_data("await", async_rejected, data);
+                self.perform_then(awaited, on_fulfilled, on_rejected, None);
+                Ok(())
+            }
+            Err(RuntimeError::Terminated) => Err(RuntimeError::Terminated),
+            Err(e) => {
+                let v = self.error_to_value(e);
+                if let Some(request) = self.async_generator_pop(g) {
+                    self.reject_promise(request.promise, v);
+                }
+                self.async_generator_drain(g)
+            }
+        }
     }
 
     fn async_step_inner(
@@ -3241,6 +3547,7 @@ fn promise_constructor(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Valu
         state: PromiseState::Pending,
         value: Value::UNDEFINED,
         reactions: Vec::new(),
+        handled: false,
     }));
     let (resolve, reject) = vm.make_resolvers(fresh);
     match vm.call_value(executor, Value::UNDEFINED, &[resolve, reject]) {
@@ -3549,6 +3856,18 @@ fn generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
         Resume::Throw,
         args.first().copied().unwrap_or(Value::UNDEFINED),
     )
+}
+
+fn async_generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.async_generator_request(this, 0, arg(args, 0))
+}
+
+fn async_generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.async_generator_request(this, 1, arg(args, 0))
+}
+
+fn async_generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    vm.async_generator_request(this, 2, arg(args, 0))
 }
 
 fn return_this(_vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
@@ -5187,6 +5506,71 @@ mod tests {
         assert_eq!(
             run("let r; try { throw [5, 6]; } catch ([p, q = 1]) { r = p + q; } r"),
             "11"
+        );
+    }
+
+    #[test]
+    fn async_generators_and_for_await() {
+        assert_eq!(
+            run_async("async function* g() { yield 1; let x = await Promise.resolve(2); yield x; return 3; } (async () => { for await (const v of g()) out.push(v); out.push('end'); })();"),
+            "1,2,end"
+        );
+        // Manual driving: results are promises of iterator results.
+        assert_eq!(
+            run_async("async function* g() { let a = yield 1; out.push('got' + a); return 'r'; } let it = g(); it.next().then(r => out.push(r.value + ':' + r.done)); it.next('A').then(r => out.push(r.value + ':' + r.done)); it.next().then(r => out.push(String(r.value) + ':' + r.done));"),
+            "gotA,1:false,r:true,undefined:true"
+        );
+        // for await over sync iterables awaits each value.
+        assert_eq!(
+            run_async("(async () => { for await (const v of [Promise.resolve('a'), 'b']) out.push(v); for await (const c of 'xy') out.push(c); })();"),
+            "a,b,x,y"
+        );
+        // Errors, return and early exit.
+        assert_eq!(
+            run_async("async function* g() { try { yield 1; yield 2; } finally { out.push('fin'); } } (async () => { for await (const v of g()) { out.push(v); break; } })();"),
+            "1,fin"
+        );
+        assert_eq!(
+            run_async("async function* g() { yield 1; throw new Error('boom'); } (async () => { try { for await (const v of g()) out.push(v); } catch (e) { out.push(e.message); } })();"),
+            "1,boom"
+        );
+        assert_eq!(
+            run_async("let o = { async *items() { yield 'a'; yield 'b'; } }; class C { static async *s() { yield 'c'; } } (async () => { for await (const v of o.items()) out.push(v); for await (const v of C.s()) out.push(v); })();"),
+            "a,b,c"
+        );
+        // A custom async iterator.
+        assert_eq!(
+            run_async("let it = { [Symbol.asyncIterator]() { let i = 0; return { next() { return Promise.resolve({ value: i, done: i++ >= 2 }); } }; } }; (async () => { for await (const v of it) out.push(v); })();"),
+            "0,1"
+        );
+        // Requests are queued while the generator is busy.
+        assert_eq!(
+            run_async("async function* g() { out.push('s'); await null; yield 1; await null; yield 2; } let it = g(); Promise.all([it.next(), it.next(), it.next()]).then(rs => out.push(rs.map(r => r.done).join('')));"),
+            "s,falsefalsetrue"
+        );
+    }
+
+    #[test]
+    fn unhandled_rejections_are_reported() {
+        let mut vm = Vm::new();
+        vm.eval("async function f() { throw 'lost'; } f(); Promise.reject('also'); let ok = Promise.reject('fine'); ok.catch(() => {}); (async () => { try { await Promise.reject('caught'); } catch (e) {} })();")
+            .unwrap();
+        vm.run_jobs().unwrap();
+        assert_eq!(vm.take_unhandled_rejections(), ["lost", "also"]);
+        // Reported once, and a handler attached later clears a rejection.
+        assert!(vm.take_unhandled_rejections().is_empty());
+        vm.eval("globalThis.p = Promise.reject('late');").unwrap();
+        vm.run_jobs().unwrap();
+        vm.eval("p.catch(() => {});").unwrap();
+        vm.run_jobs().unwrap();
+        assert!(vm.take_unhandled_rejections().is_empty());
+    }
+
+    #[test]
+    fn async_generators_survive_collection() {
+        assert_eq!(
+            run_async("async function* g() { for (let i = 0; i < 300; i++) { let junk = []; for (let j = 0; j < 50; j++) junk.push({ a: 'x' + j }); await null; yield junk.length + i; } } (async () => { let sum = 0; for await (const v of g()) sum += v; out.push(sum); })(); let it = g(); let ps = []; for (let i = 0; i < 5; i++) ps.push(it.next()); Promise.all(ps).then(rs => out.push(rs.map(r => r.value).join('/')));"),
+            "50/51/52/53/54,59850"
         );
     }
 

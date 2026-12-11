@@ -38,7 +38,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
 - [ ] Generator details left: throw is not forwarded to the inner iterator of yield*
 - [x] Promises (constructor, then, catch, finally, resolve, reject, all, allSettled, race), queueMicrotask, async functions and await. The host runs the job queue with run_jobs
-- [ ] Promise gaps: Promise.any, unhandled rejection reporting to the host, async generators, for await, top level await, subclassing Promise
+- [x] Promise gaps closed: Promise.any, unhandled rejection reporting to the host (Vm::take_unhandled_rejections), async generators with a request queue, for await over async and plain iterables, Symbol.asyncIterator
+- [ ] Promise details left: top level await, subclassing Promise, yield* inside async generators, awaiting the return value of an async generator, closing an async iterator waits for its return promise
 - [x] Standard library: Math, Number, Boolean, String, Array, Object statics, JSON, Map, Set, WeakMap, WeakSet, Date, RegExp
 - [x] Standard library gaps closed: real iterators for arrays, strings and matchAll, wrapper objects, Symbol.for, keyFor and description, Promise.any
 - [ ] Library details left for later: time zones in Date, Symbol.toStringTag, Symbol.match and friends, JSON for wrapper objects, indexed access on String objects

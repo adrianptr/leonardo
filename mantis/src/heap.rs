@@ -68,6 +68,24 @@ pub struct GeneratorData {
     pub state: GeneratorState,
     /// The promise of an async function that this generator drives.
     pub promise: Option<Handle>,
+    /// The request queue of an async generator.
+    pub async_gen: Option<Box<AsyncGen>>,
+}
+
+/// A call to `next`, `return` or `throw` on an async generator that waits its turn.
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncRequest {
+    /// 0 for next, 1 for return, 2 for throw.
+    pub mode: u8,
+    pub value: Value,
+    pub promise: Handle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AsyncGen {
+    pub queue: Vec<AsyncRequest>,
+    /// The body is running or waiting for an awaited value.
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +109,8 @@ pub struct PromiseData {
     pub state: PromiseState,
     pub value: Value,
     pub reactions: Vec<Reaction>,
+    /// A reaction was attached, so a rejection is not reported as unhandled.
+    pub handled: bool,
 }
 
 /// A function implemented in Rust: `(machine, this, arguments)`.
@@ -520,6 +540,7 @@ impl Heap {
                 state: PromiseState::Pending,
                 value: Value::UNDEFINED,
                 reactions: Vec::new(),
+                handled: false,
             })),
         )))
     }
@@ -693,6 +714,12 @@ impl Heap {
                             ObjectKind::Generator(g) => {
                                 work.push(g.closure);
                                 work.extend(g.promise);
+                                if let Some(a) = &g.async_gen {
+                                    for r in &a.queue {
+                                        work.extend(r.value.heap_handle());
+                                        work.push(r.promise);
+                                    }
+                                }
                                 work.extend(g.regs.iter().filter_map(|v| v.heap_handle()));
                             }
                             ObjectKind::Array(items) => {

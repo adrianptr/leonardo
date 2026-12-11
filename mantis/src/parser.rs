@@ -216,11 +216,10 @@ impl Parser {
         {
             self.advance();
             self.advance();
-            if self.eat_punct("*") {
-                return self.error("async generators are not supported");
-            }
+            let star = self.eat_punct("*");
             self.pending_async = true;
-            let f = self.function_rest(true)?;
+            let mut f = self.function_rest(true)?;
+            f.is_generator = star;
             return Ok(Stmt::Function(Box::new(f)));
         }
         match self.tok().kind.clone() {
@@ -379,6 +378,10 @@ impl Parser {
 
     fn for_statement(&mut self) -> PResult<Stmt> {
         self.advance();
+        let is_await = self.in_async && self.is_ident_named(0, "await");
+        if is_await {
+            self.advance();
+        }
         self.expect_punct("(")?;
         let mut init = None;
         if self.is_kw("var") || self.is_kw("let") || self.is_kw("const") {
@@ -388,6 +391,7 @@ impl Parser {
                 return self.for_in_of(ForHead {
                     kind: Some(kind),
                     target,
+                    is_await,
                 });
             }
             let saved = self.no_in;
@@ -424,7 +428,11 @@ impl Parser {
             let expr = expr?;
             if self.is_ident_named(0, "of") || self.is_kw("in") {
                 let target = self.to_pattern(expr)?;
-                return self.for_in_of(ForHead { kind: None, target });
+                return self.for_in_of(ForHead {
+                    kind: None,
+                    target,
+                    is_await,
+                });
             }
             init = Some(ForInit::Expr(expr));
         }
@@ -730,9 +738,6 @@ impl Parser {
         }
         let is_async = self.eat_async_modifier();
         let star = self.eat_punct("*");
-        if star && is_async {
-            return self.error("async generators are not supported");
-        }
         let key = self.property_key()?;
         if self.is_punct("(") {
             if kind == MemberKind::Method
@@ -1163,11 +1168,11 @@ impl Parser {
             {
                 self.advance();
                 self.advance();
-                if self.eat_punct("*") {
-                    return self.error("async generators are not supported");
-                }
+                let star = self.eat_punct("*");
                 self.pending_async = true;
-                Ok(Expr::Function(Box::new(self.function_rest(false)?)))
+                let mut f = self.function_rest(false)?;
+                f.is_generator = star;
+                Ok(Expr::Function(Box::new(f)))
             }
             TokenKind::Identifier(name) => {
                 self.advance();
@@ -1302,9 +1307,6 @@ impl Parser {
         }
         let is_async = self.eat_async_modifier();
         let star = self.eat_punct("*");
-        if star && is_async {
-            return self.error("async generators are not supported");
-        }
         let is_ident = matches!(self.tok().kind, TokenKind::Identifier(_));
         let key = self.property_key()?;
         if self.is_punct("(") {

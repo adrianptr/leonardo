@@ -172,6 +172,7 @@ impl FnState {
             is_class: self.class_ctx.is_some(),
             uses_arguments: self.uses_arguments,
             is_generator: self.is_generator,
+            is_async: self.is_async,
             is_script: self.is_script,
             name: self.name,
         }
@@ -1231,11 +1232,23 @@ impl Compiler {
         let it = self.alloc()?;
         self.alloc()?;
         self.alloc()?;
+        let is_await = head.is_await;
+        if is_await {
+            if !self.f().is_async {
+                return fail("for await outside of an async function");
+            }
+            // One more register tells whether the source is a real async iterator.
+            self.alloc()?;
+        }
         self.expr_to(right, it)?;
         if keys {
             self.emit(Op::ForInKeys(it, it));
         }
-        self.emit(Op::IterStart(it));
+        self.emit(if is_await {
+            Op::AsyncIterStart(it)
+        } else {
+            Op::IterStart(it)
+        });
         let (kind_reg, value_reg) = (self.alloc()?, self.alloc()?);
         if !keys {
             self.f().finallys.push(FinallyCtx {
@@ -1248,7 +1261,20 @@ impl Compiler {
             self.f().loops.last_mut().expect("loop").continue_depth = depth;
         }
         let start = self.here();
-        let exit = self.emit(Op::IterNext(it, 0));
+        let exit = if is_await {
+            let io = self.alloc()?;
+            self.emit(Op::AsyncIterCall(it, io));
+            self.emit(Op::Yield(io, io));
+            self.emit(Op::AsyncIterResult(it, io));
+            let exit = self.emit(Op::JumpIfTrue(io, 0));
+            // A plain iterator hands out values that still have to be awaited.
+            let skip = self.emit(Op::JumpIfTrue(it + 3, 0));
+            self.emit(Op::Yield(it + 2, it + 2));
+            self.patch_here(skip);
+            exit
+        } else {
+            self.emit(Op::IterNext(it, 0))
+        };
         let try_start = self.here();
         let mark = self.push_scope();
         // A fresh binding for every iteration, so closures capture each one.
@@ -1762,10 +1788,10 @@ impl Compiler {
         }
         if func.is_generator || func.is_async {
             let g = self.alloc()?;
-            self.emit(if func.is_async {
-                Op::AsyncStart(g)
-            } else {
-                Op::GeneratorStart(g)
+            self.emit(match (func.is_async, func.is_generator) {
+                (true, true) => Op::AsyncGeneratorStart(g),
+                (true, false) => Op::AsyncStart(g),
+                _ => Op::GeneratorStart(g),
             });
             self.emit(Op::Return(g));
         }
@@ -1877,6 +1903,9 @@ impl Compiler {
                 if !self.f().is_generator {
                     return fail("yield outside of a generator");
                 }
+                if *delegate && self.f().is_async {
+                    return fail("yield* in async generators is not supported");
+                }
                 if *delegate {
                     let it = self.alloc()?;
                     self.alloc()?;
@@ -1907,7 +1936,13 @@ impl Compiler {
                             self.emit(Op::LoadUndefined(v));
                         }
                     }
-                    self.emit(Op::Yield(v, dst));
+                    if self.f().is_async {
+                        // An async generator awaits the operand, then yields the result.
+                        self.emit(Op::Yield(v, v));
+                        self.emit(Op::AsyncYield(v, dst));
+                    } else {
+                        self.emit(Op::Yield(v, dst));
+                    }
                     self.after_yield(dst, None)?;
                 }
             }
