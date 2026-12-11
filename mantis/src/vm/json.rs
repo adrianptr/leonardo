@@ -307,7 +307,7 @@ fn revive(vm: &mut Vm, holder: Value, key: Key, reviver: Value, depth: usize) ->
             let name = vm.heap.intern(&number::to_string(f64::from(i)));
             Value::string(name)
         }
-        Key::Symbol(_) => Value::UNDEFINED,
+        Key::Symbol(_) | Key::Private(_) => Value::UNDEFINED,
     };
     vm.call_value(reviver, holder, &[key_value, value])
 }
@@ -390,7 +390,7 @@ fn key_text(vm: &mut Vm, key: Key) -> Value {
             let name = vm.heap.intern(&number::to_string(f64::from(i)));
             Value::string(name)
         }
-        Key::Symbol(_) => Value::UNDEFINED,
+        Key::Symbol(_) | Key::Private(_) => Value::UNDEFINED,
     }
 }
 

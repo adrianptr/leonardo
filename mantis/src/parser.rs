@@ -687,6 +687,27 @@ impl Parser {
     }
 
     fn class_member(&mut self) -> PResult<ClassMember> {
+        if self.is_ident_named(0, "static") && self.is_punct_at(1, "{") {
+            self.advance();
+            let saved = core::mem::replace(&mut self.in_async, false);
+            let body = self.function_body();
+            self.in_async = saved;
+            let function = Function {
+                name: None,
+                params: Vec::new(),
+                rest: None,
+                body: body?,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+            };
+            return Ok(ClassMember {
+                key: PropKey::Name(String::new()),
+                is_static: true,
+                kind: MemberKind::StaticBlock,
+                value: Some(Expr::Function(Box::new(function))),
+            });
+        }
         let mut is_static = false;
         if self.is_ident_named(0, "static")
             && !self.is_punct_at(1, "(")
@@ -774,7 +795,10 @@ impl Parser {
                 self.expect_punct("]")?;
                 Ok(PropKey::Computed(Box::new(expr)))
             }
-            _ => Ok(PropKey::Name(self.name()?)),
+            _ => match self.name()? {
+                n if n.starts_with('#') => Ok(PropKey::Computed(Box::new(Expr::Ident(n)))),
+                n => Ok(PropKey::Name(n)),
+            },
         }
     }
 
@@ -1036,7 +1060,7 @@ impl Parser {
         loop {
             if self.eat_punct(".") {
                 let name = self.name()?;
-                expr = member(expr, MemberProp::Name(name), false);
+                expr = member(expr, member_prop(name), false);
             } else if self.is_punct("[") {
                 self.advance();
                 let index = self.expression()?;
@@ -1065,7 +1089,7 @@ impl Parser {
                     expr = member(expr, MemberProp::Computed(Box::new(index)), true);
                 } else {
                     let name = self.name()?;
-                    expr = member(expr, MemberProp::Name(name), true);
+                    expr = member(expr, member_prop(name), true);
                 }
             } else {
                 return Ok(expr);
@@ -1365,6 +1389,15 @@ impl Parser {
             }
             _ => self.error("invalid assignment target"),
         }
+    }
+}
+
+/// A private name (`#x`) reads the hidden variable that holds its key.
+fn member_prop(name: String) -> MemberProp {
+    if name.starts_with('#') {
+        MemberProp::Computed(Box::new(Expr::Ident(name)))
+    } else {
+        MemberProp::Name(name)
     }
 }
 

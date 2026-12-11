@@ -346,7 +346,8 @@ enum Cell {
     String(JsString),
     /// A string that is the unique cell for its text, used for property names.
     Interned(JsString),
-    Symbol(Option<Handle>),
+    /// A symbol with its description; the flag marks a private class name.
+    Symbol(Option<Handle>, bool),
     Object(Object),
     /// A mutable variable shared between closures.
     Box(Value),
@@ -453,13 +454,23 @@ impl Heap {
 
     pub fn symbol_description(&self, symbol: Handle) -> Option<Handle> {
         match &self.cells[symbol.0 as usize] {
-            Cell::Symbol(d) => *d,
+            Cell::Symbol(d, _) => *d,
             _ => None,
         }
     }
 
     pub fn alloc_symbol(&mut self, description: Option<Handle>) -> Value {
-        Value::symbol(self.alloc(Cell::Symbol(description)))
+        Value::symbol(self.alloc(Cell::Symbol(description, false)))
+    }
+
+    /// A fresh private name, the key behind a `#name` of a class.
+    pub fn alloc_private_name(&mut self) -> Value {
+        Value::symbol(self.alloc(Cell::Symbol(None, true)))
+    }
+
+    /// True when the symbol is a private class name and not a user visible symbol.
+    pub fn is_private_name(&self, symbol: Handle) -> bool {
+        matches!(self.cells[symbol.0 as usize], Cell::Symbol(_, true))
     }
 
     /// True when the string cell is the unique cell for its text.
@@ -649,7 +660,7 @@ impl Heap {
                 self.marks[slot] = true;
                 match &self.cells[slot] {
                     Cell::Free(_) | Cell::String(_) | Cell::Interned(_) => {}
-                    Cell::Symbol(description) => work.extend(*description),
+                    Cell::Symbol(description, _) => work.extend(*description),
                     Cell::Box(value) => work.extend(value.heap_handle()),
                     Cell::Object(object) => {
                         work.extend(object.proto);

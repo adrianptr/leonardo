@@ -114,6 +114,8 @@ struct FnState {
     uses_arguments: bool,
     is_generator: bool,
     is_async: bool,
+    /// Set while compiling field initializers, which cannot see the constructor's variables.
+    hide_locals: bool,
 }
 
 /// What a constructor needs to know about its class.
@@ -150,6 +152,7 @@ impl FnState {
             uses_arguments: false,
             is_generator: false,
             is_async: false,
+            hide_locals: false,
         }
     }
 
@@ -700,14 +703,16 @@ impl Compiler {
 
     fn resolve_at(&mut self, level: usize, name: &str) -> CResult<Option<Binding>> {
         let f = &self.fns[level];
-        if let Some((_, v)) = f
-            .scopes
-            .iter()
-            .rev()
-            .flat_map(|s| s.vars.iter().rev())
-            .find(|(n, _)| n == name)
-        {
-            return Ok(Some(Binding::Local(*v)));
+        if !f.hide_locals {
+            if let Some((_, v)) = f
+                .scopes
+                .iter()
+                .rev()
+                .flat_map(|s| s.vars.iter().rev())
+                .find(|(n, _)| n == name)
+            {
+                return Ok(Some(Binding::Local(*v)));
+            }
         }
         if let Some(i) = f.upvalues.iter().position(|(n, _, _)| n == name) {
             return Ok(Some(Binding::Upvalue {
@@ -2205,6 +2210,13 @@ impl Compiler {
 
     /// Defines the instance fields on `this`.
     fn field_inits(&mut self, ctx: &ClassCtx) -> CResult<()> {
+        let saved = core::mem::replace(&mut self.f().hide_locals, true);
+        let result = self.field_inits_inner(ctx);
+        self.f().hide_locals = saved;
+        result
+    }
+
+    fn field_inits_inner(&mut self, ctx: &ClassCtx) -> CResult<()> {
         for (key, init) in &ctx.fields {
             let mark = self.f().next_reg;
             let v = self.alloc()?;
@@ -2236,6 +2248,41 @@ impl Compiler {
 
     fn class(&mut self, class: &Class, dst: Reg) -> CResult<()> {
         let mark = self.f().next_reg;
+        self.f().scopes.push(Scope::default());
+        let result = self.class_in_scope(class, dst, mark);
+        self.f().scopes.pop();
+        self.f().next_reg = mark;
+        result
+    }
+
+    /// Declares one hidden variable per private name, holding its key.
+    fn private_names(&mut self, class: &Class) -> CResult<()> {
+        let mut names: Vec<&str> = Vec::new();
+        for m in &class.members {
+            if let PropKey::Computed(c) = &m.key {
+                if let Expr::Ident(n) = &**c {
+                    if n.starts_with('#') && !names.contains(&n.as_str()) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        for name in names {
+            let reg = self.alloc()?;
+            self.emit(Op::NewPrivate(reg));
+            self.declare(name, reg, true, true)?;
+        }
+        Ok(())
+    }
+
+    fn class_in_scope(&mut self, class: &Class, dst: Reg, mark: u32) -> CResult<()> {
+        self.private_names(class)?;
+        // Inside the class its own name is a constant binding to the class.
+        if let Some(name) = &class.name {
+            let reg = self.alloc()?;
+            self.emit(Op::LoadUndefined(reg));
+            self.declare(name, reg, true, true)?;
+        }
         let ctor = self.alloc()?;
         let proto = self.alloc()?;
         let derived = class.superclass.is_some();
@@ -2251,7 +2298,7 @@ impl Compiler {
             .members
             .iter()
             .find(|m| m.kind == MemberKind::Constructor && !m.is_static);
-        let func = match declared.and_then(|m| m.value.as_ref()) {
+        let mut func = match declared.and_then(|m| m.value.as_ref()) {
             Some(Expr::Function(f)) => (**f).clone(),
             _ => Function {
                 name: None,
@@ -2271,6 +2318,7 @@ impl Compiler {
                 is_async: false,
             },
         };
+        func.name = class.name.clone();
         let fields = class
             .members
             .iter()
@@ -2280,6 +2328,11 @@ impl Compiler {
         let ctx = Rc::new(ClassCtx { derived, fields });
         let index = self.function_in(&func, false, Some(ctx))?;
         self.emit(Op::Closure(ctor, index));
+        if let Some(name) = &class.name {
+            if let Some(binding) = self.resolve(name)? {
+                self.write_binding(binding, ctor);
+            }
+        }
         self.emit(Op::NewObject(proto));
         if let Some(sup) = sup {
             let t = self.alloc()?;
@@ -2298,6 +2351,16 @@ impl Compiler {
             let inner = self.f().next_reg;
             match m.kind {
                 MemberKind::Constructor => {}
+                MemberKind::StaticBlock => {
+                    let Some(value) = &m.value else { continue };
+                    let fr = self.expr(value)?;
+                    self.emit(Op::SetHome(fr, ctor));
+                    let first = self.alloc()?;
+                    let this = self.alloc()?;
+                    self.emit(Op::Move(first, fr));
+                    self.emit(Op::Move(this, ctor));
+                    self.emit(Op::Call(first, first, 0));
+                }
                 MemberKind::Method => {
                     let Some(value) = &m.value else { continue };
                     let fr = self.expr(value)?;

@@ -182,6 +182,10 @@ fn restrict(vm: &mut Vm, args: &[Value], level: Level) -> RResult<Value> {
     if level != Level::PreventExtensions {
         let keys: Vec<PropertyKey> = object.own_keys().collect();
         for k in keys {
+            // Private class fields stay as they are.
+            if matches!(k, PropertyKey::Symbol(s) if vm.heap.is_private_name(s)) {
+                continue;
+            }
             let Some(p) = vm.heap.object(h).get_own(k).copied() else {
                 continue;
             };
@@ -219,6 +223,7 @@ fn is_restricted(vm: &mut Vm, args: &[Value], level: Level) -> RResult<Value> {
         }
     }
     let restricted = object.own_keys().all(|k| match object.get_own(k) {
+        _ if matches!(k, PropertyKey::Symbol(s) if vm.heap.is_private_name(s)) => true,
         Some(Property::Data { flags, .. }) => {
             flags & CONFIGURABLE == 0 && (level == Level::Seal || flags & WRITABLE == 0)
         }

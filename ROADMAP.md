@@ -27,7 +27,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Exceptions: throw, try, catch, finally (including return, break and continue through finally), Error types as catchable objects, uncaught errors returned to the host, instruction budget (fuel) that ends runaway scripts uncatchably, limits on string and array sizes, fuzz test with random programs
 - [ ] Resilience follow ups: heap memory quota with an out of memory error, stack traces in errors, structured fuzzing of valid programs, auditing the remaining internal invariants that can still panic
 - [x] Classes (constructors, methods, getters and setters, static members, fields, extends, super calls and super member access, class constructors need new) and spread in calls
-- [ ] Class gaps to close later: private fields, static blocks, named class expression inner binding, subclassing native Array and Map, field initializers see constructor parameters
+- [x] Class gaps closed: private fields, methods and accessors (including static and the `#x in o` check), static blocks, named class expression inner binding, subclassing native Array and Map, field initializers no longer see constructor parameters, function name and length
+- [ ] Class details left for later: computed field keys are evaluated per instance, `this` inside static field initializers, private names are also found through the prototype chain, double initialization of a private field is not rejected
 - [x] Switch statements and untagged template literals (tagged templates still missing)
 - [x] Destructuring (declarations, assignments, parameters, nested, defaults, rest) and for-in and for-of over arrays and strings
 - [x] Symbols (Symbol(), Symbol.iterator), the iterator protocol for for-of, spread and destructuring, and the arguments object

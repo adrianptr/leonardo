@@ -137,6 +137,8 @@ pub enum MemberKind {
     Get,
     Set,
     Field,
+    /// A `static { }` block, held as a function without parameters.
+    StaticBlock,
 }
 
 #[derive(Debug, Clone, PartialEq)]

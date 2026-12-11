@@ -118,6 +118,8 @@ enum Key {
     /// An interned string.
     Name(Handle),
     Symbol(Handle),
+    /// A private class name, only reachable through its own accessors.
+    Private(Handle),
 }
 
 /// The built in objects and the names the machine needs often.
@@ -653,6 +655,14 @@ impl Vm {
                     let (this, result) = (reg!(t), reg!(r));
                     if let (Some(a), Some(b)) = (this.as_object(), result.as_object()) {
                         if a != b {
+                            // A native parent that builds its own object, like Array,
+                            // gives the new object its contents.
+                            if matches!(self.heap.object(a).kind, ObjectKind::Ordinary) {
+                                if let ObjectKind::Array(items) = &self.heap.object(b).kind {
+                                    let items = items.clone();
+                                    self.heap.object_mut(a).kind = ObjectKind::Array(items);
+                                }
+                            }
                             let all: Vec<(PropertyKey, Property)> = {
                                 let from = self.heap.object(b);
                                 from.own_keys()
@@ -946,12 +956,21 @@ impl Vm {
                 Op::GetElem(d, o, kr) => {
                     let obj = reg!(o);
                     let key = self.key_of(reg!(kr))?;
-                    reg!(d) = self.get_value(obj, key)?;
+                    reg!(d) = match key {
+                        Key::Private(h) => self.private_get(obj, h)?,
+                        _ => self.get_value(obj, key)?,
+                    };
                 }
                 Op::SetElem(o, kr, s) => {
                     let (obj, v) = (reg!(o), reg!(s));
                     let key = self.key_of(reg!(kr))?;
-                    self.set_value(obj, key, v)?;
+                    match key {
+                        Key::Private(h) => self.private_set(obj, h, v)?,
+                        _ => self.set_value(obj, key, v)?,
+                    }
+                }
+                Op::NewPrivate(d) => {
+                    reg!(d) = self.heap.alloc_private_name();
                 }
                 Op::InitProp(o, k, s) => {
                     let h = reg!(o)
@@ -1425,7 +1444,7 @@ impl Vm {
     fn pkey(&mut self, key: Key) -> PropertyKey {
         match key {
             Key::Name(h) => PropertyKey::String(h),
-            Key::Symbol(h) => PropertyKey::Symbol(h),
+            Key::Symbol(h) | Key::Private(h) => PropertyKey::Symbol(h),
             Key::Index(i) => PropertyKey::String(self.heap.intern(&number::to_string(i as f64))),
         }
     }
@@ -1447,7 +1466,14 @@ impl Vm {
                     None => Key::Name(self.heap.intern_cell(h)),
                 })
             }
-            Some(Kind::Symbol) => Ok(Key::Symbol(v.heap_handle().unwrap())),
+            Some(Kind::Symbol) => {
+                let h = v.heap_handle().unwrap();
+                Ok(if self.heap.is_private_name(h) {
+                    Key::Private(h)
+                } else {
+                    Key::Symbol(h)
+                })
+            }
             _ => {
                 let units = self.to_string_units(v)?;
                 Ok(match parse_index(&units) {
@@ -1518,6 +1544,17 @@ impl Vm {
                     };
                 }
                 None => {}
+            }
+            if o == start {
+                if let (ObjectKind::Function(f), Key::Name(n)) = (&self.heap.object(o).kind, key) {
+                    if n == self.realm.name {
+                        let name = f.proto.name.clone().unwrap_or_default();
+                        return Ok(self.heap.alloc_string(&name));
+                    }
+                    if n == self.realm.length {
+                        return Ok(Value::number(f64::from(f.proto.num_params)));
+                    }
+                }
             }
             if key == Key::Name(self.realm.prototype) {
                 if let ObjectKind::Function(f) = &self.heap.object(o).kind {
@@ -1660,26 +1697,85 @@ impl Vm {
     /// Defines an own enumerable data property, as object literals do.
     fn define_data(&mut self, h: Handle, key: Key, value: Value) {
         let k = self.pkey(key);
-        self.heap.define(
-            h,
-            k,
-            Property::Data {
-                value,
-                flags: DEFAULT_FLAGS,
-            },
-        );
+        // A private field is writable but never listed.
+        let flags = if matches!(key, Key::Private(_)) {
+            WRITABLE
+        } else {
+            DEFAULT_FLAGS
+        };
+        self.heap.define(h, k, Property::Data { value, flags });
     }
 
     fn define_method(&mut self, h: Handle, key: Key, value: Value) {
         let k = self.pkey(key);
-        self.heap.define(
-            h,
-            k,
-            Property::Data {
-                value,
-                flags: WRITABLE | CONFIGURABLE,
-            },
-        );
+        // A private method cannot be assigned.
+        let flags = if matches!(key, Key::Private(_)) {
+            0
+        } else {
+            WRITABLE | CONFIGURABLE
+        };
+        self.heap.define(h, k, Property::Data { value, flags });
+    }
+
+    /// Reads a private member from the object or its prototype chain, where
+    /// private methods and accessors live.
+    fn private_get(&mut self, obj: Value, name: Handle) -> RResult<Value> {
+        let Some(h) = obj.as_object() else {
+            return Err(RuntimeError::Type(
+                "cannot read a private member of a non object",
+            ));
+        };
+        let k = PropertyKey::Symbol(name);
+        let mut current = Some(h);
+        while let Some(o) = current {
+            match self.heap.object(o).get_own(k).copied() {
+                Some(Property::Data { value, .. }) => return Ok(value),
+                Some(Property::Accessor { get, .. }) => {
+                    if get.is_undefined() {
+                        return Err(RuntimeError::Type("private accessor has no getter"));
+                    }
+                    return self.call_value(get, obj, &[]);
+                }
+                None => {}
+            }
+            current = self.heap.object(o).proto;
+        }
+        Err(RuntimeError::Type(
+            "object does not have the private member",
+        ))
+    }
+
+    fn private_set(&mut self, obj: Value, name: Handle, value: Value) -> RResult<()> {
+        let Some(h) = obj.as_object() else {
+            return Err(RuntimeError::Type(
+                "cannot write a private member of a non object",
+            ));
+        };
+        let k = PropertyKey::Symbol(name);
+        let mut current = Some(h);
+        while let Some(o) = current {
+            match self.heap.object(o).get_own(k).copied() {
+                Some(Property::Data { flags, .. }) => {
+                    if o != h || flags & WRITABLE == 0 {
+                        return Err(RuntimeError::Type("private method is not writable"));
+                    }
+                    self.heap.define(h, k, Property::Data { value, flags });
+                    return Ok(());
+                }
+                Some(Property::Accessor { set, .. }) => {
+                    if set.is_undefined() {
+                        return Err(RuntimeError::Type("private accessor has no setter"));
+                    }
+                    self.call_value(set, obj, &[value])?;
+                    return Ok(());
+                }
+                None => {}
+            }
+            current = self.heap.object(o).proto;
+        }
+        Err(RuntimeError::Type(
+            "object does not have the private member",
+        ))
     }
 
     fn define_accessor(&mut self, h: Handle, key: Key, func: Value, is_setter: bool) {
@@ -1701,7 +1797,11 @@ impl Vm {
             Property::Accessor {
                 get,
                 set,
-                flags: ENUMERABLE | CONFIGURABLE,
+                flags: if matches!(key, Key::Private(_)) {
+                    0
+                } else {
+                    ENUMERABLE | CONFIGURABLE
+                },
             },
         );
     }
@@ -4843,6 +4943,89 @@ mod tests {
         );
         assert_eq!(run("function g(x) { switch (x) { case 1: let y = 5; return y; } return 0; } g(1) + g(2)"), "5");
         assert_eq!(run("switch (3) {}  7"), "7");
+    }
+
+    #[test]
+    fn private_class_members() {
+        assert_eq!(
+            run("class C { #n = 5; get() { return this.#n; } inc() { this.#n++; this.#n += 2; return this.#n; } } let c = new C(); c.inc() + ',' + c.get()"),
+            "8,8"
+        );
+        // Private names are invisible from the outside.
+        assert_eq!(
+            run("class C { #n = 1; pub = 2; } let c = new C(); Object.keys(c).join() + JSON.stringify(c) + Object.getOwnPropertyNames(c).join()"),
+            "pub{\"pub\":2}pub"
+        );
+        // Private methods, accessors and static members.
+        assert_eq!(
+            run("class C { #m() { return 3; } get #v() { return 4; } set #v(x) { this.w = x; } static #s = 6; static #sm() { return C.#s; } t() { this.#v = 9; return this.#m() + this.#v + C.#sm() + this.w; } } new C().t()"),
+            "22"
+        );
+        // Fields see each other and the constructor arguments are not required.
+        assert_eq!(
+            run("class C { #a = 1; #b = this.#a + 1; r() { return this.#b; } } new C().r()"),
+            "2"
+        );
+        // Brand checks.
+        assert_eq!(
+            run("class C { #n = 1; static read(o) { return o.#n; } static has(o) { return #n in o; } } let r = []; r.push(C.has(new C()), C.has({})); try { C.read({}); } catch (e) { r.push(e instanceof TypeError); } r.join()"),
+            "true,false,true"
+        );
+        // A method cannot be assigned and each class evaluation has its own names.
+        assert_eq!(
+            run("class C { #m() {} f() { this.#m = 1; } } let r; try { new C().f(); } catch (e) { r = e instanceof TypeError; } r"),
+            "true"
+        );
+        assert_eq!(
+            run("function make() { return class { #x = 1; static get(o) { return o.#x; } }; } let A = make(), B = make(); let r; try { A.get(new B()); } catch (e) { r = 'no'; } r"),
+            "no"
+        );
+        // Inheritance and nested closures.
+        assert_eq!(
+            run("class A { #p = 1; getP() { return (() => this.#p)(); } } class B extends A { #q = 2; sum() { return this.getP() + this.#q; } } new B().sum()"),
+            "3"
+        );
+        assert_eq!(
+            run("class C { #n = 1; } let c = Object.freeze(new C()); 'ok'"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn class_static_blocks_and_inner_name() {
+        assert_eq!(
+            run("let log = []; class C { static a = log.push('a'); static { log.push('b'); C.x = 7; } static c = log.push('c'); } log.join() + C.x"),
+            "a,b,c7"
+        );
+        assert_eq!(
+            run("let o = class Inner { who() { return Inner.name + typeof Inner; } }; new o().who() + typeof Inner"),
+            "Innerfunctionundefined"
+        );
+        assert_eq!(
+            run("class A { static make() { return new A(); } } let B = A; A = null; B.make() instanceof B"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn class_native_parents_and_scoping() {
+        assert_eq!(
+            run("class L extends Array { sum() { return this.reduce((a, b) => a + b, 0); } } let l = new L(); l.push(1, 2, 3); l.sum() + ',' + l.length + ',' + Array.isArray(l) + ',' + (l instanceof L)"),
+            "6,3,true,true"
+        );
+        assert_eq!(
+            run("class M extends Map { n() { return this.size; } } let m = new M(); m.set(1, 2); m.n() + ',' + (m instanceof Map)"),
+            "1,true"
+        );
+        // Field initializers do not see the constructor parameters.
+        assert_eq!(
+            run("let x = 5; class A { f = x; constructor(x) { this.g = x; } } new A(9).f + ',' + new A(9).g"),
+            "5,9"
+        );
+        assert_eq!(
+            run("function f(a, b) {} f.name + f.length + (class K {}).name"),
+            "f2K"
+        );
     }
 
     #[test]

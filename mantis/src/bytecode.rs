@@ -106,6 +106,8 @@ pub enum Op {
     NewObject(Reg),
     /// `NewRegExp(dst, pattern, flags)` with both operands strings in registers.
     NewRegExp(Reg, Reg, Reg),
+    /// `NewPrivate(dst)` makes the key of a private class name.
+    NewPrivate(Reg),
     NewArray(Reg),
     /// `ArrayPush(array, src)`
     ArrayPush(Reg, Reg),

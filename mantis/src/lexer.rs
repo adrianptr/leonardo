@@ -212,6 +212,15 @@ impl<'a> Lexer<'a> {
         if is_id_start(c) {
             return Ok(self.identifier());
         }
+        if c == '#' && self.rest[1..].starts_with(is_id_start) {
+            // A private name is an identifier that keeps its `#`.
+            self.bump();
+            return Ok(match self.identifier() {
+                TokenKind::Identifier(name) => TokenKind::Identifier(alloc::format!("#{name}")),
+                TokenKind::Keyword(name) => TokenKind::Identifier(alloc::format!("#{name}")),
+                other => other,
+            });
+        }
         if c.is_ascii_digit()
             || (c == '.' && self.rest[1..].starts_with(|d: char| d.is_ascii_digit()))
         {
