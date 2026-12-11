@@ -83,6 +83,14 @@ impl Vm {
                 out.push_str(&alloc::format!("[Function: {}]", n.name));
                 return;
             }
+            ObjectKind::Proxy(p) => {
+                // A proxy shows what it stands for.
+                match p.target {
+                    Some(t) => self.inspect(Value::object(t), depth, seen, out),
+                    None => out.push_str("<revoked proxy>"),
+                }
+                return;
+            }
             ObjectKind::Buffer(bytes) => {
                 out.push_str(&alloc::format!(
                     "ArrayBuffer {{ byteLength: {} }}",

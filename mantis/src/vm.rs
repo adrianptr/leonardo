@@ -30,6 +30,7 @@ mod memory;
 mod modules;
 mod numbers;
 mod objects;
+mod proxy;
 mod reflect;
 mod regexp;
 mod strings;
@@ -1397,6 +1398,11 @@ impl Vm {
                             closure = Some(handle);
                         }
                         Callable::Native(func) => {
+                            if proxy::is_function_proxy(self, callee) {
+                                let args = self.stack[args_at..args_at + argc as usize].to_vec();
+                                reg!(d) = proxy::proxy_construct(self, callee, &args)?;
+                                continue;
+                            }
                             let Some(callee_obj) = callee.as_object() else {
                                 return Err(RuntimeError::Type("value is not a constructor"));
                             };
@@ -1851,10 +1857,14 @@ impl Vm {
         let mut pk: Option<PropertyKey> = None;
         let mut current = Some(start);
         while let Some(o) = current {
-            if let (ObjectKind::Typed(_), Key::Index(i)) = (&self.heap.object(o).kind, key) {
-                return Ok(self
-                    .typed_element(o, i as usize)
-                    .unwrap_or(Value::UNDEFINED));
+            match (&self.heap.object(o).kind, key) {
+                (ObjectKind::Proxy(_), _) => return self.proxy_get(o, key, receiver),
+                (ObjectKind::Typed(_), Key::Index(i)) => {
+                    return Ok(self
+                        .typed_element(o, i as usize)
+                        .unwrap_or(Value::UNDEFINED));
+                }
+                _ => {}
             }
             if let ObjectKind::Array(items) = &self.heap.object(o).kind {
                 match key {
@@ -1974,8 +1984,12 @@ impl Vm {
     }
 
     fn object_set(&mut self, h: Handle, key: Key, value: Value, receiver: Value) -> RResult<()> {
-        if let (ObjectKind::Typed(_), Key::Index(i)) = (&self.heap.object(h).kind, key) {
-            return self.typed_store(h, i as usize, value);
+        match (&self.heap.object(h).kind, key) {
+            (ObjectKind::Proxy(_), _) => return self.proxy_set(h, key, value, receiver),
+            (ObjectKind::Typed(_), Key::Index(i)) => {
+                return self.typed_store(h, i as usize, value);
+            }
+            _ => {}
         }
         if let ObjectKind::Array(_) = self.heap.object(h).kind {
             match key {
@@ -2176,6 +2190,9 @@ impl Vm {
             }
             return Ok(true);
         };
+        if self.is_proxy(h) {
+            return self.proxy_delete(h, key);
+        }
         if let (ObjectKind::Array(items), Key::Index(i)) = (&mut self.heap.object_mut(h).kind, key)
         {
             if let Some(slot) = items.get_mut(i as usize) {
@@ -2191,8 +2208,10 @@ impl Vm {
         let mut pk: Option<PropertyKey> = None;
         let mut current = Some(h);
         while let Some(o) = current {
-            if let (ObjectKind::Typed(t), Key::Index(i)) = (&self.heap.object(o).kind, key) {
-                return (i as usize) < t.length;
+            match (&self.heap.object(o).kind, key) {
+                (ObjectKind::Proxy(_), _) => return self.proxy_has(o, key),
+                (ObjectKind::Typed(t), Key::Index(i)) => return (i as usize) < t.length,
+                _ => {}
             }
             if let ObjectKind::Array(items) = &self.heap.object(o).kind {
                 match key {
@@ -2219,6 +2238,9 @@ impl Vm {
 
     /// The own enumerable properties of an object as (key, value or getter) pairs.
     fn own_enumerable(&mut self, h: Handle) -> Vec<(PropertyKey, Property)> {
+        if self.is_proxy(h) {
+            return self.proxy_enumerable(h);
+        }
         let mut out = Vec::new();
         let typed = self.typed_values(h);
         let array_items = match &self.heap.object(h).kind {
@@ -2836,6 +2858,7 @@ impl Vm {
         typed::install(self);
         reflect::install(self);
         extras::install(self);
+        proxy::install(self);
     }
 
     // Conversions
@@ -3003,6 +3026,7 @@ impl Vm {
                         }
                         Ok(out)
                     }
+                    ObjectKind::Proxy(_) => text("[object Object]"),
                     ObjectKind::Buffer(_) => text("[object ArrayBuffer]"),
                     ObjectKind::DataView(_) => text("[object DataView]"),
                     ObjectKind::Generator(_) => text("[object Generator]"),
@@ -3135,6 +3159,11 @@ fn builtin_apply(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
 }
 
 fn this_array(vm: &mut Vm, this: Value) -> RResult<Handle> {
+    // The methods work on the array behind a proxy.
+    let this = match this.as_object().map(|h| &vm.heap.object(h).kind) {
+        Some(ObjectKind::Proxy(p)) => p.target.map_or(this, Value::object),
+        _ => this,
+    };
     this.as_object()
         .filter(|h| matches!(vm.heap.object(*h).kind, ObjectKind::Array(_)))
         .ok_or(RuntimeError::Type("this is not an array"))
@@ -6042,6 +6071,20 @@ mod tests {
             run_async("async function* inner() { const a = yield 'q1'; out.push('got ' + a); const b = yield 'q2'; out.push('got ' + b); } async function* outer() { yield* inner(); } (async () => { const g = outer(); await g.next(); await g.next('A'); await g.next('B'); })();"),
             "got A,got B"
         );
+    }
+
+    #[test]
+    fn proxies_intercept_operations() {
+        assert_eq!(
+            run("const log = []; const p = new Proxy({ a: 1 }, { get(t, k, r) { log.push('get ' + String(k)); return k in t ? t[k] : 'none'; }, set(t, k, v) { log.push('set ' + k); t[k] = v * 2; return true; }, has(t, k) { return k === 'magic' || k in t; }, deleteProperty(t, k) { log.push('del ' + k); return delete t[k]; } }); p.b = 5; [p.a, p.b, p.zzz, 'magic' in p, 'a' in p, 'q' in p, delete p.a, p.a, log.length] + ''"),
+            "1,10,none,true,true,false,true,none,6"
+        );
+        assert_eq!(run("const p = new Proxy({ x: 1, y: 2 }, {}); p.z = 3; Object.keys(p) + '|' + JSON.stringify(p) + '|' + p.x"), "x,y,z|{\"x\":1,\"y\":2,\"z\":3}|1");
+        assert_eq!(run("const p = new Proxy({}, { ownKeys() { return ['a', 'b']; }, get(t, k) { return k.toUpperCase(); } }); Object.keys(p) + ',' + Reflect.ownKeys(p) + ',' + p.a"), "a,b,a,b,A");
+        assert_eq!(run("const f = new Proxy(function (a, b) { return a + b; }, { apply(t, th, args) { return t(...args) * 10; } }); f(1, 2) + ',' + typeof f"), "30,function");
+        assert_eq!(run("class A { constructor(x) { this.x = x; } } const P = new Proxy(A, { construct(t, args) { return new t(args[0] + 1); } }); new P(1).x"), "2");
+        assert_eq!(run("const { proxy, revoke } = Proxy.revocable({ a: 1 }, {}); const before = proxy.a; revoke(); let e; try { proxy.a; } catch (x) { e = x instanceof TypeError; } before + ',' + e"), "1,true");
+        assert_eq!(run("const t = []; const p = new Proxy(t, {}); p.push(1); p.push(2); p.length + ',' + t.length + ',' + p[1]"), "2,2,2");
     }
 
     #[test]

@@ -100,6 +100,9 @@ pub(super) fn construct_value(vm: &mut Vm, callee: Value, args: &[Value]) -> RRe
             vm.call_value_with(callee, Value::object(object), args, true)
         }
         Callable::Native(_) => {
+            if super::proxy::is_function_proxy(vm, callee) {
+                return super::proxy::proxy_construct(vm, callee, args);
+            }
             let protov = vm.object_get(handle, Key::Name(vm.realm.prototype), callee)?;
             let proto = protov.as_object().unwrap_or(vm.realm.object_prototype);
             let object = Value::object(vm.heap.alloc_object(Some(proto)));

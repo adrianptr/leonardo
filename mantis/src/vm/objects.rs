@@ -433,6 +433,12 @@ pub(super) fn own_symbols(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<
 
 pub(super) fn get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let h = require_object(arg(args, 0), "argument is not an object")?;
+    if vm.is_proxy(h) {
+        let keys = vm.proxy_own_keys(h)?;
+        return Ok(Value::object(
+            vm.heap.alloc_array(Some(vm.realm.array_prototype), keys),
+        ));
+    }
     let mut names: Vec<Value> = Vec::new();
     if let ObjectKind::Array(items) = &vm.heap.object(h).kind {
         let len = items.len();

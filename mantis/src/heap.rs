@@ -167,6 +167,15 @@ pub enum ObjectKind {
     Typed(Box<TypedData>),
     /// A DataView, a window of bytes over a buffer.
     DataView(Box<ViewData>),
+    /// A Proxy of an object. Proxies of functions are native functions instead.
+    Proxy(Box<ProxyData>),
+}
+
+/// The target and handler of a Proxy, both `None` once it was revoked.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyData {
+    pub target: Option<Handle>,
+    pub handler: Option<Handle>,
 }
 
 /// The element type of a typed array.
@@ -905,6 +914,10 @@ impl Heap {
                             }
                             ObjectKind::CollectionIter(i) => work.push(i.collection),
                             ObjectKind::Typed(t) => work.push(t.buffer),
+                            ObjectKind::Proxy(p) => {
+                                work.extend(p.target);
+                                work.extend(p.handler);
+                            }
                             ObjectKind::DataView(d) => work.push(d.buffer),
                             ObjectKind::Wrapper(v) => work.extend(v.heap_handle()),
                             ObjectKind::ListIter(i) => work.extend(i.source.heap_handle()),
