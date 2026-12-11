@@ -18,11 +18,12 @@ pub fn clear_console() {
     CONSOLE.store(0, Ordering::Relaxed);
 }
 
-/// Prints text on the console, or on the serial port when there is no console.
+/// Prints text on the console, or on the serial port and the screen when there is no console.
 pub fn print(text: &str) {
     let console = CONSOLE.load(Ordering::Relaxed);
     if console == 0 {
         serial_print(text);
+        crate::framebuffer::print(text);
     } else {
         // SAFETY: the value was stored from a `fn(&str)` by `set_console`.
         let console: fn(&str) = unsafe { core::mem::transmute(console) };

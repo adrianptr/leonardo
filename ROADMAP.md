@@ -66,7 +66,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 
 - [ ] Keyboard and mouse
 - [ ] Storage
-- [ ] Framebuffer display
+- [x] Framebuffer text console (GOP framebuffer, 8 by 16 bitmap font, scrolling) used for kernel output after the firmware services end
+- [ ] Framebuffer display (drawing primitives, modes, double buffering, a driver written in JavaScript on top of the native console)
 - [ ] Network
 - [ ] GPU
 

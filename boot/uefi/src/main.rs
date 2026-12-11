@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicPtr, Ordering};
+use leonardo_kernel::framebuffer::{Framebuffer, PixelFormat};
 use leonardo_kernel::host;
 
 /// The system boot script, compiled into the image.
@@ -64,6 +65,88 @@ pub struct BootServices {
     unused_after_exit: [usize; 2],
     set_watchdog_timer:
         extern "efiapi" fn(timeout: usize, code: u64, data_size: usize, data: *const u16) -> usize,
+    // Entries 30 to 36.
+    unused_protocols: [usize; 7],
+    locate_protocol: extern "efiapi" fn(
+        protocol: *const Guid,
+        registration: *mut c_void,
+        interface: *mut *mut c_void,
+    ) -> usize,
+}
+
+#[repr(C)]
+pub struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GRAPHICS_OUTPUT_PROTOCOL: Guid = Guid {
+    data1: 0x9042_a9de,
+    data2: 0x23dc,
+    data3: 0x4a38,
+    data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+
+#[repr(C)]
+struct GraphicsModeInfo {
+    version: u32,
+    horizontal: u32,
+    vertical: u32,
+    pixel_format: u32,
+    pixel_info: [u32; 4],
+    pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+struct GraphicsMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const GraphicsModeInfo,
+    info_size: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct GraphicsOutput {
+    query_mode: usize,
+    set_mode: usize,
+    blt: usize,
+    mode: *const GraphicsMode,
+}
+
+/// Finds the framebuffer that the firmware set up, if it has one the kernel can draw on.
+fn find_framebuffer(services: &BootServices) -> Option<Framebuffer> {
+    let mut interface: *mut c_void = core::ptr::null_mut();
+    let status = (services.locate_protocol)(
+        &GRAPHICS_OUTPUT_PROTOCOL,
+        core::ptr::null_mut(),
+        &mut interface,
+    );
+    if status != 0 || interface.is_null() {
+        return None;
+    }
+    // SAFETY: the firmware returned a valid graphics output protocol, which stays
+    // valid while the boot services run, and the mode data is read right away.
+    let (mode, info) = unsafe {
+        let gop = &*(interface as *const GraphicsOutput);
+        let mode = &*gop.mode;
+        (mode, &*mode.info)
+    };
+    let format = match info.pixel_format {
+        0 => PixelFormat::Rgb,
+        1 => PixelFormat::Bgr,
+        _ => return None,
+    };
+    Some(Framebuffer {
+        base: mode.frame_buffer_base as usize,
+        width: info.horizontal as usize,
+        height: info.vertical as usize,
+        stride: info.pixels_per_scan_line as usize,
+        format,
+    })
 }
 
 #[repr(C)]
@@ -195,11 +278,18 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
         halt();
     }
     host::print("Leaving the firmware services\n");
+    let framebuffer = find_framebuffer(services);
     if !leave_firmware(image, services) {
         host::print("The firmware did not let go\n");
         halt();
     }
     host::clear_console();
+    if let Some(fb) = framebuffer {
+        // SAFETY: the firmware reported this memory as the screen, it stays mapped
+        // after the boot services end and nothing else uses it.
+        unsafe { leonardo_kernel::framebuffer::init(fb) };
+    }
+    host::print(BANNER);
     leonardo_kernel::start(BOOT_SCRIPT)
 }
 
