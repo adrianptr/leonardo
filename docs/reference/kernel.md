@@ -28,7 +28,7 @@ What the firmware tables say about the processors. Nothing here starts a core, i
 
 ### Kernel.cpu.info()
 
-Returns an object with `cpus` (processors listed), `enabled` (the ones the firmware allows), `localApic` (address of the local interrupt controllers), `ioApics` and `overrides` (remapped legacy interrupts). Returns null when the firmware gave no tables.
+Returns an object with `apic` (true when the interrupt controllers of the board run in place of the legacy controller and timer), `cpus` (processors listed), `enabled` (the ones the firmware allows), `localApic` (address of the local interrupt controllers), `ioApics` and `overrides` (remapped legacy interrupts). Returns null when the firmware gave no tables.
 
 ### Kernel.cpu.list()
 

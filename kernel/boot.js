@@ -3,6 +3,7 @@
 console.log("Hello from JavaScript");
 const machine = Kernel.cpu.info();
 console.log(machine ? "Processors " + machine.enabled + " of " + machine.cpus : "No processor tables");
+console.log("Interrupt controller", machine && machine.apic ? "apic" : "legacy");
 
 // Errors carry stack traces once the debug module is loaded.
 Mantis.require("debug");

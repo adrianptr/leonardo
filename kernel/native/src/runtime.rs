@@ -48,7 +48,7 @@ pub fn install(vm: &mut Vm) {
         let Some(machine) = crate::acpi::machine() else {
             return Ok(Value::NULL);
         };
-        Ok(vm.host_record(&[
+        let record = vm.host_record(&[
             ("cpus", machine.cpus.len() as f64),
             (
                 "enabled",
@@ -57,7 +57,9 @@ pub fn install(vm: &mut Vm) {
             ("localApic", machine.local_apic as f64),
             ("ioApics", machine.io_apics.len() as f64),
             ("overrides", machine.overrides.len() as f64),
-        ]))
+        ]);
+        vm.host_set(record, "apic", Value::bool(crate::apic::active()));
+        Ok(record)
     });
     let io = vm.host_child(kernel, "io");
     vm.host_function(io, "inb", |vm, _, a| {

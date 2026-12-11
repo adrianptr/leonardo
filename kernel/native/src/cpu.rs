@@ -55,7 +55,7 @@ pub fn inl(port: u16) -> u32 {
     value
 }
 
-fn rdmsr(msr: u32) -> u64 {
+pub(crate) fn rdmsr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: the callers read model specific registers that exist on x86_64.
     unsafe {
@@ -64,7 +64,7 @@ fn rdmsr(msr: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
-fn wrmsr(msr: u32, value: u64) {
+pub(crate) fn wrmsr(msr: u32, value: u64) {
     // SAFETY: the callers write registers that exist on x86_64.
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack));
@@ -395,6 +395,10 @@ const PIC2_COMMAND: u16 = 0xA0;
 const PIC2_DATA: u16 = 0xA1;
 
 pub(crate) fn end_of_interrupt(irq: u8) {
+    if crate::apic::active() {
+        crate::apic::end_of_interrupt();
+        return;
+    }
     if irq >= 8 {
         outb(PIC2_COMMAND, 0x20);
     }
@@ -418,6 +422,10 @@ fn init_pic() {
 
 /// Lets the interrupt of a legacy device reach the processor.
 pub fn enable_irq(irq: u8) {
+    if crate::apic::active() {
+        crate::apic::enable_irq(irq);
+        return;
+    }
     let (port, bit) = if irq < 8 {
         (PIC1_DATA, irq)
     } else {
@@ -428,6 +436,10 @@ pub fn enable_irq(irq: u8) {
 
 /// Stops the interrupt of a legacy device.
 pub fn disable_irq(irq: u8) {
+    if crate::apic::active() {
+        crate::apic::disable_irq(irq);
+        return;
+    }
     let (port, bit) = if irq < 8 {
         (PIC1_DATA, irq)
     } else {
@@ -582,8 +594,12 @@ pub fn init() {
     load_segments();
     init_idt();
     init_pic();
-    init_timer();
-    enable_irq(0);
+    // The controllers of the board and their timer when the tables describe
+    // them, the legacy ones otherwise.
+    if !crate::apic::init(TIMER_HZ) {
+        init_timer();
+        enable_irq(0);
+    }
 }
 
 /// Raises a breakpoint exception, which the kernel handles and returns from.

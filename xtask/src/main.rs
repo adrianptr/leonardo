@@ -175,6 +175,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Processors 4 of 4") {
         return Err("the processor tables were not read".into());
     }
+    if !log.contains("Interrupt controller apic") {
+        return Err("the kernel did not switch to the apic".into());
+    }
     if !log.contains("Kernel page tables active") {
         return Err("the kernel did not switch to its own page tables".into());
     }

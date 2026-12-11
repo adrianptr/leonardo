@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+const NO_CACHE: u64 = (1 << 3) | (1 << 4);
 const HUGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
@@ -510,4 +511,26 @@ impl Drop for AddressSpace {
             memory::free_pages(table, 1);
         }
     }
+}
+
+/// Maps the page of a device register area so that the processor does not
+/// cache it. Returns false when the kernel does not run on its own tables.
+pub fn map_device(address: usize) -> bool {
+    if !active() {
+        return false;
+    }
+    let page = address & !(PAGE_SIZE - 1);
+    let _guard = crate::preempt::Guard::new();
+    // SAFETY: the tables are live, and the page is mapped first when it is not.
+    unsafe {
+        if !map_range(page, PAGE_SIZE) {
+            return false;
+        }
+        let Some(slot) = page_entry(page) else {
+            return false;
+        };
+        slot.write(page as u64 | PRESENT | WRITE | NO_EXECUTE | NO_CACHE);
+    }
+    flush(page);
+    true
 }
