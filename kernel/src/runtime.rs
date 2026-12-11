@@ -1,7 +1,7 @@
 //! The bridge between the native kernel and the JavaScript system: the
 //! `Kernel` object that scripts use to reach hardware, and the event loop.
 
-use crate::{cpu, events, host};
+use crate::{cpu, events, host, memory};
 use mantis::value::Value;
 use mantis::vm::{RResult, RuntimeError, Vm};
 
@@ -19,6 +19,19 @@ pub fn install(vm: &mut Vm) {
         Ok(Value::number(cpu::breakpoints_handled() as f64))
     });
     vm.host_function(kernel, "halt", |_, _, _| cpu::halt_forever());
+    let memory = vm.host_child(kernel, "memory");
+    vm.host_function(memory, "stats", |vm, _, _| {
+        let pages = memory::stats();
+        let (heap_size, heap_free) = crate::heap_usage();
+        Ok(vm.host_record(&[
+            ("pageSize", pages.page_size as f64),
+            ("totalPages", pages.total_pages as f64),
+            ("freePages", pages.free_pages as f64),
+            ("regions", pages.regions as f64),
+            ("heapBytes", heap_size as f64),
+            ("heapFreeBytes", heap_free as f64),
+        ]))
+    });
     let io = vm.host_child(kernel, "io");
     vm.host_function(io, "inb", |vm, _, a| {
         Ok(Value::number(f64::from(cpu::inb(port(vm, a, 0)?))))

@@ -53,12 +53,13 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
 - [x] Host interface and console output from Mantis on bare metal (console object, Vm::set_output, clock, entropy), kernel crate with its own allocator, boot script system/boot.js running at boot, cargo xtask smoke and screenshot
-- [ ] Host interface details left: fuel for the boot script, a way for scripts to read input, a real time source beyond the RTC, replacing the first allocator with page based memory management
+- [ ] Host interface details left: fuel for the boot script, a way for scripts to read input, a real time source beyond the RTC
 - [x] Run in an emulator (QEMU) with a reproducible script
 
 ## Phase 2 - Kernel core in JavaScript
 
-- [ ] Memory management
+- [x] Memory management, first part (UEFI memory map handed to the kernel, bitmap physical page allocator, kernel heap that grows from it, Kernel.memory.stats() for scripts)
+- [ ] Memory management, second part (own page tables with write protection and no execute, guard pages, per process address spaces, memory map for ARM)
 - [x] Interrupts and timers (leave the firmware services, own GDT, TSS and IDT, exception reports, remapped PIC, PIT at 1 kHz, keyboard interrupt, event queue, JavaScript dispatch through Kernel.dispatch, setTimeout and setInterval in Mantis, event loop with idle)
 - [ ] Interrupt details left: APIC and IOAPIC instead of the legacy controller, tickless idle, floating point and SSE state (the UEFI target is soft float, a custom target with SSE2 will speed Mantis up and needs state saving on context switches), ARM interrupt controller
 - [ ] Scheduler and multitasking

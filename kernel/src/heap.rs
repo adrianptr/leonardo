@@ -6,8 +6,9 @@
 //! after the last block is handed out by a bump pointer. Alignments up to 16
 //! bytes are supported, which covers everything Mantis allocates.
 //!
-//! This is the allocator of the first boot slice. The memory management phase
-//! replaces it with page based allocation.
+//! When the memory in hand runs out, the heap asks its grow function for
+//! another chunk. The kernel wires that function to the page allocator, so
+//! the heap starts small and grows with the machine.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -29,7 +30,13 @@ struct State {
     large: *mut Free,
     bump: usize,
     end: usize,
+    /// Bytes of every chunk the heap ever received.
+    capacity: usize,
+    grow: Option<Grow>,
 }
+
+/// Provides a new chunk for at least the given number of bytes, as address and size.
+pub type Grow = fn(usize) -> Option<(usize, usize)>;
 
 pub struct Heap {
     state: UnsafeCell<State>,
@@ -61,6 +68,8 @@ impl Heap {
                 large: null_mut(),
                 bump: 0,
                 end: 0,
+                capacity: 0,
+                grow: None,
             }),
         }
     }
@@ -76,6 +85,19 @@ impl Heap {
         let start = (base as usize).div_ceil(GRANULE) * GRANULE;
         state.bump = start;
         state.end = (base as usize + size) / GRANULE * GRANULE;
+        state.capacity = state.end - state.bump;
+    }
+
+    /// Sets the function that supplies more memory when the heap is full.
+    pub fn set_grow(&self, grow: Grow) {
+        // SAFETY: single threaded access.
+        unsafe { (*self.state.get()).grow = Some(grow) };
+    }
+
+    /// Total bytes the heap manages.
+    pub fn capacity(&self) -> usize {
+        // SAFETY: single threaded access.
+        unsafe { (*self.state.get()).capacity }
     }
 
     /// Bytes that were never handed out, plus the bytes in large free blocks.
@@ -97,12 +119,39 @@ impl Heap {
 
 impl State {
     fn carve(&mut self, size: usize) -> *mut u8 {
-        if self.end - self.bump < size {
+        if self.end - self.bump < size && !self.extend(size) {
             return null_mut();
         }
         let p = self.bump;
         self.bump += size;
         p as *mut u8
+    }
+
+    /// Asks for a new chunk and continues the bump area there. The space left
+    /// in the old chunk becomes a free block.
+    fn extend(&mut self, size: usize) -> bool {
+        let Some(grow) = self.grow else {
+            return false;
+        };
+        let Some((base, bytes)) = grow(size) else {
+            return false;
+        };
+        let start = base.div_ceil(GRANULE) * GRANULE;
+        let end = (base + bytes) / GRANULE * GRANULE;
+        if end < start + size {
+            return false;
+        }
+        let rest = self.end - self.bump;
+        let old = self.bump;
+        self.bump = start;
+        self.end = end;
+        self.capacity += end - start;
+        if rest >= GRANULE {
+            // Hand the old tail to the free list. The bump pointer has moved
+            // away so the block cannot be merged back into it.
+            self.free_large(old as *mut u8, rest);
+        }
+        true
     }
 
     fn alloc_large(&mut self, size: usize) -> *mut u8 {
@@ -294,6 +343,30 @@ mod tests {
             assert_eq!(a, b);
             let c = heap.alloc(layout(4000));
             assert_eq!(c as usize, a as usize + 3008);
+        }
+    }
+
+    fn more(size: usize) -> Option<(usize, usize)> {
+        // Leaks a chunk on purpose, the process ends with the test.
+        let bytes = size.max(8192);
+        let chunk = std::vec![0u8; bytes + GRANULE].leak();
+        Some((chunk.as_mut_ptr() as usize, bytes + GRANULE))
+    }
+
+    #[test]
+    fn the_heap_grows_when_it_runs_out() {
+        let (heap, _arena) = heap(1024);
+        heap.set_grow(more);
+        let before = heap.capacity();
+        // SAFETY: the layouts are valid and blocks are freed with their layout.
+        unsafe {
+            let a = heap.alloc(layout(4096));
+            assert!(!a.is_null());
+            assert!(heap.capacity() > before);
+            // The tail of the first chunk still serves small blocks.
+            let b = heap.alloc(layout(64));
+            assert!(!b.is_null());
+            heap.dealloc(a, layout(4096));
         }
     }
 

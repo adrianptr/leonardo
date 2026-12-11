@@ -171,6 +171,15 @@ impl Vm {
         Value::object(object)
     }
 
+    /// Makes a plain object whose properties are numbers, for hosts that report statistics.
+    pub fn host_record(&mut self, fields: &[(&str, f64)]) -> Value {
+        let object = self.heap.alloc_object(Some(self.realm.object_prototype));
+        for (name, value) in fields {
+            self.define_value(object, name, Value::number(*value));
+        }
+        Value::object(object)
+    }
+
     /// Turns a value into text for messages, without failing.
     pub fn describe(&mut self, v: Value) -> String {
         self.describe_thrown(v)

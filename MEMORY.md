@@ -66,3 +66,10 @@ Choices and conventions of the project. Update this file whenever a new decision
 - Optional engine modules are built on first use with `Mantis.require(name)`; hosts can restrict them with `Vm::allow_modules`. Nothing optional is created at startup.
 - The `memory` module offers `stats()`, `usage()`, `getLimit()`, `setLimit(bytes)` and `gc()`.
 - A heap limit raises a catchable RangeError once the live data stays over it, and ends the script when it is over by a quarter. The error travels through the fuel check so instructions cost nothing extra. A collection over the limit only runs after an eighth of the limit was allocated.
+
+## Kernel memory
+
+- The boot code hands the final firmware memory map to `memory::init_uefi`. Conventional memory and the firmware code and data areas become free pages, everything else stays reserved (loader data holds the kernel heap and the map buffer). The first megabyte is never used.
+- The page allocator is a bitmap with one bit per 4 KiB page covering 32 GiB, with runs of contiguous pages and a rotating search start.
+- The boot code gives the heap only 16 MiB. The heap grows in chunks of at least 4 MiB from the page allocator and never returns memory.
+- Scripts read the counters with `Kernel.memory.stats()`.

@@ -16,6 +16,7 @@ pub mod events;
 pub mod framebuffer;
 pub mod heap;
 pub mod host;
+pub mod memory;
 #[cfg(target_arch = "x86_64")]
 pub mod runtime;
 
@@ -32,6 +33,31 @@ static ALLOCATOR: heap::Heap = heap::Heap::new();
 pub unsafe fn init_heap(base: *mut u8, size: usize) {
     // SAFETY: forwarded from the caller contract.
     unsafe { ALLOCATOR.init(base, size) };
+    ALLOCATOR.set_grow(grow_heap);
+}
+
+/// Smallest chunk the heap takes from the page allocator, 4 MiB.
+#[cfg(not(test))]
+const GROW_PAGES: usize = 1024;
+
+/// Gives the heap another chunk of pages when it runs out.
+#[cfg(not(test))]
+fn grow_heap(size: usize) -> Option<(usize, usize)> {
+    let pages = size.div_ceil(memory::PAGE_SIZE).max(GROW_PAGES);
+    let base = memory::alloc_pages(pages)?;
+    Some((base, pages * memory::PAGE_SIZE))
+}
+
+/// Bytes the kernel heap manages and bytes of it that were never handed out.
+#[cfg(not(test))]
+pub fn heap_usage() -> (usize, usize) {
+    (ALLOCATOR.capacity(), ALLOCATOR.free_bytes())
+}
+
+/// The host tests use the system allocator, so there is nothing to report.
+#[cfg(test)]
+pub fn heap_usage() -> (usize, usize) {
+    (0, 0)
 }
 
 /// Runs the boot script inside a fresh Mantis machine and then serves events

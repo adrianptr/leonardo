@@ -36,6 +36,11 @@ const before = Kernel.breakpointsHandled();
 Kernel.breakpoint();
 console.log("Breakpoints handled", Kernel.breakpointsHandled() - before);
 
+// Physical memory is managed by the kernel, scripts can look at the counters.
+const memory = Kernel.memory.stats();
+console.log("Memory", Math.round((memory.freePages * memory.pageSize) / 1048576), "MiB free of",
+  Math.round((memory.totalPages * memory.pageSize) / 1048576), "MiB");
+
 // Timers follow the hardware tick.
 const started = Kernel.ticks();
 let count = 0;

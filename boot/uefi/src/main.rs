@@ -20,7 +20,7 @@ const BOOT_SCRIPT: &str = include_str!("../../../system/boot.js");
 const BANNER: &str = "Leonardo 0.0.0 - Beyond Imagination\nBoot via UEFI OK\n";
 
 /// Sizes of the kernel heap to try, largest first, in MiB.
-const HEAP_SIZES_MIB: [usize; 6] = [128, 64, 32, 16, 8, 4];
+const HEAP_SIZES_MIB: [usize; 4] = [16, 8, 4, 2];
 const PAGE_SIZE: usize = 4096;
 const ALLOCATE_ANY_PAGES: u32 = 0;
 const LOADER_DATA: u32 = 2;
@@ -230,14 +230,22 @@ fn init_heap(services: &BootServices) -> bool {
 /// Size of the buffer that receives the memory map, in pages.
 const MAP_PAGES: usize = 32;
 
+/// The memory map the firmware gave at the end: address, bytes used and descriptor size.
+struct MemoryMap {
+    base: *const u8,
+    size: usize,
+    stride: usize,
+}
+
 /// Ends the firmware services. After this the firmware console is gone and the
-/// kernel owns the machine. Returns false when the firmware refuses.
-fn leave_firmware(image: Handle, services: &BootServices) -> bool {
+/// kernel owns the machine. Returns the final memory map, or nothing when the
+/// firmware refuses.
+fn leave_firmware(image: Handle, services: &BootServices) -> Option<MemoryMap> {
     // The firmware would reset the machine after a while if the watchdog stayed on.
     (services.set_watchdog_timer)(0, 0, 0, core::ptr::null());
     let mut buffer: u64 = 0;
     if (services.allocate_pages)(ALLOCATE_ANY_PAGES, LOADER_DATA, MAP_PAGES, &mut buffer) != 0 {
-        return false;
+        return None;
     }
     // The map can change between asking for it and leaving, so ask again when
     // the firmware says the key is stale. Nothing may print in between.
@@ -252,13 +260,17 @@ fn leave_firmware(image: Handle, services: &BootServices) -> bool {
             &mut version,
         );
         if status != 0 {
-            return false;
+            return None;
         }
         if (services.exit_boot_services)(image, key) == 0 {
-            return true;
+            return Some(MemoryMap {
+                base: buffer as *const u8,
+                size,
+                stride: descriptor_size,
+            });
         }
     }
-    false
+    None
 }
 
 #[no_mangle]
@@ -279,10 +291,13 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     }
     host::print("Leaving the firmware services\n");
     let framebuffer = find_framebuffer(services);
-    if !leave_firmware(image, services) {
+    let Some(map) = leave_firmware(image, services) else {
         host::print("The firmware did not let go\n");
         halt();
-    }
+    };
+    // SAFETY: the map buffer was filled by the firmware and stays reserved
+    // as loader data, so the page allocator never hands it out.
+    unsafe { leonardo_kernel::memory::init_uefi(map.base, map.size, map.stride) };
     host::clear_console();
     if let Some(fb) = framebuffer {
         // SAFETY: the firmware reported this memory as the screen, it stays mapped
