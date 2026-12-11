@@ -14,11 +14,11 @@ Mantis runs modern JavaScript. This page lists what is there and what is still m
 
 | Area | Includes |
 | --- | --- |
-| Fundamental | Object, Function, Symbol, Error types, Reflect, Proxy |
+| Fundamental | Object, Function, Symbol, Error types, Reflect, Proxy with all the common traps |
 | Numbers | Number, Math, BigInt |
 | Text | String, RegExp with lookaround, JSON |
 | Collections | Array, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry |
-| Binary data | ArrayBuffer, typed arrays, DataView |
+| Binary data | ArrayBuffer, typed arrays including BigInt64Array and BigUint64Array, DataView |
 | Async | Promise with subclassing, timers, queued jobs |
 | Other | Date, structuredClone, console |
 
@@ -26,6 +26,4 @@ Mantis runs modern JavaScript. This page lists what is there and what is still m
 
 - Intl
 - Atomics and SharedArrayBuffer
-- BigInt64Array and BigUint64Array
-- Proxy traps getPrototypeOf, defineProperty and getOwnPropertyDescriptor
 - WeakRef holds its target strongly and FinalizationRegistry never calls back

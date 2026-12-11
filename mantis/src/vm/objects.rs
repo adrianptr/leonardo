@@ -231,6 +231,9 @@ fn is_restricted(vm: &mut Vm, args: &[Value], level: Level) -> RResult<Value> {
 pub(super) fn get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let v = arg(args, 0);
     let proto = match v.kind() {
+        Some(Kind::Object) if vm.is_proxy(v.as_object().unwrap()) => {
+            return vm.proxy_get_prototype_of(v.as_object().unwrap());
+        }
         Some(Kind::Object) => vm.heap.object(v.as_object().unwrap()).proto,
         Some(Kind::String) => Some(vm.realm.string_prototype),
         Some(Kind::Bool) => Some(vm.realm.boolean_prototype),
@@ -289,7 +292,7 @@ pub(super) fn define_from_descriptor(vm: &mut Vm, h: Handle, key: Key, desc: Val
     let d = require_object(desc, "property descriptor must be an object")?;
     let field = |vm: &mut Vm, name: &str| -> RResult<Option<Value>> {
         let n = vm.heap.intern(name);
-        if vm.has_property(d, Key::Name(n)) {
+        if vm.has_property(d, Key::Name(n))? {
             vm.get_value(desc, Key::Name(n)).map(Some)
         } else {
             Ok(None)
@@ -393,6 +396,14 @@ fn define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> 
     let target = arg(args, 0);
     let h = require_object(target, "Object.defineProperty called on a non object")?;
     let key = vm.key_of(arg(args, 1))?;
+    if vm.is_proxy(h) {
+        if !vm.proxy_define_property(h, key, arg(args, 2))? {
+            return Err(RuntimeError::Type(
+                "the proxy refused to define the property",
+            ));
+        }
+        return Ok(target);
+    }
     define_from_descriptor(vm, h, key, arg(args, 2))?;
     Ok(target)
 }
@@ -466,6 +477,9 @@ pub(super) fn get_own_property_descriptor(
 ) -> RResult<Value> {
     let h = require_object(arg(args, 0), "argument is not an object")?;
     let key = vm.key_of(arg(args, 1))?;
+    if vm.is_proxy(h) {
+        return vm.proxy_get_own_property_descriptor(h, key);
+    }
     let property = match (&vm.heap.object(h).kind, key) {
         (ObjectKind::Array(items), Key::Index(i)) if (i as usize) < items.len() => {
             Some(Property::Data {

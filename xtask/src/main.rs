@@ -292,6 +292,7 @@ fn zlib_store(data: &[u8]) -> Vec<u8> {
 }
 
 fn check() -> Result<(), String> {
+    check_layout()?;
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     status(
         Command::new(&cargo)
@@ -329,6 +330,90 @@ fn check() -> Result<(), String> {
         "-D",
         "warnings",
     ]))
+}
+
+/// JavaScript and native code are kept apart. A folder with JavaScript holds it
+/// directly and keeps the native code in a `native` subfolder, as `kernel` does.
+/// A folder with only native code needs no `native` subfolder.
+fn check_layout() -> Result<(), String> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "target" || name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    fn is_js(path: &Path) -> bool {
+        matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("js" | "mjs")
+        )
+    }
+    let root = root();
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    // True when JavaScript sits in the folder or below it, outside a native folder.
+    let has_js = |dir: &Path| {
+        files.iter().any(|f| {
+            is_js(f)
+                && f.strip_prefix(dir).is_ok_and(|below| {
+                    !below
+                        .components()
+                        .any(|c| c.as_os_str() == std::ffi::OsStr::new("native"))
+                })
+        })
+    };
+    let mut wrong = Vec::new();
+    for path in &files {
+        let relative = path.strip_prefix(&root).unwrap_or(path);
+        let in_native = relative
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new("native"));
+        if is_js(path) && in_native {
+            wrong.push(format!(
+                "{} is JavaScript inside a native folder",
+                relative.display()
+            ));
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        // Rust may not sit beside JavaScript, only below a `native` folder.
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if d == root {
+                break;
+            }
+            let below = path.strip_prefix(d).unwrap_or(path);
+            let through_native = below
+                .components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new("native"));
+            if has_js(d) && !through_native {
+                wrong.push(format!(
+                    "{} is Rust next to JavaScript, move it into a native folder",
+                    relative.display()
+                ));
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
 }
 
 /// Runs the unit tests of the crates that can be tested on the host.

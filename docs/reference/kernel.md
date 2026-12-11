@@ -70,7 +70,7 @@ When an interrupt happens the native handler only queues an event. The main loop
 
 The queue holds a limited number of events and drops the newest when it is full. An error thrown by `Kernel.dispatch` is printed and the loop goes on.
 
-`system/boot.js` defines `Kernel.dispatch` with a table of handlers and a small keyboard driver as an example.
+`kernel/boot.js` defines `Kernel.dispatch` with a table of handlers and a small keyboard driver as an example.
 
 ## Output and timers
 

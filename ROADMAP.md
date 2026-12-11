@@ -40,7 +40,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] ArrayBuffer, typed arrays (Int8 to Float64, Uint8Clamped), DataView, console output for them
 - [x] Symbols match, matchAll, replace, search, split (string methods hand over to objects that define them), species, unscopables and isConcatSpreadable, Reflect, Object.getOwnPropertySymbols, name of native functions, constants of finished scripts are released by the collector
 - [x] Proxy (get, set, has, deleteProperty, ownKeys, apply and construct traps, Proxy.revocable) and BigInt (literals, operators, BigInt function, asIntN and asUintN, mixed comparisons, Map and Set keys)
-- [ ] Absent still: Intl, Atomics and SharedArrayBuffer, BigInt64Array and BigUint64Array, Proxy traps for getPrototypeOf, defineProperty and getOwnPropertyDescriptor, the has trap swallows errors
+- [ ] Absent still, by choice for now: Intl (needs locale data, decide with the system language) and Atomics with SharedArrayBuffer (only useful once there are several cores or threads)
 - [ ] Still open here: closing an iterator when a destructuring default throws, species is defined but only promise subclasses use the kind of the receiver, unscopables has no effect
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
@@ -58,7 +58,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
-- [x] Host interface and console output from Mantis on bare metal (console object, Vm::set_output, clock, entropy), kernel crate with its own allocator, boot script system/boot.js running at boot, cargo xtask smoke and screenshot
+- [x] Host interface and console output from Mantis on bare metal (console object, Vm::set_output, clock, entropy), kernel crate with its own allocator, boot script kernel/boot.js running at boot, cargo xtask smoke and screenshot
 - [ ] Host interface details left: fuel for the boot script, a way for scripts to read input, a real time source beyond the RTC
 - [x] Run in an emulator (QEMU) with a reproducible script
 
@@ -68,7 +68,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Memory management, second part (own page tables with write protection and no execute, guard pages, per process address spaces, memory map for ARM)
 - [x] Interrupts and timers (leave the firmware services, own GDT, TSS and IDT, exception reports, remapped PIC, PIT at 1 kHz, keyboard interrupt, event queue, JavaScript dispatch through Kernel.dispatch, setTimeout and setInterval in Mantis, event loop with idle)
 - [ ] Interrupt details left: APIC and IOAPIC instead of the legacy controller, tickless idle, floating point and SSE state (the UEFI target is soft float, a custom target with SSE2 will speed Mantis up and needs state saving on context switches), ARM interrupt controller
-- [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in system/scheduler.js, instruction budget as watchdog
+- [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in kernel/scheduler.js, instruction budget as watchdog
 - [ ] Resumable preemption (a process interrupted mid script and continued later), per process address spaces and syscalls
 - [ ] Process isolation and system calls
 

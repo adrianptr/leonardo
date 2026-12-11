@@ -9,6 +9,7 @@
 //! `subarray`, `slice`, `sort`) work on the bytes directly.
 
 use super::*;
+use crate::bigint::BigInt;
 use crate::heap::{TypedData, TypedKind, ViewData};
 
 /// The largest buffer a script can ask for, 1 GiB.
@@ -57,6 +58,8 @@ fn encode(kind: TypedKind, n: f64, out: &mut [u8]) {
         }
         TypedKind::Float32 => out[..4].copy_from_slice(&(n as f32).to_le_bytes()),
         TypedKind::Float64 => out[..8].copy_from_slice(&n.to_le_bytes()),
+        // These take BigInt values, see `Vm::encode_value`.
+        TypedKind::BigInt64 | TypedKind::BigUint64 => out[..8].fill(0),
     }
 }
 
@@ -76,10 +79,44 @@ fn decode(kind: TypedKind, bytes: &[u8]) -> f64 {
         TypedKind::Float64 => f64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]),
+        TypedKind::BigInt64 | TypedKind::BigUint64 => 0.0,
     }
 }
 
+fn raw_u64(bytes: &[u8]) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(raw)
+}
+
 impl Vm {
+    /// The value an element of `kind` holds in `bytes`.
+    fn decode_value(&mut self, kind: TypedKind, bytes: &[u8]) -> Value {
+        match kind {
+            TypedKind::BigInt64 => self
+                .heap
+                .alloc_bigint(BigInt::from_i64(raw_u64(bytes) as i64)),
+            TypedKind::BigUint64 => self.heap.alloc_bigint(BigInt::from_u64(raw_u64(bytes))),
+            _ => Value::number(decode(kind, bytes)),
+        }
+    }
+
+    /// Turns a script value into the bytes of an element of `kind`.
+    fn encode_value(&mut self, kind: TypedKind, value: Value, out: &mut [u8]) -> RResult<()> {
+        if kind.is_big() {
+            if value.is_number() {
+                return Err(RuntimeError::Type("cannot convert a number to a BigInt"));
+            }
+            let big = self.coerce_bigint(value)?;
+            let bits = big.as_int_n(64).to_i64().unwrap_or(0) as u64;
+            out[..8].copy_from_slice(&bits.to_le_bytes());
+        } else {
+            let n = self.to_number(value)?;
+            encode(kind, n, out);
+        }
+        Ok(())
+    }
+
     fn buffer_bytes(&self, buffer: Handle) -> &[u8] {
         match &self.heap.object(buffer).kind {
             ObjectKind::Buffer(bytes) => bytes,
@@ -102,46 +139,72 @@ impl Vm {
     }
 
     /// The element at `i` of a typed array, or `None` past its end.
-    pub(super) fn typed_element(&self, h: Handle, i: usize) -> Option<Value> {
+    pub(super) fn typed_element(&mut self, h: Handle, i: usize) -> Option<Value> {
         let t = self.typed_data(h)?;
         if i >= t.length {
             return None;
         }
         let at = t.offset + i * t.kind.size();
-        let bytes = self.buffer_bytes(t.buffer);
-        Some(Value::number(decode(t.kind, bytes.get(at..)?)))
+        let mut raw = [0u8; 8];
+        let size = t.kind.size();
+        raw[..size].copy_from_slice(self.buffer_bytes(t.buffer).get(at..at + size)?);
+        Some(self.decode_value(t.kind, &raw))
     }
 
     /// Stores a value in a typed array. Writes past the end are ignored.
     pub(super) fn typed_store(&mut self, h: Handle, i: usize, value: Value) -> RResult<()> {
-        let n = self.to_number(value)?;
         let Some(t) = self.typed_data(h) else {
             return Ok(());
         };
+        let mut raw = [0u8; 8];
+        self.encode_value(t.kind, value, &mut raw)?;
         if i < t.length {
             let at = t.offset + i * t.kind.size();
-            if let Some(slot) = self
-                .buffer_bytes_mut(t.buffer)
-                .get_mut(at..at + t.kind.size())
-            {
-                encode(t.kind, n, slot);
+            let size = t.kind.size();
+            if let Some(slot) = self.buffer_bytes_mut(t.buffer).get_mut(at..at + size) {
+                slot.copy_from_slice(&raw[..size]);
             }
         }
         Ok(())
     }
 
-    /// All the elements of a typed array, empty for other objects.
-    pub(super) fn typed_values(&self, h: Handle) -> Vec<Value> {
+    /// The elements of a typed array as text, for `String(array)`.
+    pub(super) fn typed_texts(&self, h: Handle) -> Vec<String> {
         let Some(t) = self.typed_data(h) else {
             return Vec::new();
         };
+        let size = t.kind.size();
         let bytes = self.buffer_bytes(t.buffer);
         (0..t.length)
             .filter_map(|i| {
-                let at = t.offset + i * t.kind.size();
-                bytes.get(at..).map(|b| Value::number(decode(t.kind, b)))
+                let at = t.offset + i * size;
+                let b = bytes.get(at..at + size)?;
+                Some(match t.kind {
+                    TypedKind::BigInt64 => BigInt::from_i64(raw_u64(b) as i64).to_decimal(),
+                    TypedKind::BigUint64 => BigInt::from_u64(raw_u64(b)).to_decimal(),
+                    kind => number::to_string(decode(kind, b)),
+                })
             })
             .collect()
+    }
+
+    /// All the elements of a typed array, empty for other objects.
+    pub(super) fn typed_values(&mut self, h: Handle) -> Vec<Value> {
+        let Some(t) = self.typed_data(h) else {
+            return Vec::new();
+        };
+        let size = t.kind.size();
+        let mut out = Vec::with_capacity(t.length);
+        for i in 0..t.length {
+            let at = t.offset + i * size;
+            let mut raw = [0u8; 8];
+            let Some(b) = self.buffer_bytes(t.buffer).get(at..at + size) else {
+                continue;
+            };
+            raw[..size].copy_from_slice(b);
+            out.push(self.decode_value(t.kind, &raw));
+        }
+        out
     }
 
     /// The prototype of ArrayBuffer, found through the global constructor.
@@ -325,7 +388,7 @@ pub(super) fn install(vm: &mut Vm) {
     getter(vm, view_proto, "byteOffset", |vm, this, _| {
         Ok(Value::number(this_view(vm, this)?.offset as f64))
     });
-    let accessors: [(&'static str, &'static str, TypedKind); 8] = [
+    let accessors: [(&'static str, &'static str, TypedKind); 10] = [
         ("getInt8", "setInt8", TypedKind::Int8),
         ("getUint8", "setUint8", TypedKind::Uint8),
         ("getInt16", "setInt16", TypedKind::Int16),
@@ -334,6 +397,8 @@ pub(super) fn install(vm: &mut Vm) {
         ("getUint32", "setUint32", TypedKind::Uint32),
         ("getFloat32", "setFloat32", TypedKind::Float32),
         ("getFloat64", "setFloat64", TypedKind::Float64),
+        ("getBigInt64", "setBigInt64", TypedKind::BigInt64),
+        ("getBigUint64", "setBigUint64", TypedKind::BigUint64),
     ];
     for (get_name, set_name, kind) in accessors {
         let index = TypedKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) as f64;
@@ -723,13 +788,12 @@ fn install_prototype(vm: &mut Vm, proto: Handle) {
 
 fn typed_fill(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (h, t) = this_typed(vm, this)?;
-    let n = vm.to_number(arg(args, 0))?;
+    let mut cell = [0u8; 8];
+    vm.encode_value(t.kind, arg(args, 0), &mut cell)?;
     let start = relative(vm, arg(args, 1), t.length, 0)?;
     let end = relative(vm, arg(args, 2), t.length, t.length)?;
     if start < end {
         let size = t.kind.size();
-        let mut cell = [0u8; 8];
-        encode(t.kind, n, &mut cell);
         let from = t.offset + start * size;
         let to = t.offset + end * size;
         let _ = h;
@@ -811,6 +875,24 @@ fn typed_sort(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     if !compare.is_undefined() {
         return delegate(vm, "sort", this, args, Outcome::WriteBack);
     }
+    if t.kind.is_big() {
+        let size = t.kind.size();
+        let signed = t.kind == TypedKind::BigInt64;
+        let bytes = vm.buffer_bytes_mut(t.buffer);
+        let mut words: Vec<u64> = (0..t.length)
+            .map(|i| raw_u64(&bytes[t.offset + i * size..]))
+            .collect();
+        if signed {
+            words.sort_by_key(|w| *w as i64);
+        } else {
+            words.sort_unstable();
+        }
+        for (i, w) in words.iter().enumerate() {
+            let at = t.offset + i * size;
+            bytes[at..at + size].copy_from_slice(&w.to_le_bytes());
+        }
+        return Ok(this);
+    }
     let mut numbers: Vec<f64> = vm
         .typed_values(h)
         .iter()
@@ -887,21 +969,20 @@ fn view_get(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     if !little {
         raw[..size].reverse();
     }
-    Ok(Value::number(decode(kind, &raw)))
+    Ok(vm.decode_value(kind, &raw))
 }
 
 fn view_set(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let kind = kind_of_callee(vm);
     let view = this_view(vm, this)?;
     let at = size_argument(vm, arg(args, 0), "offset is outside the view")?;
-    let n = vm.to_number(arg(args, 1))?;
+    let mut raw = [0u8; 8];
+    vm.encode_value(kind, arg(args, 1), &mut raw)?;
     let size = kind.size();
     if at + size > view.length {
         return Err(RuntimeError::Range("offset is outside the view"));
     }
     let little = vm.to_boolean(arg(args, 2));
-    let mut raw = [0u8; 8];
-    encode(kind, n, &mut raw);
     if !little {
         raw[..size].reverse();
     }

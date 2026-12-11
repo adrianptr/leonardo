@@ -16,8 +16,8 @@ use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
 const SCRIPTS: [(&str, &str); 2] = [
-    ("boot.js", include_str!("../../../system/boot.js")),
-    ("scheduler.js", include_str!("../../../system/scheduler.js")),
+    ("boot.js", include_str!("../../../kernel/boot.js")),
+    ("scheduler.js", include_str!("../../../kernel/scheduler.js")),
 ];
 
 const BANNER: &str = "Leonardo 0.0.0 - Beyond Imagination\nBoot via UEFI OK\n";

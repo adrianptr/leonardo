@@ -190,10 +190,12 @@ pub enum TypedKind {
     Uint32,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl TypedKind {
-    pub const ALL: [TypedKind; 9] = [
+    pub const ALL: [TypedKind; 11] = [
         TypedKind::Int8,
         TypedKind::Uint8,
         TypedKind::Uint8Clamped,
@@ -203,6 +205,8 @@ impl TypedKind {
         TypedKind::Uint32,
         TypedKind::Float32,
         TypedKind::Float64,
+        TypedKind::BigInt64,
+        TypedKind::BigUint64,
     ];
 
     /// Bytes per element.
@@ -211,8 +215,13 @@ impl TypedKind {
             TypedKind::Int8 | TypedKind::Uint8 | TypedKind::Uint8Clamped => 1,
             TypedKind::Int16 | TypedKind::Uint16 => 2,
             TypedKind::Int32 | TypedKind::Uint32 | TypedKind::Float32 => 4,
-            TypedKind::Float64 => 8,
+            TypedKind::Float64 | TypedKind::BigInt64 | TypedKind::BigUint64 => 8,
         }
+    }
+
+    /// Elements are BigInt values instead of numbers.
+    pub fn is_big(self) -> bool {
+        matches!(self, TypedKind::BigInt64 | TypedKind::BigUint64)
     }
 
     pub fn name(self) -> &'static str {
@@ -226,6 +235,8 @@ impl TypedKind {
             TypedKind::Uint32 => "Uint32Array",
             TypedKind::Float32 => "Float32Array",
             TypedKind::Float64 => "Float64Array",
+            TypedKind::BigInt64 => "BigInt64Array",
+            TypedKind::BigUint64 => "BigUint64Array",
         }
     }
 }

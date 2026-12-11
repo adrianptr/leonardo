@@ -218,19 +218,93 @@ impl Vm {
         }
     }
 
-    pub(super) fn proxy_has(&mut self, p: Handle, key: Key) -> bool {
-        let Ok((target, handler)) = parts(self, p) else {
-            return false;
-        };
-        match trap(self, handler, "has") {
-            Ok(Some(f)) => {
+    pub(super) fn proxy_has(&mut self, p: Handle, key: Key) -> RResult<bool> {
+        let (target, handler) = parts(self, p)?;
+        match trap(self, handler, "has")? {
+            Some(f) => {
                 let k = key_value(self, key);
-                match self.call_value(f, Value::object(handler), &[Value::object(target), k]) {
-                    Ok(v) => self.to_boolean(v),
-                    Err(_) => false,
+                let v = self.call_value(f, Value::object(handler), &[Value::object(target), k])?;
+                Ok(self.to_boolean(v))
+            }
+            None => self.has_property(target, key),
+        }
+    }
+
+    /// `Object.getPrototypeOf` on a proxy, through its `getPrototypeOf` trap.
+    pub(super) fn proxy_get_prototype_of(&mut self, p: Handle) -> RResult<Value> {
+        let (target, handler) = parts(self, p)?;
+        match trap(self, handler, "getPrototypeOf")? {
+            Some(f) => {
+                let v = self.call_value(f, Value::object(handler), &[Value::object(target)])?;
+                if v.is_null() || v.as_object().is_some() {
+                    Ok(v)
+                } else {
+                    Err(RuntimeError::Type(
+                        "getPrototypeOf trap must return an object or null",
+                    ))
                 }
             }
-            _ => self.has_property(target, key),
+            None => {
+                super::objects::get_prototype_of(self, Value::UNDEFINED, &[Value::object(target)])
+            }
+        }
+    }
+
+    /// `Object.defineProperty` on a proxy. Returns what the trap reports.
+    pub(super) fn proxy_define_property(
+        &mut self,
+        p: Handle,
+        key: Key,
+        descriptor: Value,
+    ) -> RResult<bool> {
+        let (target, handler) = parts(self, p)?;
+        match trap(self, handler, "defineProperty")? {
+            Some(f) => {
+                let k = key_value(self, key);
+                let v = self.call_value(
+                    f,
+                    Value::object(handler),
+                    &[Value::object(target), k, descriptor],
+                )?;
+                Ok(self.to_boolean(v))
+            }
+            None => {
+                if self.is_proxy(target) {
+                    return self.proxy_define_property(target, key, descriptor);
+                }
+                super::objects::define_from_descriptor(self, target, key, descriptor)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// `Object.getOwnPropertyDescriptor` on a proxy.
+    pub(super) fn proxy_get_own_property_descriptor(
+        &mut self,
+        p: Handle,
+        key: Key,
+    ) -> RResult<Value> {
+        let (target, handler) = parts(self, p)?;
+        match trap(self, handler, "getOwnPropertyDescriptor")? {
+            Some(f) => {
+                let k = key_value(self, key);
+                let v = self.call_value(f, Value::object(handler), &[Value::object(target), k])?;
+                if v.is_undefined() || v.as_object().is_some() {
+                    Ok(v)
+                } else {
+                    Err(RuntimeError::Type(
+                        "getOwnPropertyDescriptor trap must return an object or undefined",
+                    ))
+                }
+            }
+            None => {
+                let k = key_value(self, key);
+                super::objects::get_own_property_descriptor(
+                    self,
+                    Value::UNDEFINED,
+                    &[Value::object(target), k],
+                )
+            }
         }
     }
 

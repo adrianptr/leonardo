@@ -972,7 +972,15 @@ impl Compiler {
                 match value {
                     Some(e) => {
                         let r = self.expr(e)?;
-                        self.jump_out(JumpAction::Return(r));
+                        if self.f().is_async && self.f().is_generator {
+                            // An async generator awaits the value it returns.
+                            let at = self.alloc()?;
+                            self.emit(Op::Move(at, r));
+                            self.emit(Op::Yield(at, at));
+                            self.jump_out(JumpAction::Return(at));
+                        } else {
+                            self.jump_out(JumpAction::Return(r));
+                        }
                     }
                     None => self.jump_out(JumpAction::ReturnUndefined),
                 }
@@ -1440,10 +1448,19 @@ impl Compiler {
                 self.alloc()?;
                 self.emit(Op::Move(it, src));
                 self.emit(Op::IterStart(it));
+                let exc = self.alloc()?;
+                // Binding an element can throw, in a default value or a nested
+                // pattern. The iterator is then closed before the error goes on.
+                let mut guarded = Vec::new();
                 for element in elements {
                     self.emit(Op::IterStep(it));
                     if let Some(e) = element {
+                        let from = self.here();
                         self.bind_pattern(e, it + 2, kind)?;
+                        let to = self.here();
+                        if to > from {
+                            guarded.push((from, to));
+                        }
                     }
                 }
                 if rest.is_none() {
@@ -1458,6 +1475,21 @@ impl Compiler {
                     self.emit(Op::Jump(again));
                     self.patch_here(done);
                     self.bind_pattern(rest, array, kind)?;
+                }
+                if !guarded.is_empty() {
+                    let over = self.emit(Op::Jump(0));
+                    let target = self.here();
+                    self.emit(Op::IterClose(it, true));
+                    self.emit(Op::Throw(exc));
+                    self.patch_here(over);
+                    for (start, end) in guarded {
+                        self.f().handlers.push(Handler {
+                            start,
+                            end,
+                            target,
+                            reg: exc,
+                        });
+                    }
                 }
             }
             Pattern::Object { props, rest } => {
@@ -1967,9 +1999,22 @@ impl Compiler {
                     let skip = self.emit(Op::JumpIfTrue(it + 3, 0));
                     self.emit(Op::Yield(it + 2, it + 2));
                     self.patch_here(skip);
+                    let yield_pc = self.here();
                     self.emit(Op::AsyncYield(it + 2, io));
                     self.after_yield(io, Some(it))?;
                     self.emit(Op::Jump(start));
+                    // `throw` on the generator goes to the inner iterator, whose
+                    // answer is awaited like the answer of `next`.
+                    let exc = self.alloc()?;
+                    let target = self.here();
+                    self.emit(Op::AsyncIterThrow(it, io, exc));
+                    self.emit(Op::Jump(start + 1));
+                    self.f().handlers.push(Handler {
+                        start: yield_pc,
+                        end: yield_pc + 1,
+                        target,
+                        reg: exc,
+                    });
                     self.patch_here(exit);
                     self.emit(Op::Move(dst, it + 2));
                 } else if *delegate {
@@ -2440,6 +2485,10 @@ impl Compiler {
         let skip = self.emit(Op::JumpUnlessReturning(0));
         if let Some(it) = delegate {
             self.emit(Op::IterClose(it, false));
+        }
+        if self.f().is_async {
+            // An async generator awaits the value that `return` hands it.
+            self.emit(Op::Yield(value, value));
         }
         self.jump_out(JumpAction::Return(value));
         self.patch_here(skip);

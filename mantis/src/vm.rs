@@ -883,6 +883,17 @@ impl Vm {
                         reg!(r + 1) = Value::UNDEFINED;
                     }
                 }
+                Op::AsyncIterThrow(r, io, exc) => {
+                    let (src, thrown) = (reg!(r), reg!(exc));
+                    let key = self.heap.intern("throw");
+                    let method = self.get_value(src, Key::Name(key))?;
+                    if matches!(self.callable(method), Callable::No) {
+                        return Err(RuntimeError::Type(
+                            "the iterator does not provide a throw method",
+                        ));
+                    }
+                    reg!(io) = self.call_value(method, src, &[thrown])?;
+                }
                 Op::AsyncIterNext(r, io) => {
                     let (it, next, sent) = (reg!(r), reg!(r + 1), reg!(io));
                     reg!(io) = self.call_value(next, it, &[sent])?;
@@ -2217,19 +2228,19 @@ impl Vm {
         Ok(self.heap.delete(h, k))
     }
 
-    fn has_property(&mut self, h: Handle, key: Key) -> bool {
+    fn has_property(&mut self, h: Handle, key: Key) -> RResult<bool> {
         let mut pk: Option<PropertyKey> = None;
         let mut current = Some(h);
         while let Some(o) = current {
             match (&self.heap.object(o).kind, key) {
                 (ObjectKind::Proxy(_), _) => return self.proxy_has(o, key),
-                (ObjectKind::Typed(t), Key::Index(i)) => return (i as usize) < t.length,
+                (ObjectKind::Typed(t), Key::Index(i)) => return Ok((i as usize) < t.length),
                 _ => {}
             }
             if let ObjectKind::Array(items) = &self.heap.object(o).kind {
                 match key {
-                    Key::Index(i) if (i as usize) < items.len() => return true,
-                    Key::Name(n) if n == self.realm.length => return true,
+                    Key::Index(i) if (i as usize) < items.len() => return Ok(true),
+                    Key::Name(n) if n == self.realm.length => return Ok(true),
                     _ => {}
                 }
             }
@@ -2242,11 +2253,11 @@ impl Vm {
                 }
             };
             if self.heap.object(o).get_own(k).is_some() {
-                return true;
+                return Ok(true);
             }
             current = self.heap.object(o).proto;
         }
-        false
+        Ok(false)
     }
 
     /// The own enumerable properties of an object as (key, value or getter) pairs.
@@ -2643,7 +2654,7 @@ impl Vm {
                     return Err(RuntimeError::Type("right side of in is not an object"));
                 };
                 let key = self.key_of(x)?;
-                Ok(Value::bool(self.has_property(h, key)))
+                Ok(Value::bool(self.has_property(h, key)?))
             }
             InstanceOf => {
                 if let Some(h) = y.as_object() {
@@ -3052,13 +3063,12 @@ impl Vm {
                     ObjectKind::Array(_) => Ok(JsString::new()),
                     ObjectKind::Ordinary => text("[object Object]"),
                     ObjectKind::Typed(_) => {
-                        let items = self.typed_values(handle);
                         let mut out = JsString::new();
-                        for (i, item) in items.iter().enumerate() {
+                        for (i, item) in self.typed_texts(handle).iter().enumerate() {
                             if i > 0 {
                                 out.push(b',' as u16);
                             }
-                            out.extend(self.to_string_depth(*item, depth + 1)?);
+                            out.extend(item.encode_utf16());
                         }
                         Ok(out)
                     }
@@ -4766,6 +4776,58 @@ mod tests {
         }
     }
 
+    /// Measures the Array methods written in JavaScript (system/prelude/array.js)
+    /// against the native ones, to decide what can move out of the engine.
+    #[test]
+    #[ignore]
+    fn benchmark_prelude() {
+        extern crate std;
+        let prelude = include_str!("../../system/prelude/array.js");
+        let cases = [
+            ("map", "a.map(f)", "P.map.call(a, f)"),
+            ("filter", "a.filter(g)", "P.filter.call(a, g)"),
+            ("forEach", "a.forEach(h)", "P.forEach.call(a, h)"),
+            ("reduce", "a.reduce(r, 0)", "P.reduce.call(a, r, 0)"),
+            ("find", "a.find(n)", "P.find.call(a, n)"),
+        ];
+        for (name, native, js) in cases {
+            let mut times = [0.0f64; 2];
+            for (slot, call) in [native, js].into_iter().enumerate() {
+                let mut vm = Vm::new();
+                let source = std::format!(
+                    "const P = (() => {{ {prelude}
+ return methods; }})();
+                     const a = []; for (let i = 0; i < 1000; i++) a.push(i);
+                     const f = (x) => x + 1; const g = (x) => x % 2 === 0;
+                     let sum = 0; const h = (x) => {{ sum += x; }};
+                     const r = (acc, x) => acc + x; const n = (x) => x === 999;
+                     for (let k = 0; k < 2000; k++) {call};"
+                );
+                let start = std::time::Instant::now();
+                vm.eval(&source).unwrap();
+                times[slot] = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            std::println!(
+                "{name}: native {:.1} ms, javascript {:.1} ms, {:.1}x",
+                times[0],
+                times[1],
+                times[1] / times[0]
+            );
+        }
+        let mut vm = Vm::new();
+        let before = vm.heap.stats().total.bytes;
+        vm.eval(&std::format!(
+            "const P = (() => {{ {prelude}\n return methods; }})();"
+        ))
+        .unwrap();
+        let after = vm.heap.stats().total.bytes;
+        std::println!(
+            "heap cost of the prelude: {} bytes, source {} bytes",
+            after - before,
+            prelude.len()
+        );
+    }
+
     #[test]
     fn immediate_operands_keep_js_semantics() {
         assert_eq!(run("let s = '5'; s + 1"), "51");
@@ -4892,6 +4954,10 @@ mod tests {
         match vm.eval(&src) {
             Ok(v) => std::println!("=> {}", vm.display(v)),
             Err(e) => std::println!("!! {e:?}"),
+        }
+        let _ = vm.run_jobs();
+        if let Ok(v) = vm.eval("globalThis.out ? out.join() : ''") {
+            std::println!("=> jobs {}", vm.display(v));
         }
     }
 
@@ -6250,6 +6316,90 @@ mod tests {
         assert_eq!(
             run("new Float64Array(2).byteLength + ',' + Float64Array.BYTES_PER_ELEMENT"),
             "16,8"
+        );
+    }
+
+    #[test]
+    fn bigint_typed_arrays_wrap_to_64_bits() {
+        assert_eq!(
+            run("const a = new BigInt64Array(3); a[0] = -5n; a[1] = 2n ** 63n; a[2] = 2n ** 64n - 1n;
+                 String(a) + '|' + String(new BigUint64Array(a.buffer))"),
+            "-5,-9223372036854775808,-1|18446744073709551611,9223372036854775808,18446744073709551615"
+        );
+        assert_eq!(
+            run("try { new BigInt64Array(1)[0] = 1; 'no' } catch (e) { e.constructor.name }"),
+            "TypeError"
+        );
+        assert_eq!(
+            run("String(BigInt64Array.from([5n, -1n, 3n]).sort()) + new BigUint64Array(2).fill(7n).join('-')"),
+            "-1,3,57-7"
+        );
+        assert_eq!(
+            run(
+                "const d = new DataView(new ArrayBuffer(16)); d.setBigInt64(0, -2n);
+                 d.setBigUint64(8, 2n ** 64n - 1n, true);
+                 [d.getBigInt64(0), d.getBigUint64(0), d.getBigUint64(8, true)].join()"
+            ),
+            "-2,18446744073709551614,18446744073709551615"
+        );
+    }
+
+    #[test]
+    fn proxy_traps_for_prototype_and_descriptors() {
+        assert_eq!(
+            run("const log = []; const P = {};
+                 const p = new Proxy({ x: 1 }, {
+                   getPrototypeOf() { log.push('gp'); return P; },
+                   defineProperty(t, k, d) { log.push('dp:' + k + ':' + d.value); return true; },
+                   getOwnPropertyDescriptor(t, k) { log.push('gd:' + k); return { value: 42, configurable: true }; },
+                   has(t, k) { throw new Error('boom ' + String(k)); },
+                 });
+                 Object.defineProperty(p, 'y', { value: 7 });
+                 const d = Object.getOwnPropertyDescriptor(p, 'q');
+                 let e; try { 'z' in p; } catch (x) { e = x.message; }
+                 [Object.getPrototypeOf(p) === P, Reflect.getPrototypeOf(p) === P, d.value, e, log.join()].join('|')"),
+            "true|true|42|boom z|dp:y:7,gd:q,gp,gp"
+        );
+        assert_eq!(
+            run("const t = { k: 1 }; const p = new Proxy(t, {});
+                 Object.defineProperty(p, 'w', { value: 3 });
+                 [t.w, Object.getOwnPropertyDescriptor(p, 'k').value].join()"),
+            "3,1"
+        );
+    }
+
+    #[test]
+    fn destructuring_closes_the_iterator_when_a_default_throws() {
+        assert_eq!(
+            run("const log = [];
+                 const source = { [Symbol.iterator]() { return {
+                   next() { return { value: undefined, done: false }; },
+                   return() { log.push('closed'); return {}; },
+                 }; } };
+                 try { const [a = (() => { throw new Error('x'); })()] = source; } catch (e) { log.push(e.message); }
+                 log.join()"),
+            "closed,x"
+        );
+    }
+
+    #[test]
+    fn async_generators_forward_throw_and_await_returned_values() {
+        assert_eq!(
+            run_async(
+                "async function* inner() { try { yield 1; yield 2; } catch (e) { out.push('caught ' + e); yield 99; } }
+                 async function* outer() { yield* inner(); }
+                 (async () => { const g = outer(); await g.next(); out.push((await g.throw('E')).value); })();"
+            ),
+            "caught E,99"
+        );
+        assert_eq!(
+            run_async(
+                "async function* g() { yield 1; return Promise.resolve(5); }
+                 (async () => { const it = g(); await it.next(); const r = await it.next(); out.push(r.value, r.done); })();
+                 async function* h() { try { yield 1; } finally { out.push('fin'); } }
+                 (async () => { const it = h(); await it.next(); const r = await it.return(Promise.resolve(8)); out.push(r.value); })();"
+            ),
+            "fin,5,true,8"
         );
     }
 

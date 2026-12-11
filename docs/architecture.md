@@ -17,6 +17,28 @@
 - Graphics model: Leonardo draws its interface as if the operating system were one large browser. An HTML parser and a CSS parser, with layout and rendering on top of them, must be available as soon as the graphical part starts, and applications and system interfaces are described with HTML and CSS and scripted with JavaScript.
 - Build and run: cargo xtask (for example cargo xtask build and cargo xtask run), written in Rust with no external dependencies.
 - Emulator for tests: QEMU with OVMF firmware.
+- Native code and JavaScript never share a folder. A folder that holds JavaScript keeps it directly and puts its native code in a `native` subfolder, as `kernel` does (kernel for the JavaScript, kernel/native for the Rust). A folder that holds only native code, such as boot, mantis and xtask, needs no `native` subfolder. The engine prelude is JavaScript in system/prelude. `cargo xtask check` fails when a Rust file sits beside or below JavaScript without going through a `native` folder, or when JavaScript sits inside a `native` folder. The crates reach the JavaScript only through `include_str!` from the host that embeds it, or from tests.
+
+## Native or JavaScript
+
+Every builtin and every piece of the system is placed with these questions, in order.
+
+| Question | If yes |
+| --- | --- |
+| Does it run in a hot loop or work on bytes? | Native |
+| Does the kernel or a process need it to work at all? | Native |
+| Does it depend on large data or data that changes over time? | JavaScript module with data files, loaded on demand |
+| Is it a high level method that mostly calls code from the script? | Candidate for the JavaScript prelude, measure first |
+
+Decisions so far:
+
+| Item | Where | Why |
+| --- | --- | --- |
+| JSON, RegExp, typed arrays, BigInt, Math, base String | Native | Hot paths, and JSON carries the messages between processes |
+| Intl | JavaScript module with locale data files | Mostly data, which changes with time |
+| Date | Value and clock native, calendar, parsing and formatting later in JavaScript | The value is read by JSON and the console, the rest is cold arithmetic |
+| Array map, filter, forEach, reduce, find | Native for now | Measured in JavaScript at 2 to 3.5 times slower with a callback on every element, see `benchmark_prelude` in mantis |
+| Rare high level methods (Promise combinators, Object.fromEntries, flat) | First candidates for the prelude | Cold, and a JavaScript version cannot get the garbage collector rooting wrong |
 
 ## Layout
 
@@ -24,8 +46,9 @@
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
 | mantis | Mantis, the JavaScript engine (Rust) |
-| kernel/native | The native layer of the kernel, in Rust. It gives JavaScript the hardware (CPU setup, interrupts, memory, framebuffer, clock) and hosts Mantis on bare metal. Scheduling policy, drivers and system calls belong to the JavaScript layer in system |
-| system | The operating system itself, written in JavaScript |
+| kernel | The JavaScript layer of the kernel (boot.js, scheduler.js, later drivers and system calls). The native layer lives in its own subfolder |
+| kernel/native | The native layer of the kernel, in Rust. It gives JavaScript the hardware (CPU setup, interrupts, memory, framebuffer, clock) and hosts Mantis on bare metal. Scheduling policy, drivers and system calls belong to the JavaScript layer in kernel |
+| system | The rest of the operating system, written in JavaScript (shell, services, interface), and the engine prelude in system/prelude |
 | tools | Build and run scripts |
 | docs | Documentation |
 | assets | Logo and other static resources |

@@ -12,6 +12,9 @@ pub(super) fn install(vm: &mut Vm) {
         ("defineProperty", |vm, _, a| {
             let h = objects::require_object(arg(a, 0), "target is not an object")?;
             let key = vm.key_of(arg(a, 1))?;
+            if vm.is_proxy(h) {
+                return Ok(Value::bool(vm.proxy_define_property(h, key, arg(a, 2))?));
+            }
             Ok(Value::bool(
                 objects::define_from_descriptor(vm, h, key, arg(a, 2)).is_ok(),
             ))
@@ -36,7 +39,7 @@ pub(super) fn install(vm: &mut Vm) {
             let blocked = match vm.heap.object(h).get_own(pk) {
                 Some(Property::Data { flags, .. }) => flags & WRITABLE == 0,
                 Some(Property::Accessor { set, .. }) => set.is_undefined(),
-                None => !vm.heap.object(h).extensible && !vm.has_property(h, key),
+                None => !vm.heap.object(h).extensible && !vm.has_property(h, key)?,
             };
             if blocked {
                 return Ok(Value::FALSE);
@@ -48,7 +51,7 @@ pub(super) fn install(vm: &mut Vm) {
         ("has", |vm, _, a| {
             let h = objects::require_object(arg(a, 0), "target is not an object")?;
             let key = vm.key_of(arg(a, 1))?;
-            Ok(Value::bool(vm.has_property(h, key)))
+            Ok(Value::bool(vm.has_property(h, key)?))
         }),
         ("getPrototypeOf", |vm, t, a| {
             objects::require_object(arg(a, 0), "target is not an object")?;

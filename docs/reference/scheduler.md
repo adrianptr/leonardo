@@ -1,6 +1,6 @@
 # Scheduler
 
-The scheduler is written in JavaScript, in `system/scheduler.js`. The kernel only gives it the mechanism, `Kernel.process`, see [process.md](process.md). Changing the policy never needs native code.
+The scheduler is written in JavaScript, in `kernel/scheduler.js`. The kernel only gives it the mechanism, `Kernel.process`, see [process.md](process.md). Changing the policy never needs native code.
 
 ## How it works
 

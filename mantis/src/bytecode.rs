@@ -100,6 +100,10 @@ pub enum Op {
     /// `AsyncIterNext(it, io)` for `yield*` in async generators: calls `next` with the
     /// value in `io` and leaves the result, a promise for a plain object, in `io`.
     AsyncIterNext(Reg, Reg),
+    /// `AsyncIterThrow(it, io, exc)` for `yield*` in async generators when `throw` was
+    /// called on the generator: calls the inner `throw` and leaves its result, a promise
+    /// to await, in `io`.
+    AsyncIterThrow(Reg, Reg, Reg),
     /// Like `GeneratorStart` for an async generator.
     AsyncGeneratorStart(Reg),
     /// `AsyncYield(value, dst)`: a real `yield` of an async generator, as opposed to `await`.
