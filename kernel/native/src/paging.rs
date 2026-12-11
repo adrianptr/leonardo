@@ -325,6 +325,7 @@ pub fn unmap_page(address: usize) -> bool {
         slot.write(0);
     }
     flush(address);
+    crate::smp::flush_others();
     true
 }
 
@@ -341,6 +342,7 @@ pub fn remap_page(address: usize) {
         }
     }
     flush(address);
+    crate::smp::flush_others();
 }
 
 // Address spaces of processes
@@ -532,6 +534,7 @@ pub fn map_device(address: usize) -> bool {
         slot.write(page as u64 | PRESENT | WRITE | NO_EXECUTE | NO_CACHE);
     }
     flush(page);
+    crate::smp::flush_others();
     true
 }
 
@@ -555,4 +558,5 @@ pub fn set_executable(address: usize, executable: bool) {
         }
     }
     flush(page);
+    crate::smp::flush_others();
 }

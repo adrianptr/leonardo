@@ -37,7 +37,13 @@ pub fn install(vm: &mut Vm) {
         let mut items = alloc::vec::Vec::new();
         if let Some(machine) = crate::acpi::machine() {
             for cpu in &machine.cpus {
-                let object = vm.host_record(&[("apicId", f64::from(cpu.apic_id))]);
+                let ticks = if cpu.apic_id == crate::apic::local_id() {
+                    cpu::ticks()
+                } else {
+                    crate::smp::core_ticks(cpu.apic_id)
+                };
+                let object =
+                    vm.host_record(&[("apicId", f64::from(cpu.apic_id)), ("ticks", ticks as f64)]);
                 vm.host_set(object, "enabled", Value::bool(cpu.enabled));
                 items.push(object);
             }

@@ -178,6 +178,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Other processors started 3") {
         return Err("the other processors did not start".into());
     }
+    if !log.contains("Cores ticking 4") {
+        return Err("not every processor runs its timer".into());
+    }
     if !log.contains("Interrupt controller apic") {
         return Err("the kernel did not switch to the apic".into());
     }

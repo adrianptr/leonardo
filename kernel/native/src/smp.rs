@@ -9,7 +9,7 @@
 
 use crate::{acpi, apic, cpu, memory, paging};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // The trampoline. Everything is addressed relative to its first byte, so the
 // page it is copied to can be any page below 1 MiB. Segment register based
@@ -74,6 +74,7 @@ global_asm!(
         mov ss, ax
         mov rsp, [rbx + 0x808]
         mov edi, [rbx + 0x818]
+        mov rsi, [rbx + 0x830]
         mov rax, [rbx + 0x810]
         xor ebp, ebp
         call rax
@@ -102,6 +103,7 @@ const ENTRY: usize = 0x10;
 const ID: usize = 0x18;
 const GDT_POINTER: usize = 0x20;
 const GDT: usize = 0x40;
+const ARGUMENT: usize = 0x30;
 
 /// Processors that reached the entry function.
 static ALIVE: AtomicU32 = AtomicU32::new(0);
@@ -113,13 +115,72 @@ pub fn started() -> usize {
     STARTED.load(Ordering::Relaxed)
 }
 
+/// What a processor needs from the one that starts it.
+struct CoreStart {
+    segments: alloc::boxed::Box<cpu::CoreSegments>,
+}
+
+/// The vector of the timer of the other processors, and the vector that asks
+/// them to drop their cached translations.
+pub const TIMER_VECTOR: usize = 0x30;
+pub const FLUSH_VECTOR: usize = 0x31;
+
+/// Ticks of the timer of every other processor, by identity of its local
+/// controller. Identities above the table are not counted.
+static CORE_TICKS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// Processors that answered the last request to flush.
+static FLUSHED: AtomicU32 = AtomicU32::new(0);
+
+/// How many ticks the timer of a processor has counted, for the others, since
+/// the first processor counts in `cpu::ticks`.
+pub fn core_ticks(apic_id: u32) -> u64 {
+    CORE_TICKS
+        .get(apic_id as usize)
+        .map_or(0, |t| t.load(Ordering::Relaxed))
+}
+
+pub(crate) extern "x86-interrupt" fn core_timer(_frame: cpu::InterruptFrame) {
+    if let Some(ticks) = CORE_TICKS.get(apic::local_id() as usize) {
+        ticks.fetch_add(1, Ordering::Relaxed);
+    }
+    apic::end_of_interrupt();
+}
+
+pub(crate) extern "x86-interrupt" fn flush_interrupt(_frame: cpu::InterruptFrame) {
+    // Loading the tables again drops every cached translation.
+    // SAFETY: the same value goes back into cr3.
+    unsafe { core::arch::asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack)) };
+    FLUSHED.fetch_add(1, Ordering::SeqCst);
+    apic::end_of_interrupt();
+}
+
+/// Makes the other processors forget what they cached about the page tables.
+/// Called when a mapping of the kernel changes.
+pub fn flush_others() {
+    let others = STARTED.load(Ordering::Relaxed) as u32;
+    if others == 0 {
+        return;
+    }
+    let before = FLUSHED.load(Ordering::SeqCst);
+    apic::broadcast(FLUSH_VECTOR as u8);
+    let mut spins = 0u64;
+    while FLUSHED.load(Ordering::SeqCst).wrapping_sub(before) < others && spins < 100_000_000 {
+        spins += 1;
+        core::hint::spin_loop();
+    }
+}
+
 /// Where a processor lands once it runs 64 bit code on its own stack.
-extern "sysv64" fn core_main(_id: u32) -> ! {
-    cpu::load_core_segments();
+extern "sysv64" fn core_main(_index: u32, start: *mut CoreStart) -> ! {
+    // SAFETY: the starter leaked the value for this processor alone.
+    unsafe { (*start).segments.install() };
+    cpu::load_idt();
+    apic::enable_local();
+    apic::start_core_timer(TIMER_VECTOR as u8, cpu::TIMER_HZ);
     ALIVE.fetch_add(1, Ordering::SeqCst);
     loop {
-        // SAFETY: halting is always allowed, interrupts are off.
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+        // SAFETY: waiting for an interrupt with them on is always allowed.
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
     }
 }
 
@@ -196,6 +257,10 @@ pub fn start() -> usize {
             ((base + DATA + STACK) as *mut u64)
                 .write_volatile((stack + STACK_PAGES * memory::PAGE_SIZE) as u64);
             ((base + DATA + ID) as *mut u64).write_volatile(u64::from(cpu.apic_id));
+            let start = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CoreStart {
+                segments: cpu::CoreSegments::new(),
+            }));
+            ((base + DATA + ARGUMENT) as *mut u64).write_volatile(start as u64);
         }
         // INIT, then two startup interrupts that carry the page of the code.
         apic::send_ipi(cpu.apic_id, 0x4500);

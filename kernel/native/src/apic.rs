@@ -28,6 +28,8 @@ const PERIODIC: u32 = 1 << 17;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Address of the registers of the local controller.
 static LOCAL: AtomicUsize = AtomicUsize::new(0);
+/// Ticks of the local timer in a millisecond, measured at start.
+static PER_MS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -166,6 +168,7 @@ pub fn init(hz: u32) -> bool {
     if per_ms == 0 {
         return false;
     }
+    PER_MS.store(per_ms as usize, Ordering::Relaxed);
     write_local(TIMER_DIVIDE, 0x3);
     write_local(LVT_TIMER, PERIODIC | u32::from(IRQ_BASE));
     write_local(TIMER_INITIAL, per_ms * 1000 / hz);
@@ -192,4 +195,31 @@ pub fn send_ipi(target: u32, low: u32) {
     while read_local(ICR_LOW) & PENDING != 0 {
         core::hint::spin_loop();
     }
+}
+
+/// Switches on the local controller of the processor that runs now. The
+/// registers sit at the same address for every processor.
+pub fn enable_local() {
+    write_local(SPURIOUS, SPURIOUS_VECTOR | 0x100);
+}
+
+/// Starts the timer of the processor that runs now, `hz` ticks a second on
+/// `vector`, with the speed the first processor measured.
+pub fn start_core_timer(vector: u8, hz: u32) {
+    let per_ms = PER_MS.load(Ordering::Relaxed) as u32;
+    write_local(TIMER_DIVIDE, 0x3);
+    write_local(LVT_TIMER, PERIODIC | u32::from(vector));
+    write_local(TIMER_INITIAL, per_ms * 1000 / hz);
+}
+
+/// Sends a fixed interrupt to every processor but this one.
+pub fn broadcast(vector: u8) {
+    const ALL_BUT_SELF: u32 = 3 << 18;
+    const LEVEL_ASSERT: u32 = 1 << 14;
+    const ICR_LOW: usize = 0x300;
+    const PENDING: u32 = 1 << 12;
+    while read_local(ICR_LOW) & PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    write_local(ICR_LOW, ALL_BUT_SELF | LEVEL_ASSERT | u32::from(vector));
 }

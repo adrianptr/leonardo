@@ -143,6 +143,8 @@ const wait = setInterval(() => {
     console.log("Runaway process", spun.state === "crashed" ? "stopped" : "still " + spun.state);
     console.log("Worker used", done.cpu, "ms in", Scheduler.stats(worker).runs, "turns");
     console.log("Deepest stack", Kernel.process.stackUsed(deep), "bytes");
+    const ticking = Kernel.cpu.list().filter((c) => c.ticks > 0).length;
+    console.log("Cores ticking", ticking);
     console.log("Scheduler OK");
     console.log("Leonardo ready");
   }

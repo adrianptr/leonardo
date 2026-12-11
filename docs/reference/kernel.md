@@ -28,11 +28,11 @@ What the firmware tables say about the processors. Nothing here starts a core, i
 
 ### Kernel.cpu.info()
 
-Returns an object with `started` (other processors that were brought up, they only report that they are alive and halt for now), `apic` (true when the interrupt controllers of the board run in place of the legacy controller and timer), `cpus` (processors listed), `enabled` (the ones the firmware allows), `localApic` (address of the local interrupt controllers), `ioApics` and `overrides` (remapped legacy interrupts). Returns null when the firmware gave no tables.
+Returns an object with `started` (other processors that were brought up, they run their own timer and wait for work), `apic` (true when the interrupt controllers of the board run in place of the legacy controller and timer), `cpus` (processors listed), `enabled` (the ones the firmware allows), `localApic` (address of the local interrupt controllers), `ioApics` and `overrides` (remapped legacy interrupts). Returns null when the firmware gave no tables.
 
 ### Kernel.cpu.list()
 
-Returns an array with one object per processor, with `apicId` and `enabled`.
+Returns an array with one object per processor, with `apicId`, `enabled` and `ticks` (ticks of its own timer since it started, above 0 when the processor runs).
 
 ## Kernel.memory
 

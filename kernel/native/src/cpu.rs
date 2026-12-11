@@ -152,64 +152,78 @@ pub(crate) const USER_CODE: u16 = 0x30 | 3;
 pub(crate) const KERNEL_DATA: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 
-/// Loads the table of segments on a processor that starts later. It has no
-/// task state segment yet, so it must not take interrupts.
-pub(crate) fn load_core_segments() {
-    // SAFETY: the table is the one `load_segments` built before any other core started.
-    unsafe {
-        let gdt = &*core::ptr::addr_of!(GDT);
-        let pointer = TablePointer {
-            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: gdt.as_ptr() as u64,
-        };
-        asm!(
-            "lgdt [{ptr}]",
-            "push {code}",
-            "lea {tmp}, [rip + 2f]",
-            "push {tmp}",
-            "retfq",
-            "2:",
-            "mov ds, {data:x}",
-            "mov es, {data:x}",
-            "mov ss, {data:x}",
-            "xor {tmp:e}, {tmp:e}",
-            "mov fs, {tmp:x}",
-            "mov gs, {tmp:x}",
-            ptr = in(reg) &pointer,
-            code = in(reg) u64::from(KERNEL_CODE),
-            data = in(reg) u32::from(KERNEL_DATA),
-            tmp = out(reg) _,
-            options(preserves_flags),
-        );
+/// The segment table, task state segment and interrupt stacks that one
+/// processor needs. Every processor has its own, since the task state segment
+/// is marked busy when it is loaded and holds the stacks of that processor.
+pub(crate) struct CoreSegments {
+    gdt: [u64; 7],
+    tss: Tss,
+    double_fault: Stack,
+    page_fault: Stack,
+}
+
+impl CoreSegments {
+    pub(crate) fn new() -> alloc::boxed::Box<CoreSegments> {
+        alloc::boxed::Box::new(CoreSegments {
+            gdt: [0; 7],
+            tss: Tss {
+                reserved0: 0,
+                rsp: [0; 3],
+                reserved1: 0,
+                ist: [0; 7],
+                reserved2: 0,
+                reserved3: 0,
+                io_map_base: core::mem::size_of::<Tss>() as u16,
+            },
+            double_fault: Stack([0; STACK_SIZE]),
+            page_fault: Stack([0; STACK_SIZE]),
+        })
+    }
+
+    /// Loads the tables on the processor that runs now.
+    ///
+    /// # Safety
+    ///
+    /// The value must stay where it is for as long as the processor runs, so
+    /// it has to be leaked or static, and only this processor may use it.
+    pub(crate) unsafe fn install(&mut self) {
+        let double_fault = core::ptr::addr_of!(self.double_fault) as u64 + STACK_SIZE as u64;
+        let page_fault = core::ptr::addr_of!(self.page_fault) as u64 + STACK_SIZE as u64;
+        // SAFETY: forwarded from the caller contract.
+        unsafe {
+            install_segments(&mut self.gdt, &mut self.tss, double_fault, page_fault);
+        }
     }
 }
 
-fn load_segments() {
-    // SAFETY: the tables are static, written once here before they are loaded,
-    // and the selectors match the descriptors built below.
+/// Fills a segment table and a task state segment and makes them the ones in use.
+///
+/// # Safety
+///
+/// The tables must stay alive and untouched by other code while loaded, and
+/// the selectors match the descriptors built here.
+unsafe fn install_segments(gdt: &mut [u64; 7], tss: &mut Tss, double_fault: u64, page_fault: u64) {
+    tss.ist[0] = double_fault;
+    tss.ist[1] = page_fault;
+    let tss_base = tss as *mut Tss as u64;
+    let tss_limit = core::mem::size_of::<Tss>() as u64 - 1;
+    gdt[0] = 0;
+    gdt[1] = 0x00AF_9A00_0000_FFFF;
+    gdt[2] = 0x00CF_9200_0000_FFFF;
+    gdt[3] = (tss_limit & 0xFFFF)
+        | ((tss_base & 0xFF_FFFF) << 16)
+        | (0x89u64 << 40)
+        | (((tss_limit >> 16) & 0xF) << 48)
+        | (((tss_base >> 24) & 0xFF) << 56);
+    gdt[4] = tss_base >> 32;
+    gdt[5] = 0x00CF_F200_0000_FFFF;
+    gdt[6] = 0x00AF_FA00_0000_FFFF;
+    let pointer = TablePointer {
+        limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+        base: gdt.as_ptr() as u64,
+    };
+    // SAFETY: forwarded from the caller contract.
     unsafe {
-        let stack_top = core::ptr::addr_of!(DOUBLE_FAULT_STACK) as u64 + STACK_SIZE as u64;
-        (*core::ptr::addr_of_mut!(TSS)).ist[0] = stack_top;
-        let fault_top = core::ptr::addr_of!(PAGE_FAULT_STACK) as u64 + STACK_SIZE as u64;
-        (*core::ptr::addr_of_mut!(TSS)).ist[1] = fault_top;
-        let tss_base = core::ptr::addr_of!(TSS) as u64;
-        let tss_limit = core::mem::size_of::<Tss>() as u64 - 1;
-        let gdt = &mut *core::ptr::addr_of_mut!(GDT);
-        gdt[0] = 0;
-        gdt[1] = 0x00AF_9A00_0000_FFFF;
-        gdt[2] = 0x00CF_9200_0000_FFFF;
-        gdt[3] = (tss_limit & 0xFFFF)
-            | ((tss_base & 0xFF_FFFF) << 16)
-            | (0x89u64 << 40)
-            | (((tss_limit >> 16) & 0xF) << 48)
-            | (((tss_base >> 24) & 0xFF) << 56);
-        gdt[4] = tss_base >> 32;
-        gdt[5] = 0x00CF_F200_0000_FFFF;
-        gdt[6] = 0x00AF_FA00_0000_FFFF;
-        let pointer = TablePointer {
-            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: gdt.as_ptr() as u64,
-        };
         asm!(
             "lgdt [{ptr}]",
             "push {code}",
@@ -230,6 +244,20 @@ fn load_segments() {
             tss = in(reg) u32::from(TSS_SELECTOR),
             tmp = out(reg) _,
             options(preserves_flags),
+        );
+    }
+}
+
+fn load_segments() {
+    // SAFETY: the tables are static, only this function touches them, once.
+    unsafe {
+        let double_fault = core::ptr::addr_of!(DOUBLE_FAULT_STACK) as u64 + STACK_SIZE as u64;
+        let page_fault = core::ptr::addr_of!(PAGE_FAULT_STACK) as u64 + STACK_SIZE as u64;
+        install_segments(
+            &mut *core::ptr::addr_of_mut!(GDT),
+            &mut *core::ptr::addr_of_mut!(TSS),
+            double_fault,
+            page_fault,
         );
     }
 }
@@ -606,8 +634,24 @@ fn init_idt() {
         keyboard_interrupt as *const () as usize,
         0,
     );
+    set_gate(
+        crate::smp::TIMER_VECTOR,
+        crate::smp::core_timer as *const () as usize,
+        0,
+    );
+    set_gate(
+        crate::smp::FLUSH_VECTOR,
+        crate::smp::flush_interrupt as *const () as usize,
+        0,
+    );
     irq_gates!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    // SAFETY: the table is static and complete when it is loaded.
+    load_idt();
+}
+
+/// Loads the interrupt table on the processor that runs now. The table is
+/// shared by all processors.
+pub(crate) fn load_idt() {
+    // SAFETY: the table is static and complete once `init_idt` is done.
     unsafe {
         let pointer = TablePointer {
             limit: (core::mem::size_of::<[Gate; 256]>() - 1) as u16,
