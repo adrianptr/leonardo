@@ -1672,7 +1672,7 @@ impl Vm {
             // Running code keeps its constants, scripts that are no longer
             // running let theirs go.
             for frame in &self.frames {
-                roots.extend(frame.proto.consts.iter().copied());
+                frame.proto.all_constants(&mut roots);
             }
             let r = &self.realm;
             for h in [
@@ -4705,6 +4705,21 @@ mod tests {
             run("const c = 1; function f() { c = 2; } f()"),
             "error: SyntaxError assignment to a constant"
         );
+    }
+
+    #[test]
+    fn constants_of_nested_functions_survive_collection() {
+        let mut vm = Vm::new();
+        let v = vm
+            .eval(
+                "let n = 0;
+                 for (let i = 0; i < 100000; i++) {
+                   n += [{ s: 'a' + i }].filter((p) => p.s === 'a5').length;
+                 }
+                 n",
+            )
+            .unwrap();
+        assert_eq!(vm.display(v), "1");
     }
 
     #[test]

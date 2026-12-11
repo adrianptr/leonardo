@@ -17,6 +17,7 @@ pub mod framebuffer;
 pub mod heap;
 pub mod host;
 pub mod memory;
+pub mod process;
 #[cfg(target_arch = "x86_64")]
 pub mod runtime;
 
@@ -65,7 +66,7 @@ pub fn heap_usage() -> (usize, usize) {
 ///
 /// Errors never stop the kernel. They are written to the output and the loop goes on.
 #[cfg(target_arch = "x86_64")]
-pub fn start(script: &str) -> ! {
+pub fn start(scripts: &[(&str, &str)]) -> ! {
     host::serial_init();
     cpu::init();
     let mut vm = mantis::vm::Vm::new();
@@ -74,10 +75,18 @@ pub fn start(script: &str) -> ! {
     vm.set_monotonic(cpu::uptime_ms);
     vm.seed_random(host::entropy());
     runtime::install(&mut vm);
-    vm.set_script_name("boot.js");
+    process::init(process::Environment {
+        print: host::print,
+        clock: host::clock_ms,
+        monotonic: cpu::uptime_ms,
+        entropy: host::entropy,
+    });
     cpu::enable_interrupts();
-    if let Err(e) = vm.eval(script) {
-        host::print(&alloc::format!("boot script failed, {e}\n"));
+    for (name, script) in scripts {
+        vm.set_script_name(name);
+        if let Err(e) = vm.eval(script) {
+            host::print(&alloc::format!("{name} failed, {e}\n"));
+        }
     }
     runtime::run(&mut vm)
 }

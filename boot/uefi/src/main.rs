@@ -15,7 +15,10 @@ use leonardo_kernel_native::framebuffer::{Framebuffer, PixelFormat};
 use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
-const BOOT_SCRIPT: &str = include_str!("../../../system/boot.js");
+const SCRIPTS: [(&str, &str); 2] = [
+    ("boot.js", include_str!("../../../system/boot.js")),
+    ("scheduler.js", include_str!("../../../system/scheduler.js")),
+];
 
 const BANNER: &str = "Leonardo 0.0.0 - Beyond Imagination\nBoot via UEFI OK\n";
 
@@ -305,7 +308,7 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
         unsafe { leonardo_kernel_native::framebuffer::init(fb) };
     }
     host::print(BANNER);
-    leonardo_kernel_native::start(BOOT_SCRIPT)
+    leonardo_kernel_native::start(&SCRIPTS)
 }
 
 fn halt() -> ! {

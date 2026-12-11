@@ -83,3 +83,5 @@ Choices and conventions of the project. Update this file whenever a new decision
 ## Kernel layout
 
 - 2026-12-11 The kernel is made of two layers. The native layer (Rust, no_std) lives in kernel/native, crate leonardo-kernel-native, and only does what JavaScript cannot: CPU setup, interrupts, physical memory, framebuffer, clock and the Kernel object that scripts use. Policy, drivers and system calls are JavaScript in system. Entries above that mention kernel/src or leonardo-kernel describe the same code before this move.
+- 2026-12-11 Scheduler: mechanism in kernel/native/src/process.rs (processes are isolated Mantis Vm instances with a `process` object, no `Kernel`; messages copied as JSON; Kernel.process.spawn/run/send/kill/list), policy in system/scheduler.js (round robin with priorities, 20000 instruction slices). A turn that exhausts its budget ends the process, so the budget is a watchdog, not true preemption. start() takes a list of (name, source) scripts.
+- 2026-12-11 Developer reference lives in docs/reference (index in docs/reference/README.md). Any change to a kernel object, module or global must update the matching page in the same commit.

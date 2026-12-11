@@ -1,7 +1,7 @@
 //! The bridge between the native kernel and the JavaScript system: the
 //! `Kernel` object that scripts use to reach hardware, and the event loop.
 
-use crate::{cpu, events, host, memory};
+use crate::{cpu, events, host, memory, process};
 use mantis::value::Value;
 use mantis::vm::{RResult, RuntimeError, Vm};
 
@@ -62,6 +62,87 @@ pub fn install(vm: &mut Vm) {
     vm.host_function(irq, "disable", |vm, _, a| {
         cpu::disable_irq(irq_number(vm, a)?);
         Ok(Value::UNDEFINED)
+    });
+    install_process(vm, kernel);
+}
+
+fn report_object(vm: &mut Vm, pid: u32, report: &process::Report) -> Value {
+    let object = vm.host_record(&[("pid", f64::from(pid))]);
+    let state = vm.host_string(report.state.name());
+    vm.host_set(object, "state", state);
+    if let Some(error) = &report.error {
+        let text = vm.host_string(error);
+        vm.host_set(object, "error", text);
+    }
+    if let Some(wake) = report.wake_in {
+        vm.host_set(object, "wake", Value::number(wake));
+    }
+    object
+}
+
+fn install_process(vm: &mut Vm, kernel: Value) {
+    let table = vm.host_child(kernel, "process");
+    vm.host_function(table, "spawn", |vm, _, a| {
+        let name = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        let source = vm.display(a.get(1).copied().unwrap_or(Value::UNDEFINED));
+        let mut memory = process::DEFAULT_MEMORY;
+        let mut fuel = process::DEFAULT_START_FUEL;
+        if let Some(options) = a.get(2).copied().filter(|o| o.as_object().is_some()) {
+            if let Ok(v) = vm.get_property(options, "memoryLimit") {
+                if v.is_number() {
+                    memory = vm.to_number(v)? as usize;
+                }
+            }
+            if let Ok(v) = vm.get_property(options, "fuel") {
+                if v.is_number() {
+                    fuel = vm.to_number(v)? as u64;
+                }
+            }
+        }
+        match process::spawn(&name, &source, memory, fuel) {
+            Ok(pid) => Ok(Value::number(f64::from(pid))),
+            Err(_) => Err(RuntimeError::Type("the process could not start")),
+        }
+    });
+    vm.host_function(table, "run", |vm, _, a| {
+        let pid = number(vm, a, 0)? as u32;
+        let fuel = number(vm, a, 1).unwrap_or(20_000.0) as u64;
+        match process::run(pid, fuel) {
+            Some(report) => Ok(report_object(vm, pid, &report)),
+            None => Err(RuntimeError::Range("no such process")),
+        }
+    });
+    vm.host_function(table, "send", |vm, _, a| {
+        let to = number(vm, a, 0)? as u32;
+        let value = a.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let Ok(Some(text)) = vm.host_json_stringify(value) else {
+            return Err(RuntimeError::Type("the message cannot be sent"));
+        };
+        process::send(0, to, text).map_err(RuntimeError::Range)?;
+        Ok(Value::UNDEFINED)
+    });
+    vm.host_function(table, "kill", |vm, _, a| {
+        let pid = number(vm, a, 0)? as u32;
+        Ok(Value::bool(process::kill(pid)))
+    });
+    vm.host_function(table, "list", |vm, _, _| {
+        let mut items = alloc::vec::Vec::new();
+        for info in process::list() {
+            let object = vm.host_record(&[
+                ("pid", f64::from(info.pid)),
+                ("mail", info.mail as f64),
+                ("heapBytes", info.heap_bytes as f64),
+            ]);
+            let name = vm.host_string(&info.name);
+            vm.host_set(object, "name", name);
+            let state = vm.host_string(info.state.name());
+            vm.host_set(object, "state", state);
+            if let Some(wake) = info.wake_in {
+                vm.host_set(object, "wake", Value::number(wake));
+            }
+            items.push(object);
+        }
+        Ok(vm.host_array(items))
     });
 }
 

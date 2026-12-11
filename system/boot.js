@@ -58,7 +58,6 @@ const id = setInterval(() => {
     clearInterval(id);
     setTimeout(() => {
       console.log("Timers OK");
-      console.log("Leonardo ready");
     }, 50);
   }
 }, 100);

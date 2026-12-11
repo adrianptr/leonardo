@@ -180,6 +180,59 @@ impl Vm {
         Value::object(object)
     }
 
+    /// Makes a string value.
+    pub fn host_string(&mut self, text: &str) -> Value {
+        self.heap.alloc_string(text)
+    }
+
+    /// Makes an array of the values.
+    pub fn host_array(&mut self, items: Vec<Value>) -> Value {
+        Value::object(
+            self.heap
+                .alloc_array(Some(self.realm.array_prototype), items),
+        )
+    }
+
+    /// Sets a property of an object made by the host.
+    pub fn host_set(&mut self, object: Value, name: &str, value: Value) {
+        if let Some(h) = object.as_object() {
+            self.define_value(h, name, value);
+        }
+    }
+
+    /// The JSON text of a value, for messages between machines. `None` when the
+    /// value has no JSON form (undefined, a function or a symbol).
+    pub fn host_json_stringify(&mut self, value: Value) -> Result<Option<String>, Error> {
+        let global = self.global_object();
+        let json = self.get_property(global, "JSON")?;
+        let function = self.get_property(json, "stringify")?;
+        let at = self.pinned.len();
+        self.pinned.push(value);
+        let result = self.call_value(function, json, &[value]);
+        self.pinned.truncate(at);
+        let text = result.map_err(|e| match e {
+            RuntimeError::Thrown(v) => Error::Uncaught(self.describe_thrown(v)),
+            other => Error::Runtime(other),
+        })?;
+        Ok(text.as_string().map(|_| self.display(text)))
+    }
+
+    /// Reads JSON text into a value.
+    pub fn host_json_parse(&mut self, text: &str) -> Result<Value, Error> {
+        let global = self.global_object();
+        let json = self.get_property(global, "JSON")?;
+        let function = self.get_property(json, "parse")?;
+        let text = self.heap.alloc_string(text);
+        let at = self.pinned.len();
+        self.pinned.push(text);
+        let result = self.call_value(function, json, &[text]);
+        self.pinned.truncate(at);
+        result.map_err(|e| match e {
+            RuntimeError::Thrown(v) => Error::Uncaught(self.describe_thrown(v)),
+            other => Error::Runtime(other),
+        })
+    }
+
     /// Turns a value into text for messages, without failing.
     pub fn describe(&mut self, v: Value) -> String {
         // An error with a trace (the `debug` module) is shown with it.

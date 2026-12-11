@@ -1,0 +1,77 @@
+# Kernel
+
+`Kernel` is the global object that the native layer installs in the main machine. It is the only way for scripts to reach hardware. Processes do not see it, see [process.md](process.md).
+
+The native side lives in `kernel/native/src/runtime.rs`.
+
+## Functions
+
+### Kernel.ticks()
+
+Returns the milliseconds since the kernel started, as a number with a fraction.
+
+### Kernel.breakpoint()
+
+Triggers a breakpoint exception on purpose. The handler counts it and goes on.
+
+### Kernel.breakpointsHandled()
+
+Returns how many breakpoint exceptions were handled.
+
+### Kernel.halt()
+
+Stops the processor for ever. It never returns.
+
+## Kernel.memory
+
+### Kernel.memory.stats()
+
+Returns an object with the physical memory and the kernel heap.
+
+| Field | Meaning |
+| --- | --- |
+| pageSize | Bytes in a page |
+| totalPages | Pages the kernel manages |
+| freePages | Pages not in use |
+| regions | Memory regions reported by the firmware |
+| heapBytes | Bytes the kernel heap manages |
+| heapFreeBytes | Bytes of the heap never handed out |
+
+For the memory of the script engine itself use the `memory` module, see [mantis-modules.md](mantis-modules.md).
+
+## Kernel.io
+
+Port input and output. Ports are numbers from 0 to 65535, otherwise a `RangeError` is thrown.
+
+| Function | Does |
+| --- | --- |
+| inb(port) | Reads 8 bits |
+| inw(port) | Reads 16 bits |
+| inl(port) | Reads 32 bits |
+| outb(port, value) | Writes 8 bits |
+| outw(port, value) | Writes 16 bits |
+| outl(port, value) | Writes 32 bits |
+
+## Kernel.irq
+
+Hardware interrupt lines of the legacy controller, numbered 0 to 15, otherwise a `RangeError` is thrown.
+
+| Function | Does |
+| --- | --- |
+| enable(irq) | Lets the line interrupt the processor |
+| disable(irq) | Masks the line |
+
+## Events
+
+When an interrupt happens the native handler only queues an event. The main loop then calls `Kernel.dispatch(vector, data)` if the system defined it.
+
+- `vector` is the interrupt vector. Hardware lines start at 0x20, so line `n` arrives as `0x20 + n`.
+- `data` is a number the handler captured, for example a keyboard scancode.
+
+The queue holds a limited number of events and drops the newest when it is full. An error thrown by `Kernel.dispatch` is printed and the loop goes on.
+
+`system/boot.js` defines `Kernel.dispatch` with a table of handlers and a small keyboard driver as an example.
+
+## Output and timers
+
+`console.log`, `setTimeout`, `setInterval` and their clear functions are standard globals. Output goes to the serial port and the screen. Timers and promise jobs run in the main loop between events.

@@ -263,6 +263,18 @@ pub struct Chunk {
     pub name: Option<String>,
 }
 
+impl Proto {
+    /// The constants of this function and of every function nested in it. A
+    /// closure made later from a nested function needs them, so they live as
+    /// long as the outer function does.
+    pub fn all_constants(&self, out: &mut Vec<Value>) {
+        out.extend(self.consts.iter().copied());
+        for child in &self.functions {
+            child.all_constants(out);
+        }
+    }
+}
+
 /// A loaded function: code with its constants converted to values.
 #[derive(Debug)]
 pub struct Proto {
