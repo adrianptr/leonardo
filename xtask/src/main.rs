@@ -557,6 +557,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Swap process answered 188890 20000 7") {
         return Err("a swapped process lost its data".into());
     }
+    if !log.contains("Layouts ok us it test") {
+        return Err("the keyboard layout packs did not work".into());
+    }
     if !log.contains("Process files ok") {
         return Err("a process could not use its files".into());
     }

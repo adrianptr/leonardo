@@ -39,51 +39,102 @@ export class EventEmitter {
   }
 }
 
-// The printable keys of a keyboard by scancode, as the normal and the shifted character.
+// The printable keys of a keyboard by scancode, as the normal and the shifted
+// character. The tables come from layout packs, see the LayoutRegistry.
 export class KeyboardLayout {
-  constructor(name, keys) {
+  constructor(name, label, keys) {
     this.name = name;
+    this.label = label;
     this.keys = keys;
   }
+}
 
-  static #us() {
-    const keys = [];
-    const row = (first, normal, shifted) => {
+// The layout packs that are installed. A pack is a plain object, see
+// system/layouts/us.js for the format. The driver ships none, packs are
+// registered by the system at boot and more can be installed later.
+export class LayoutRegistry {
+  #packs = new Map();
+  #built = new Map();
+
+  constructor() {
+    // The layout to use when a wanted one is missing. Setup will set it to the
+    // layout chosen at install, until then it is the US one.
+    this.fallback = "us";
+  }
+
+  // Adds a pack, or replaces the pack of the same name.
+  register(pack) {
+    if (!pack || typeof pack.name !== "string" || pack.name === "") {
+      throw new TypeError("a layout pack needs a name");
+    }
+    if (pack.rows === undefined && pack.keys === undefined) {
+      throw new TypeError("a layout pack needs rows or keys");
+    }
+    this.#packs.set(pack.name, pack);
+    this.#built.clear();
+  }
+
+  // Loads a pack from a module on a volume, such as /system/layouts/de.js, and
+  // registers its default export. Returns a promise for the name of the layout.
+  async install(path) {
+    const module = await import(path);
+    this.register(module.default);
+    return module.default.name;
+  }
+
+  has(name) {
+    return this.#packs.has(name);
+  }
+
+  names() {
+    return [...this.#packs.keys()];
+  }
+
+  // The layout of a pack, or null when there is no such pack.
+  get(name) {
+    return this.#build(name, []);
+  }
+
+  // The layout wanted, or the fallback when it is not installed.
+  pick(name) {
+    return this.get(name) || this.get(this.fallback);
+  }
+
+  #build(name, chain) {
+    const built = this.#built.get(name);
+    if (built) {
+      return built;
+    }
+    const pack = this.#packs.get(name);
+    if (!pack) {
+      return null;
+    }
+    if (chain.includes(name)) {
+      throw new RangeError("layout " + name + " is its own base");
+    }
+    let keys = [];
+    if (pack.base !== undefined) {
+      const base = this.#build(pack.base, [...chain, name]);
+      if (!base) {
+        throw new RangeError("layout " + name + " needs the missing layout " + pack.base);
+      }
+      keys = base.keys.slice();
+    }
+    for (const [first, normal, shifted] of pack.rows || []) {
       for (let i = 0; i < normal.length; i++) {
         keys[first + i] = [normal[i], shifted[i]];
       }
-    };
-    row(0x02, "1234567890-=", "!@#$%^&*()_+");
-    row(0x10, "qwertyuiop[]", "QWERTYUIOP{}");
-    row(0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~");
-    row(0x2b, "\\zxcvbnm,./", "|ZXCVBNM<>?");
-    keys[0x39] = [" ", " "];
-    return keys;
-  }
-
-  static #italian(base) {
-    const keys = base.slice();
-    const overrides = {
-      0x03: ["2", '"'], 0x04: ["3", "£"], 0x07: ["6", "&"], 0x08: ["7", "/"],
-      0x09: ["8", "("], 0x0a: ["9", ")"], 0x0b: ["0", "="], 0x0c: ["'", "?"],
-      0x0d: ["ì", "^"], 0x1a: ["è", "é"], 0x1b: ["+", "*"], 0x27: ["ò", "ç"],
-      0x28: ["à", "°"], 0x29: ["\\", "|"], 0x2b: ["ù", "§"], 0x33: [",", ";"],
-      0x34: [".", ":"], 0x35: ["-", "_"], 0x56: ["<", ">"],
-    };
-    for (const code of Object.keys(overrides)) {
-      keys[Number(code)] = overrides[code];
     }
-    return keys;
+    for (const code of Object.keys(pack.keys || {})) {
+      keys[Number(code)] = pack.keys[code];
+    }
+    const layout = new KeyboardLayout(name, pack.label || name, keys);
+    this.#built.set(name, layout);
+    return layout;
   }
-
-  static LAYOUTS = (() => {
-    const us = KeyboardLayout.#us();
-    return {
-      us: new KeyboardLayout("us", us),
-      it: new KeyboardLayout("it", KeyboardLayout.#italian(us)),
-    };
-  })();
 }
+
+export const layouts = new LayoutRegistry();
 
 // The controller chip that both devices sit behind.
 export class Ps2Controller {
@@ -167,7 +218,7 @@ export class Keyboard {
     let key = name;
     let text = "";
     if (!key) {
-      const pair = input.layout.keys[code];
+      const pair = input.layout && input.layout.keys[code];
       if (!pair) {
         return;
       }
@@ -269,7 +320,8 @@ export class Mouse {
 export class InputManager extends EventEmitter {
   constructor() {
     super();
-    this.layout = KeyboardLayout.LAYOUTS.us;
+    // No layout until a pack is registered, keys that print wait for one.
+    this.layout = null;
     // Position of the pointer, kept inside the screen when there is one.
     this.pointer = { x: 0, y: 0, buttons: 0 };
     // The keys that are down right now, by code.
@@ -287,12 +339,19 @@ export class InputManager extends EventEmitter {
     this.hasMouse = false;
   }
 
+  // Uses an installed layout, throws when there is no such pack.
   setLayout(name) {
-    const layout = KeyboardLayout.LAYOUTS[name];
+    const layout = layouts.get(name);
     if (!layout) {
       throw new RangeError("unknown layout " + name);
     }
     this.layout = layout;
+  }
+
+  // Uses the layout wanted, or the fallback of the registry when it is not installed.
+  useLayout(name) {
+    this.layout = layouts.pick(name);
+    return this.layout;
   }
 
   start() {

@@ -2,12 +2,20 @@
 // then the demonstrations and checks that the smoke test relies on.
 
 import "./boot.js";
-import "./input.js";
+import { input, layouts } from "./input.js";
+import it from "../system/layouts/it.js";
+import us from "../system/layouts/us.js";
 import { scan } from "./disks.js";
 import "./tests/filesystems.js";
 import "./tests/scheduler.js";
 import "./tests/process-files.js";
 import "./tests/process-modules.js";
 import "./tests/swap.js";
+import "./tests/layouts.js";
+
+// The keyboard layouts that come with the system, more can be installed later.
+layouts.register(us);
+layouts.register(it);
+input.useLayout(layouts.fallback);
 
 scan.run();

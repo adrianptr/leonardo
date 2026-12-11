@@ -16,7 +16,7 @@ use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
 /// The modules of the kernel, every one by the name its imports use.
-const MODULES: [(&str, &str); 24] = [
+const MODULES: [(&str, &str); 27] = [
     ("main.js", include_str!("../../../kernel/main.js")),
     ("boot.js", include_str!("../../../kernel/boot.js")),
     (
@@ -34,6 +34,14 @@ const MODULES: [(&str, &str); 24] = [
     ("vfs.js", include_str!("../../../kernel/vfs.js")),
     ("modules.js", include_str!("../../../kernel/modules.js")),
     ("swap.js", include_str!("../../../kernel/swap.js")),
+    (
+        "system/layouts/us.js",
+        include_str!("../../../system/layouts/us.js"),
+    ),
+    (
+        "system/layouts/it.js",
+        include_str!("../../../system/layouts/it.js"),
+    ),
     ("services.js", include_str!("../../../kernel/services.js")),
     ("fat.js", include_str!("../../../kernel/fat.js")),
     ("exfat.js", include_str!("../../../kernel/exfat.js")),
@@ -60,6 +68,10 @@ const MODULES: [(&str, &str); 24] = [
     (
         "tests/swap.js",
         include_str!("../../../kernel/tests/swap.js"),
+    ),
+    (
+        "tests/layouts.js",
+        include_str!("../../../kernel/tests/layouts.js"),
     ),
     (
         "tests/process-modules.js",
