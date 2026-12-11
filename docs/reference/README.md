@@ -7,7 +7,7 @@ Reference for the objects and functions that scripts can use on Leonardo. Start 
 | [kernel.md](kernel.md) | The `Kernel` object, ticks, memory, port I/O, interrupts and events |
 | [input.md](input.md) | The keyboard and mouse driver and its events |
 | [storage.md](storage.md) | Device access for drivers, PCI and the block storage driver |
-| [filesystem.md](filesystem.md) | The virtual file system and the FAT32 driver |
+| [filesystem.md](filesystem.md) | The virtual file system and the FAT32, exFAT and ext drivers |
 | [process.md](process.md) | `Kernel.process` for the kernel side and the `process` object inside a process |
 | [system-calls.md](system-calls.md) | How process code reaches the kernel, the call numbers and the exceptions of ring 3 |
 | [scheduler.md](scheduler.md) | The JavaScript scheduler and how to start and control processes |

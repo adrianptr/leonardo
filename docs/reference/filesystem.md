@@ -27,14 +27,18 @@ The volume with the longest matching mount path serves a request. Moving files b
 - Folders grow when they run out of entries, and the free cluster count of the information sector is kept up to date.
 - Time stamps come from the system clock.
 
+## exFAT
+
+`kernel/exfat.js` reads and writes exFAT volumes, 512 byte sectors and a single allocation table. Names are matched with the upcase table of the volume, so lookups ignore case like other systems do. New and rewritten files always get a FAT chain, folders that were stored without one are converted when they need to grow. The volume is not marked dirty while it is written, so a power cut during a write can leave lost clusters that a checker repairs.
+
 ## ext2, ext3 and ext4
 
 `kernel/ext.js` reads volumes of the ext family, any block size, extents or block maps, 32 and 64 bit descriptors, large folders and symbolic links (followed in paths, `readlink` on the volume gives the target). Writing is refused. The journal is not replayed and checksums are not verified, so a volume that was not shut down cleanly can show older data. Volumes with compression, inline data, encryption, case folding or meta block groups are not mounted.
 
 ## Testing
 
-The smoke test builds a 128 MiB disk. The data partition gets `mkfs.fat`, the system mounts it on `/data`, creates, reads, renames and removes files and folders and then the host checks the volume with `fsck.fat` when it is installed. The Linux partition is made by `mke2fs -d` from a folder with a large file, a folder of 600 files and a symbolic link, and the system reads it back from `/linux`.
+The smoke test builds a 128 MiB disk. The data partition gets `mkfs.fat`, the system mounts it on `/vda3`, creates, reads, renames and removes files and folders and then the host checks the volume with `fsck.fat` when it is installed. The exFAT partition is formatted by `mkfs.exfat`, exercised the same way and checked by `fsck.exfat`. The Linux partition is made by `mke2fs -d` from a folder with a large file, a folder of 600 files and a symbolic link, and the system reads it back from its mount point. Every data partition is mounted on a path named after it, for example `/vda3`.
 
 ## Next
 
-ext4 writing, exFAT and NTFS follow, see the roadmap.
+ext4 writing and NTFS follow, see the roadmap.

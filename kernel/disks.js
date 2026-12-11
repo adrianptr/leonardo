@@ -110,25 +110,6 @@ function exercise(path) {
   }
 }
 
-for (const p of partitions) {
-  if (p.kind !== "data") {
-    continue;
-  }
-  try {
-    const volume = Vfs.mount("/data", p);
-    console.log("Mounted", p.name, "as", volume.info.type, "on /data, label", volume.info.label);
-    const disk = p.parent;
-    const marker = Storage.read(disk, 0, 1);
-    if (marker[0] === 0x4c && marker[1] === 0x45) {
-      exercise("/data");
-      Vfs.unmount("/data");
-      console.log("Filesystem fat32 ok");
-    }
-  } catch (e) {
-    console.log("Filesystem failed", e.message || e);
-  }
-}
-
 // The ext partition of the test disk was filled by the host, the driver reads it.
 function checkExt(path) {
   const hello = Vfs.decode(Vfs.readFile(path + "/hello.txt"));
@@ -167,19 +148,25 @@ function checkExt(path) {
   }
 }
 
+// Every data partition is mounted on a path named after it. The volumes on
+// the test disk are exercised, others are only mounted and never written to.
+const tests = { fat32: exercise, exfat: exercise, ext4: checkExt };
+
 for (const p of partitions) {
-  if (p.kind !== "linux") {
+  if (p.kind !== "data" && p.kind !== "linux") {
     continue;
   }
+  const path = "/" + p.name;
   try {
-    const volume = Vfs.mount("/linux", p);
-    console.log("Mounted", p.name, "as", volume.info.type, "on /linux, label", volume.info.label);
-    if (Storage.read(p.parent, 0, 1)[0] === 0x4c) {
-      checkExt("/linux");
-      Vfs.unmount("/linux");
-      console.log("Filesystem ext ok");
+    const volume = Vfs.mount(path, p);
+    console.log("Mounted", p.name, "as", volume.info.type, "on", path + ", label", volume.info.label);
+    const marker = Storage.read(p.parent, 0, 1);
+    if (marker[0] === 0x4c && marker[1] === 0x45 && tests[volume.info.type]) {
+      tests[volume.info.type](path);
+      Vfs.unmount(path);
+      console.log("Filesystem", volume.info.type, "ok");
     }
   } catch (e) {
-    console.log("Filesystem failed", e.message || e);
+    console.log("Filesystem failed", p.name, e.message || e);
   }
 }

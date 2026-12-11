@@ -97,7 +97,41 @@ fn make_test_disk(path: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&made.stderr)
         ));
     }
-    make_ext_partition(path)
+    make_ext_partition(path)?;
+    make_exfat_partition(path)
+}
+
+/// Formats a separate image with exFAT and copies it into its partition.
+fn make_exfat_partition(disk: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let error = |e: std::io::Error| format!("cannot build the exFAT partition: {e}");
+    let image = root().join("target/exfat.img");
+    fs::write(&image, vec![0u8; (EXFAT_SECTORS * 512) as usize]).map_err(error)?;
+    let made = Command::new(find_tool("mkfs.exfat"))
+        .args(["-L", "LEOEXF"])
+        .arg(&image)
+        .output()
+        .map_err(|e| format!("mkfs.exfat is needed to build the test disk: {e}"))?;
+    if !made.status.success() {
+        return Err(format!(
+            "mkfs.exfat failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&image)
+        .and_then(|mut f| f.read_to_end(&mut bytes))
+        .map_err(error)?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .open(disk)
+        .map_err(error)?;
+    target
+        .seek(SeekFrom::Start(EXFAT_FIRST * 512))
+        .and_then(|_| target.write_all(&bytes))
+        .map_err(error)?;
+    let _ = fs::remove_file(&image);
+    Ok(())
 }
 
 /// Fills a folder on the host and turns it into the ext4 partition of the test disk.
@@ -135,39 +169,42 @@ fn make_ext_partition(disk: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Lets the host check the FAT32 volume the system wrote, when its checker is there.
+/// Lets the host check the volumes the system wrote, when their checkers are there.
 fn verify_data_partition() -> Result<(), String> {
-    let checker = find_tool("fsck.fat");
+    verify_volume("fsck.fat", "FAT32", DATA_FIRST, DATA_SECTORS)?;
+    verify_volume("fsck.exfat", "exFAT", EXFAT_FIRST, EXFAT_SECTORS)
+}
+
+fn verify_volume(tool: &str, name: &str, first: u64, sectors: u64) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let checker = find_tool(tool);
     if !checker.exists() {
-        println!("fsck.fat not found, the volume was not checked by the host");
+        println!("{tool} not found, the {name} volume was not checked by the host");
         return Ok(());
     }
-    let disk = fs::File::open(root().join("target/disk.img")).map_err(|e| e.to_string())?;
-    let copy = root().join("target/data-partition.img");
-    {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let mut disk = disk;
-        disk.seek(SeekFrom::Start(DATA_FIRST * 512))
-            .map_err(|e| e.to_string())?;
-        let mut bytes = vec![0u8; (DATA_SECTORS * 512) as usize];
-        disk.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-        fs::File::create(&copy)
-            .and_then(|mut f| f.write_all(&bytes))
-            .map_err(|e| e.to_string())?;
-    }
+    let error = |e: std::io::Error| e.to_string();
+    let mut disk = fs::File::open(root().join("target/disk.img")).map_err(error)?;
+    let copy = root().join("target/volume-check.img");
+    disk.seek(SeekFrom::Start(first * 512)).map_err(error)?;
+    let mut bytes = vec![0u8; (sectors * 512) as usize];
+    disk.read_exact(&mut bytes).map_err(error)?;
+    fs::File::create(&copy)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(error)?;
     let out = Command::new(checker)
         .arg("-n")
         .arg(&copy)
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(error)?;
     let _ = fs::remove_file(&copy);
     if out.status.success() {
-        println!("fsck.fat found the FAT32 volume consistent");
+        println!("{tool} found the {name} volume consistent");
         Ok(())
     } else {
         Err(format!(
-            "fsck.fat found problems in the FAT32 volume\n{}",
-            String::from_utf8_lossy(&out.stdout)
+            "{tool} found problems in the {name} volume\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         ))
     }
 }
@@ -207,6 +244,12 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
         (guid(2), 34816, 51199, "swap"),
         (data_type, DATA_FIRST, DATA_FIRST + DATA_SECTORS - 1, "data"),
         (linux_type, EXT_FIRST, EXT_FIRST + EXT_SECTORS - 1, "linux"),
+        (
+            data_type,
+            EXFAT_FIRST,
+            EXFAT_FIRST + EXFAT_SECTORS - 1,
+            "exfat",
+        ),
     ];
     let mut entries = vec![0u8; 128 * 128];
     for (i, (kind, first, last, name)) in parts.iter().enumerate() {
@@ -275,13 +318,16 @@ fn run(esp: &Path, flags: &[String]) -> Result<(), String> {
 }
 
 /// Where the FAT32 data partition of the test disk starts and how long it is.
-/// The size of the test disk, 128 MiB.
-const TEST_DISK_SECTORS: u64 = 262_144;
+/// The size of the test disk, 144 MiB.
+const TEST_DISK_SECTORS: u64 = 294_912;
 const DATA_FIRST: u64 = 51200;
 const DATA_SECTORS: u64 = 81920;
 /// The ext4 partition, filled by the host, 32 MiB.
 const EXT_FIRST: u64 = 133_120;
 const EXT_SECTORS: u64 = 65_536;
+/// The exFAT partition, 32 MiB.
+const EXFAT_FIRST: u64 = 198_656;
+const EXFAT_SECTORS: u64 = 65_536;
 
 const READY_MESSAGE: &str = "Leonardo ready";
 
@@ -382,14 +428,20 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Partition vda1 system system") || !log.contains("Partition vda2 swap swap") {
         return Err("the partition table of the test disk was not read".into());
     }
-    if !log.contains("Mounted vda3 as fat32 on /data, label LEODATA") {
+    if !log.contains("Mounted vda3 as fat32 on /vda3, label LEODATA") {
         return Err("the FAT32 volume was not mounted".into());
     }
-    if !log.contains("Mounted vda4 as ext4 on /linux, label LEOEXT") {
+    if !log.contains("Mounted vda4 as ext4 on /vda4, label LEOEXT") {
         return Err("the ext4 volume was not mounted".into());
     }
-    if !log.contains("Filesystem ext ok") {
+    if !log.contains("Filesystem ext4 ok") {
         return Err("the ext driver failed to read the host made volume".into());
+    }
+    if !log.contains("Mounted vda5 as exfat on /vda5, label LEOEXF") {
+        return Err("the exFAT volume was not mounted".into());
+    }
+    if !log.contains("Filesystem exfat ok") {
+        return Err("the exFAT driver failed its test".into());
     }
     if !log.contains("Filesystem fat32 ok") {
         return Err("the FAT32 driver failed its test".into());
