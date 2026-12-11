@@ -75,13 +75,23 @@ pub(super) fn install(vm: &mut Vm) {
         ("padStart", |vm, t, a| pad(vm, t, a, true)),
         ("padEnd", |vm, t, a| pad(vm, t, a, false)),
         ("repeat", repeat),
-        ("split", split),
-        ("match", regexp::string_match),
-        ("matchAll", regexp::string_match_all),
-        ("search", regexp::string_search),
+        ("split", |vm, t, a| via_symbol(vm, 7, t, a, split)),
+        ("match", |vm, t, a| {
+            via_symbol(vm, 3, t, a, regexp::string_match)
+        }),
+        ("matchAll", |vm, t, a| {
+            via_symbol(vm, 4, t, a, regexp::string_match_all)
+        }),
+        ("search", |vm, t, a| {
+            via_symbol(vm, 6, t, a, regexp::string_search)
+        }),
         ("concat", concat),
-        ("replace", |vm, t, a| replace(vm, t, a, false)),
-        ("replaceAll", |vm, t, a| replace(vm, t, a, true)),
+        ("replace", |vm, t, a| {
+            via_symbol(vm, 5, t, a, |vm, t, a| replace(vm, t, a, false))
+        }),
+        ("replaceAll", |vm, t, a| {
+            via_symbol(vm, 5, t, a, |vm, t, a| replace(vm, t, a, true))
+        }),
         ("localeCompare", locale_compare),
         ("normalize", |vm, t, _| this_str(vm, t).map(|(v, _)| v)),
         ("isWellFormed", is_well_formed),
@@ -91,6 +101,38 @@ pub(super) fn install(vm: &mut Vm) {
     for (name, func) in methods {
         vm.define_native(sp, name, func);
     }
+}
+
+/// Lets an object with its own `Symbol.match`, `replace`, `search` or `split`
+/// method (`well_known[index]`) take over the string method. Regular
+/// expressions are handled by the string method itself.
+fn via_symbol(
+    vm: &mut Vm,
+    index: usize,
+    this: Value,
+    args: &[Value],
+    fallback: NativeFn,
+) -> RResult<Value> {
+    let pattern = arg(args, 0);
+    if let Some(h) = pattern.as_object() {
+        if !matches!(vm.heap.object(h).kind, ObjectKind::RegExp(_)) {
+            let key = Key::Symbol(vm.realm.well_known[index].heap_handle().expect("symbol"));
+            let method = vm.object_get(h, key, pattern)?;
+            if !matches!(vm.callable(method), Callable::No) {
+                if this.is_undefined() || this.is_null() {
+                    return Err(RuntimeError::Type(
+                        "string method called on null or undefined",
+                    ));
+                }
+                let text = vm.string_of(this)?;
+                let text = vm.heap.alloc_string_utf16(text);
+                let mut call_args = alloc::vec![text];
+                call_args.extend_from_slice(args.get(1..).unwrap_or(&[]));
+                return vm.call_value(method, pattern, &call_args);
+            }
+        }
+    }
+    fallback(vm, this, args)
 }
 
 fn string_function(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {

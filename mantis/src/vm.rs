@@ -29,6 +29,7 @@ mod memory;
 mod modules;
 mod numbers;
 mod objects;
+mod reflect;
 mod regexp;
 mod strings;
 mod symbols;
@@ -155,7 +156,9 @@ struct Realm {
     /// The well known symbol `Symbol.asyncIterator`.
     async_iterator_symbol: Value,
     /// `Symbol.toPrimitive`, `Symbol.toStringTag` and `Symbol.hasInstance`.
-    well_known: [Value; 3],
+    /// toPrimitive, toStringTag, hasInstance, match, matchAll, replace, search,
+    /// split, species, unscopables and isConcatSpreadable.
+    well_known: [Value; 11],
     promise_prototype: Handle,
     regexp_prototype: Handle,
     /// Shared by the iterators of arrays, strings, maps and sets.
@@ -333,6 +336,14 @@ impl Vm {
             "Symbol.toPrimitive",
             "Symbol.toStringTag",
             "Symbol.hasInstance",
+            "Symbol.match",
+            "Symbol.matchAll",
+            "Symbol.replace",
+            "Symbol.search",
+            "Symbol.split",
+            "Symbol.species",
+            "Symbol.unscopables",
+            "Symbol.isConcatSpreadable",
         ]
         .map(|name| {
             let description = heap.intern(name);
@@ -2776,6 +2787,7 @@ impl Vm {
         timers::install(self);
         modules::install(self);
         typed::install(self);
+        reflect::install(self);
     }
 
     // Conversions
@@ -3792,6 +3804,8 @@ fn this_promise(vm: &Vm, this: Value) -> RResult<Handle> {
 fn promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let p = this_promise(vm, this)?;
     let derived = vm.new_promise();
+    // A subclass gets promises of its own kind back from then.
+    vm.heap.object_mut(derived).proto = vm.heap.object(p).proto;
     vm.perform_then(p, arg(args, 0), arg(args, 1), Some(derived));
     Ok(Value::object(derived))
 }
@@ -3825,14 +3839,57 @@ fn finally_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value>
     Err(RuntimeError::Thrown(arg(args, 0)))
 }
 
-fn promise_resolve_static(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    Ok(Value::object(vm.coerce_promise(arg(args, 0))?))
+/// The prototype for promises made by a static method called on `ctor`, which
+/// is `Promise` itself or a subclass.
+fn promise_proto_of(vm: &mut Vm, ctor: Value) -> Handle {
+    let from_ctor = ctor
+        .as_object()
+        .and_then(|h| vm.object_get(h, Key::Name(vm.realm.prototype), ctor).ok())
+        .and_then(|p| p.as_object());
+    from_ctor.unwrap_or(vm.realm.promise_prototype)
 }
 
-fn promise_reject_static(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+fn promise_resolve_static(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let proto = promise_proto_of(vm, this);
+    let x = arg(args, 0);
+    if let Some(existing) = vm.as_promise(x) {
+        if vm.heap.object(existing).proto == Some(proto) {
+            return Ok(x);
+        }
+    }
+    let p = vm.coerce_promise(x)?;
+    if vm.heap.object(p).proto != Some(proto) {
+        if vm.as_promise(x) == Some(p) {
+            // The input is a promise of another kind, wrap it.
+            let wrapper = vm.new_promise();
+            vm.heap.object_mut(wrapper).proto = Some(proto);
+            vm.pinned.push(Value::object(wrapper));
+            let result = vm.resolve_promise(wrapper, x);
+            vm.pinned.pop();
+            result?;
+            return Ok(Value::object(wrapper));
+        }
+        vm.heap.object_mut(p).proto = Some(proto);
+    }
+    Ok(Value::object(p))
+}
+
+fn promise_reject_static(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let proto = promise_proto_of(vm, this);
     let p = vm.new_promise();
+    vm.heap.object_mut(p).proto = Some(proto);
     vm.reject_promise(p, arg(args, 0));
     Ok(Value::object(p))
+}
+
+/// Gives the promise a combinator returned the prototype of the subclass it was called on.
+fn retype(vm: &mut Vm, this: Value, result: RResult<Value>) -> RResult<Value> {
+    let result = result?;
+    if let Some(h) = result.as_object() {
+        let proto = promise_proto_of(vm, this);
+        vm.heap.object_mut(h).proto = Some(proto);
+    }
+    Ok(result)
 }
 
 /// Shared start of `all` and `allSettled`: the items, or a rejected promise.
@@ -3980,8 +4037,9 @@ fn any_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     store_element(vm, arg(args, 0), true)
 }
 
-fn promise_any(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    promise_combinator(vm, args, any_fulfilled, Some(any_rejected), true)
+fn promise_any(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let r = promise_combinator(vm, args, any_fulfilled, Some(any_rejected), true);
+    retype(vm, this, r)
 }
 
 fn all_fulfilled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
@@ -4008,15 +4066,22 @@ fn settled_rejected(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value>
     store_element(vm, record, false)
 }
 
-fn promise_all(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    promise_combinator(vm, args, all_fulfilled, None, false)
+fn promise_all(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let r = promise_combinator(vm, args, all_fulfilled, None, false);
+    retype(vm, this, r)
 }
 
-fn promise_all_settled(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
-    promise_combinator(vm, args, settled_fulfilled, Some(settled_rejected), false)
+fn promise_all_settled(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let r = promise_combinator(vm, args, settled_fulfilled, Some(settled_rejected), false);
+    retype(vm, this, r)
 }
 
-fn promise_race(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+fn promise_race(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
+    let r = promise_race_inner(vm, args);
+    retype(vm, this, r)
+}
+
+fn promise_race_inner(vm: &mut Vm, args: &[Value]) -> RResult<Value> {
     let items = match combinator_items(vm, arg(args, 0)) {
         Ok(items) => items,
         Err(rejected) => return Ok(rejected),
@@ -5878,6 +5943,43 @@ mod tests {
             .unwrap();
         NOW.fetch_add(5, Ordering::Relaxed);
         assert_eq!(vm.run_timers().unwrap(), None);
+    }
+
+    #[test]
+    fn string_protocol_symbols() {
+        assert_eq!(
+            run("'a-b'.split({ [Symbol.split](s, n) { return ['z', s, n]; } }, 3) + ''"),
+            "z,a-b,3"
+        );
+        assert_eq!(
+            run("'abc'.replace({ [Symbol.replace](s, r) { return s + '|' + r; } }, 'X')"),
+            "abc|X"
+        );
+        assert_eq!(run("'abc'.search({ [Symbol.search](s) { return 42; } }) + ',' + 'abc'.match({ [Symbol.match](s) { return 'm' + s; } })"), "42,mabc");
+        assert_eq!(
+            run("'a1b'.replace(/\\d/, '-') + ',' + 'a,b'.split(',')"),
+            "a-b,a,b"
+        );
+        assert_eq!(run("typeof Symbol.species + typeof Symbol.unscopables + (Array[Symbol.species] === Array) + (Map[Symbol.species] === Map)"), "symbolsymboltruetrue");
+        assert_eq!(run("const o = { length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true }; const q = [3]; q[Symbol.isConcatSpreadable] = false; [1].concat(o, q).length"), "4");
+    }
+
+    #[test]
+    fn promise_subclasses() {
+        assert_eq!(
+            run_async("class P extends Promise { tag() { return 'p'; } } const a = P.resolve(1); out.push(a instanceof P); out.push(a.then(x => x).tag()); out.push(P.all([1]) instanceof P); out.push(P.reject(1).catch(() => 0) instanceof P); out.push(new P(r => r(5)).tag()); out.push(Promise.resolve(1) instanceof P); P.resolve(7).then(v => out.push(v));"),
+            "true,p,true,true,p,false,7"
+        );
+    }
+
+    #[test]
+    fn reflect_operations() {
+        assert_eq!(run("Reflect.apply(Math.max, null, [1, 5, 2])"), "5");
+        assert_eq!(run("class A { constructor(x) { this.x = x; } } Reflect.construct(A, [7]).x + ',' + (Reflect.construct(Map, []) instanceof Map)"), "7,true");
+        assert_eq!(run("const o = {a: 1}; [Reflect.get(o, 'a'), Reflect.set(o, 'b', 2), o.b, Reflect.has(o, 'b'), Reflect.deleteProperty(o, 'a'), 'a' in o] + ''"), "1,true,2,true,true,false");
+        assert_eq!(run("const o = {}; [Reflect.defineProperty(o, 'x', {value: 1}), Reflect.defineProperty(Object.freeze({}), 'y', {value: 1})] + ''"), "true,false");
+        assert_eq!(run("const s = Symbol('k'); const o = {a: 1, [s]: 2}; Reflect.ownKeys(o).length + ',' + Object.getOwnPropertySymbols(o).length + ',' + (Object.getOwnPropertySymbols(o)[0] === s)"), "2,1,true");
+        assert_eq!(run("const o = Object.freeze({a: 1}); [Reflect.set(o, 'a', 2), Reflect.isExtensible(o), Reflect.getPrototypeOf([]) === Array.prototype] + ''"), "false,false,true");
     }
 
     #[test]

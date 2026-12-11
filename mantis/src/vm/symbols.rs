@@ -16,10 +16,45 @@ pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.symbol_prototype;
     vm.define_value(ctor, "prototype", Value::object(proto));
     vm.define_value(proto, "constructor", value);
-    let [to_primitive, to_string_tag, has_instance] = vm.realm.well_known;
-    vm.define_value(ctor, "toPrimitive", to_primitive);
-    vm.define_value(ctor, "toStringTag", to_string_tag);
-    vm.define_value(ctor, "hasInstance", has_instance);
+    let well_known = vm.realm.well_known;
+    let (to_string_tag, species) = (well_known[1], well_known[8]);
+    let names = [
+        "toPrimitive",
+        "toStringTag",
+        "hasInstance",
+        "match",
+        "matchAll",
+        "replace",
+        "search",
+        "split",
+        "species",
+        "unscopables",
+        "isConcatSpreadable",
+    ];
+    for (name, symbol) in names.into_iter().zip(well_known) {
+        vm.define_value(ctor, name, symbol);
+    }
+    // Constructors that make new objects of their own kind answer with themselves.
+    for name in ["Array", "Map", "Set", "Promise", "RegExp", "ArrayBuffer"] {
+        let key = vm.heap.intern(name);
+        if let Some(Property::Data { value, .. }) =
+            vm.heap.lookup(global, PropertyKey::String(key)).copied()
+        {
+            if let Some(class) = value.as_object() {
+                let getter = vm.native_with_data(
+                    "[Symbol.species]",
+                    |_, this, _| Ok(this),
+                    [Value::UNDEFINED; 4],
+                );
+                vm.define_accessor(
+                    class,
+                    Key::Symbol(species.heap_handle().unwrap()),
+                    getter,
+                    false,
+                );
+            }
+        }
+    }
     // The built in collections and promises report their kind through the tag.
     for name in ["Map", "Set", "WeakMap", "WeakSet", "Promise", "Symbol"] {
         let key = vm.heap.intern(name);

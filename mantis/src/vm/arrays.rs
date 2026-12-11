@@ -161,8 +161,31 @@ fn concat(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let (h, _) = items_of(vm, this)?;
     let mut out = vm.array_items_mut(h)?.clone();
     for a in args {
+        let flag = match a.as_object() {
+            Some(o) => {
+                let key = Key::Symbol(vm.realm.well_known[10].heap_handle().expect("symbol"));
+                vm.object_get(o, key, *a)?
+            }
+            None => Value::UNDEFINED,
+        };
+        let spread = if flag.is_undefined() {
+            matches!(
+                a.as_object().map(|o| &vm.heap.object(o).kind),
+                Some(ObjectKind::Array(_))
+            )
+        } else {
+            vm.to_boolean(flag)
+        };
         match a.as_object().map(|o| &vm.heap.object(o).kind) {
-            Some(ObjectKind::Array(items)) => out.extend_from_slice(items),
+            Some(ObjectKind::Array(items)) if spread => out.extend_from_slice(items),
+            Some(_) if spread => {
+                let len = vm.get_value(*a, Key::Name(vm.realm.length))?;
+                let len = vm.to_number(len)?.max(0.0) as usize;
+                check_len(len)?;
+                for i in 0..len {
+                    out.push(vm.get_value(*a, Key::Index(i as u32))?);
+                }
+            }
             _ => out.push(*a),
         }
         check_len(out.len())?;

@@ -47,12 +47,7 @@ pub(super) fn install(vm: &mut Vm) {
             let key = vm.key_of(arg(a, 1))?;
             Ok(Value::bool(has_own(vm, arg(a, 0), key)))
         }),
-        ("getOwnPropertySymbols", |vm, _, _| {
-            Ok(Value::object(
-                vm.heap
-                    .alloc_array(Some(vm.realm.array_prototype), Vec::new()),
-            ))
-        }),
+        ("getOwnPropertySymbols", own_symbols),
         ("groupBy", group_by),
     ];
     for (name, func) in statics {
@@ -81,7 +76,7 @@ fn same_value(vm: &Vm, x: Value, y: Value) -> bool {
     }
 }
 
-fn require_object(v: Value, what: &'static str) -> RResult<Handle> {
+pub(super) fn require_object(v: Value, what: &'static str) -> RResult<Handle> {
     v.as_object().ok_or(RuntimeError::Type(what))
 }
 
@@ -233,7 +228,7 @@ fn is_restricted(vm: &mut Vm, args: &[Value], level: Level) -> RResult<Value> {
     Ok(Value::bool(restricted))
 }
 
-fn get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+pub(super) fn get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let v = arg(args, 0);
     let proto = match v.kind() {
         Some(Kind::Object) => vm.heap.object(v.as_object().unwrap()).proto,
@@ -259,7 +254,7 @@ fn proto_arg(v: Value) -> RResult<Option<Handle>> {
     }
 }
 
-fn set_prototype_of(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+pub(super) fn set_prototype_of(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let target = arg(args, 0);
     let proto = proto_arg(arg(args, 1))?;
     let Some(h) = target.as_object() else {
@@ -290,7 +285,7 @@ fn create(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
 }
 
 /// Reads a property descriptor object and defines the property.
-fn define_from_descriptor(vm: &mut Vm, h: Handle, key: Key, desc: Value) -> RResult<()> {
+pub(super) fn define_from_descriptor(vm: &mut Vm, h: Handle, key: Key, desc: Value) -> RResult<()> {
     let d = require_object(desc, "property descriptor must be an object")?;
     let field = |vm: &mut Vm, name: &str| -> RResult<Option<Value>> {
         let n = vm.heap.intern(name);
@@ -419,7 +414,24 @@ fn define_properties(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value
     Ok(target)
 }
 
-fn get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+/// `Object.getOwnPropertySymbols`, which leaves out private class names.
+pub(super) fn own_symbols(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+    let h = require_object(arg(args, 0), "argument is not an object")?;
+    let symbols: Vec<Value> = vm
+        .heap
+        .object(h)
+        .own_keys()
+        .filter_map(|k| match k {
+            PropertyKey::Symbol(s) if !vm.heap.is_private_name(s) => Some(Value::symbol(s)),
+            _ => None,
+        })
+        .collect();
+    Ok(Value::object(
+        vm.heap.alloc_array(Some(vm.realm.array_prototype), symbols),
+    ))
+}
+
+pub(super) fn get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
     let h = require_object(arg(args, 0), "argument is not an object")?;
     let mut names: Vec<Value> = Vec::new();
     if let ObjectKind::Array(items) = &vm.heap.object(h).kind {
@@ -441,7 +453,11 @@ fn get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<
     ))
 }
 
-fn get_own_property_descriptor(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value> {
+pub(super) fn get_own_property_descriptor(
+    vm: &mut Vm,
+    _this: Value,
+    args: &[Value],
+) -> RResult<Value> {
     let h = require_object(arg(args, 0), "argument is not an object")?;
     let key = vm.key_of(arg(args, 1))?;
     let property = match (&vm.heap.object(h).kind, key) {
