@@ -534,3 +534,25 @@ pub fn map_device(address: usize) -> bool {
     flush(page);
     true
 }
+
+/// Lets code run from a page, or takes that right away again. Used for the
+/// short time the start code of other processors lives in low memory.
+pub fn set_executable(address: usize, executable: bool) {
+    if !active() {
+        return;
+    }
+    let page = address & !(PAGE_SIZE - 1);
+    let _guard = crate::preempt::Guard::new();
+    // SAFETY: the tables are live and the page is mapped.
+    unsafe {
+        if let Some(slot) = page_entry(page) {
+            let value = slot.read();
+            slot.write(if executable {
+                value & !NO_EXECUTE
+            } else {
+                value | NO_EXECUTE
+            });
+        }
+    }
+    flush(page);
+}

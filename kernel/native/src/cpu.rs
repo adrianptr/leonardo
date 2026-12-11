@@ -152,6 +152,38 @@ pub(crate) const USER_CODE: u16 = 0x30 | 3;
 pub(crate) const KERNEL_DATA: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 
+/// Loads the table of segments on a processor that starts later. It has no
+/// task state segment yet, so it must not take interrupts.
+pub(crate) fn load_core_segments() {
+    // SAFETY: the table is the one `load_segments` built before any other core started.
+    unsafe {
+        let gdt = &*core::ptr::addr_of!(GDT);
+        let pointer = TablePointer {
+            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+            base: gdt.as_ptr() as u64,
+        };
+        asm!(
+            "lgdt [{ptr}]",
+            "push {code}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ds, {data:x}",
+            "mov es, {data:x}",
+            "mov ss, {data:x}",
+            "xor {tmp:e}, {tmp:e}",
+            "mov fs, {tmp:x}",
+            "mov gs, {tmp:x}",
+            ptr = in(reg) &pointer,
+            code = in(reg) u64::from(KERNEL_CODE),
+            data = in(reg) u32::from(KERNEL_DATA),
+            tmp = out(reg) _,
+            options(preserves_flags),
+        );
+    }
+}
+
 fn load_segments() {
     // SAFETY: the tables are static, written once here before they are loaded,
     // and the selectors match the descriptors built below.

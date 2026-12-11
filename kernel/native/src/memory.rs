@@ -12,6 +12,10 @@ pub const PAGE_SIZE: usize = 4096;
 /// Memory below this address is never handed out (legacy areas, the first megabyte).
 const LOW_LIMIT: usize = 1 << 20;
 
+/// The page for the start code of other processors lies between these.
+const LOW_FLOOR: usize = 0x8000;
+const LOW_CEILING: usize = 0xA0000;
+
 /// Pages covered by the global bitmap, 32 GiB of physical memory.
 const GLOBAL_PAGES: usize = 8 * 1024 * 1024;
 
@@ -195,6 +199,7 @@ struct Global {
     bits: UnsafeCell<[u64; GLOBAL_PAGES / 64]>,
     pages: UnsafeCell<Option<Pages<'static>>>,
     regions: UnsafeCell<usize>,
+    low_page: UnsafeCell<usize>,
 }
 
 // SAFETY: the kernel runs on one core and interrupt handlers never allocate pages.
@@ -204,6 +209,7 @@ static GLOBAL: Global = Global {
     bits: UnsafeCell::new([u64::MAX; GLOBAL_PAGES / 64]),
     pages: UnsafeCell::new(None),
     regions: UnsafeCell::new(0),
+    low_page: UnsafeCell::new(0),
 };
 
 fn global() -> Option<&'static mut Pages<'static>> {
@@ -233,10 +239,28 @@ pub unsafe fn init_uefi(map: *const u8, size: usize, stride: usize) {
             regions += 1;
             if kind == Kind::Usable {
                 pages.add_free(region.start, region.bytes);
+                // A free page under 640 KiB, the highest one, is kept for the
+                // code that starts the other processors.
+                let end = (region.start + region.bytes).min(LOW_CEILING) & !(PAGE_SIZE - 1);
+                if end >= region.start + PAGE_SIZE && end - PAGE_SIZE >= LOW_FLOOR {
+                    let page = end - PAGE_SIZE;
+                    // Single threaded access, called once.
+                    let slot = &mut *GLOBAL.low_page.get();
+                    if page > *slot {
+                        *slot = page;
+                    }
+                }
             }
         });
         *GLOBAL.regions.get() = regions;
     }
+}
+
+/// A free page of memory below 640 KiB that the kernel keeps out of the
+/// allocator, or 0 when there is none. The other processors start from there.
+pub fn low_page() -> usize {
+    // SAFETY: written once by `init_uefi`, before anything reads it.
+    unsafe { *GLOBAL.low_page.get() }
 }
 
 /// Takes contiguous pages from the machine. Returns the physical address,

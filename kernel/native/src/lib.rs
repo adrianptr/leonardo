@@ -27,6 +27,8 @@ pub mod process;
 #[cfg(target_arch = "x86_64")]
 pub mod runtime;
 #[cfg(target_arch = "x86_64")]
+pub mod smp;
+#[cfg(target_arch = "x86_64")]
 pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod thread;
@@ -162,6 +164,8 @@ pub fn start(scripts: &[(&str, &str)]) -> ! {
         entropy: host::entropy,
     });
     cpu::enable_interrupts();
+    #[cfg(target_arch = "x86_64")]
+    smp::start();
     for (name, script) in scripts {
         vm.set_script_name(name);
         if let Err(e) = vm.eval(script) {

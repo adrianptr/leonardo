@@ -172,3 +172,24 @@ pub fn init(hz: u32) -> bool {
     ACTIVE.store(true, Ordering::Relaxed);
     true
 }
+
+/// The identity of the local controller of the processor that runs now.
+pub fn local_id() -> u32 {
+    read_local(ID) >> 24
+}
+
+/// Sends an interrupt to another processor. `low` holds the vector, the
+/// delivery mode and the flags, see the ICR of the local controller.
+pub fn send_ipi(target: u32, low: u32) {
+    const ICR_LOW: usize = 0x300;
+    const ICR_HIGH: usize = 0x310;
+    const PENDING: u32 = 1 << 12;
+    while read_local(ICR_LOW) & PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    write_local(ICR_HIGH, target << 24);
+    write_local(ICR_LOW, low);
+    while read_local(ICR_LOW) & PENDING != 0 {
+        core::hint::spin_loop();
+    }
+}

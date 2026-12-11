@@ -59,6 +59,11 @@ pub fn install(vm: &mut Vm) {
             ("overrides", machine.overrides.len() as f64),
         ]);
         vm.host_set(record, "apic", Value::bool(crate::apic::active()));
+        vm.host_set(
+            record,
+            "started",
+            Value::number(crate::smp::started() as f64),
+        );
         Ok(record)
     });
     let io = vm.host_child(kernel, "io");
