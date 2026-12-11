@@ -231,7 +231,7 @@ impl Vm {
         out.push(close);
     }
 
-    fn is_error_object(&self, h: Handle) -> bool {
+    pub(super) fn is_error_object(&self, h: Handle) -> bool {
         let base = self.realm.errors[0];
         let mut current = self.heap.object(h).proto;
         while let Some(o) = current {

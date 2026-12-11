@@ -24,6 +24,7 @@ mod collections;
 mod console;
 mod date;
 mod debug;
+mod extras;
 mod json;
 mod memory;
 mod modules;
@@ -2834,6 +2835,7 @@ impl Vm {
         modules::install(self);
         typed::install(self);
         reflect::install(self);
+        extras::install(self);
     }
 
     // Conversions
@@ -6039,6 +6041,20 @@ mod tests {
         assert_eq!(
             run_async("async function* inner() { const a = yield 'q1'; out.push('got ' + a); const b = yield 'q2'; out.push('got ' + b); } async function* outer() { yield* inner(); } (async () => { const g = outer(); await g.next(); await g.next('A'); await g.next('B'); })();"),
             "got A,got B"
+        );
+    }
+
+    #[test]
+    fn weak_refs_and_structured_clone() {
+        assert_eq!(run("const o = {a: 1}; const w = new WeakRef(o); (w.deref() === o) + ',' + typeof new FinalizationRegistry(() => {}).register"), "true,function");
+        assert_eq!(
+            run("const src = { n: 1, d: new Date(5), list: [1, { x: 2 }], m: new Map([[1, { y: 3 }]]), s: new Set([4]), t: new Uint8Array([1, 2]) }; src.self = src; const c = structuredClone(src); [c !== src, c.self === c, c.list[1] !== src.list[1], c.list[1].x, c.d.getTime(), c.m.get(1).y, c.s.has(4), c.t + '', c.t.buffer !== src.t.buffer] + ''"),
+            "true,true,true,2,5,3,true,1,2,true"
+        );
+        assert_eq!(run("let e = []; for (const bad of [() => 1, Symbol('s')]) { try { structuredClone(bad); } catch (x) { e.push(x.constructor.name); } } e + ''"), "TypeError,TypeError");
+        assert_eq!(
+            run("const c = structuredClone(new Error('m')); (c instanceof Error) + c.message"),
+            "truem"
         );
     }
 
