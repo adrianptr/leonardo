@@ -94,6 +94,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] HTML parser and CSS parser (the interface is built as if the operating system were one large browser)
 - [ ] Layout engine, rendering of the document model and DOM bindings for Mantis
 - [ ] Graphical model and design system
+- [ ] Complete graphical shell (desktop, window manager, launcher, task and notification areas, settings, file browser, lock screen, theming from the design system), built on windowing, the layout engine and the design system, with versions for desktop and for touch devices
 
 ## Phase 5 - Platforms
 
