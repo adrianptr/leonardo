@@ -125,6 +125,8 @@ fn map_key(vm: &Vm, v: Value) -> MapKey {
     if let Some(n) = v.as_number() {
         let n = if n == 0.0 { 0.0 } else { n };
         MapKey::Num(Value::number(n).bits())
+    } else if let Some(b) = v.as_bigint() {
+        MapKey::Big(vm.heap.bigint(b).to_decimal())
     } else if let Some(s) = v.as_string() {
         MapKey::Str(vm.heap.string(s).to_vec())
     } else {

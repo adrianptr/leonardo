@@ -23,6 +23,7 @@ pub enum Kind {
     String = 4,
     Object = 5,
     Symbol = 6,
+    BigInt = 7,
 }
 
 /// A handle to a heap cell, managed by the garbage collector.
@@ -79,6 +80,14 @@ impl Value {
         Value::tagged(Kind::Symbol, handle.0)
     }
 
+    pub fn bigint(handle: Handle) -> Value {
+        Value::tagged(Kind::BigInt, handle.0)
+    }
+
+    pub fn as_bigint(self) -> Option<Handle> {
+        (self.kind() == Some(Kind::BigInt)).then(|| Handle(self.payload()))
+    }
+
     fn is_tagged(self) -> bool {
         self.0 & TAG_PREFIX == TAG_PREFIX
     }
@@ -95,7 +104,8 @@ impl Value {
             3 => Kind::Int,
             4 => Kind::String,
             5 => Kind::Object,
-            _ => Kind::Symbol,
+            6 => Kind::Symbol,
+            _ => Kind::BigInt,
         })
     }
 
@@ -141,7 +151,9 @@ impl Value {
     /// Returns the heap handle of any value that lives on the heap.
     pub fn heap_handle(self) -> Option<Handle> {
         match self.kind() {
-            Some(Kind::String | Kind::Object | Kind::Symbol) => Some(Handle(self.payload())),
+            Some(Kind::String | Kind::Object | Kind::Symbol | Kind::BigInt) => {
+                Some(Handle(self.payload()))
+            }
             _ => None,
         }
     }
@@ -158,6 +170,7 @@ impl fmt::Debug for Value {
             Some(Kind::String) => write!(f, "String(#{})", self.payload()),
             Some(Kind::Object) => write!(f, "Object(#{})", self.payload()),
             Some(Kind::Symbol) => write!(f, "Symbol(#{})", self.payload()),
+            Some(Kind::BigInt) => write!(f, "BigInt(#{})", self.payload()),
         }
     }
 }

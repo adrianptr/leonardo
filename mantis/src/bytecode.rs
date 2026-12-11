@@ -41,6 +41,8 @@ pub enum UnOp {
     Neg,
     /// Converts to a number, as the unary plus does.
     ToNumber,
+    /// Converts to a number or a BigInt, as the operands of `++` and `--` are.
+    ToNumeric,
     Not,
     BitNot,
     Typeof,
@@ -222,6 +224,8 @@ pub enum UpvalueDesc {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Number(f64),
+    /// A BigInt literal.
+    BigInt(String),
     String(String),
     /// A property or global name, stored as an interned string.
     Name(String),

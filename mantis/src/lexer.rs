@@ -59,6 +59,8 @@ pub enum TokenKind {
     Identifier(String),
     Keyword(&'static str),
     Number(f64),
+    /// An integer literal with the n suffix, as written without the suffix.
+    BigInt(String),
     String(String),
     /// A template literal: the text parts, their raw source and the source of each `${}` part.
     Template(Vec<String>, Vec<String>, Vec<String>),
@@ -333,6 +335,13 @@ impl<'a> Lexer<'a> {
                 return self.error("missing exponent digits");
             }
         }
+        if self.peek() == Some('n') && !text.contains(['.', 'e']) {
+            self.bump();
+            if self.peek().is_some_and(is_id_start) {
+                return self.error("identifier directly after number");
+            }
+            return Ok(TokenKind::BigInt(text));
+        }
         if self.peek().is_some_and(is_id_start) {
             return self.error("identifier directly after number");
         }
@@ -360,6 +369,7 @@ impl<'a> Lexer<'a> {
         self.bump();
         let mut value = 0f64;
         let mut count = 0;
+        let mut digits = String::new();
         while let Some(c) = self.peek() {
             if c == '_' {
                 self.bump();
@@ -368,6 +378,7 @@ impl<'a> Lexer<'a> {
             match c.to_digit(radix) {
                 Some(d) => {
                     value = value * radix as f64 + d as f64;
+                    digits.push(c);
                     count += 1;
                     self.bump();
                 }
@@ -376,6 +387,18 @@ impl<'a> Lexer<'a> {
         }
         if count == 0 {
             return self.error("missing digits");
+        }
+        if self.peek() == Some('n') {
+            self.bump();
+            if self.peek().is_some_and(is_id_start) {
+                return self.error("identifier directly after number");
+            }
+            let prefix = match radix {
+                16 => "0x",
+                8 => "0o",
+                _ => "0b",
+            };
+            return Ok(TokenKind::BigInt(alloc::format!("{prefix}{digits}")));
         }
         if self.peek().is_some_and(is_id_start) {
             return self.error("identifier directly after number");

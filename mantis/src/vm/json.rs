@@ -432,6 +432,7 @@ fn write_property(
 
 fn write_value(vm: &mut Vm, w: &mut Writer, value: Value, depth: usize) -> RResult<bool> {
     match value.kind() {
+        Some(Kind::BigInt) => return Err(RuntimeError::Type("cannot serialize a BigInt")),
         Some(Kind::Null) => w.out.extend("null".encode_utf16()),
         Some(Kind::Bool) => w.out.extend(
             if value.as_bool() == Some(true) {

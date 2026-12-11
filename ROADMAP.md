@@ -39,6 +39,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Well known symbols toPrimitive, toStringTag and hasInstance (Object.prototype.toString reports tags)
 - [x] ArrayBuffer, typed arrays (Int8 to Float64, Uint8Clamped), DataView, console output for them
 - [x] Symbols match, matchAll, replace, search, split (string methods hand over to objects that define them), species, unscopables and isConcatSpreadable, Reflect, Object.getOwnPropertySymbols, name of native functions, constants of finished scripts are released by the collector
+- [x] Proxy (get, set, has, deleteProperty, ownKeys, apply and construct traps, Proxy.revocable) and BigInt (literals, operators, BigInt function, asIntN and asUintN, mixed comparisons, Map and Set keys)
+- [ ] Absent still: Intl, Atomics and SharedArrayBuffer, BigInt64Array and BigUint64Array, Proxy traps for getPrototypeOf, defineProperty and getOwnPropertyDescriptor, the has trap swallows errors
 - [ ] Still open here: closing an iterator when a destructuring default throws, species is defined but only promise subclasses use the kind of the receiver, unscopables has no effect
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
@@ -51,7 +53,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Standard library gaps closed: real iterators for arrays, strings and matchAll, wrapper objects, Symbol.for, keyFor and description, Promise.any
 - [ ] Library details left for later: time zones in Date, JSON for wrapper objects, indexed access on String objects
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
-- [ ] Missing semantics noted so far: top level let, const, var and functions of a script stay local to it like in a module so scripts use globalThis to share names (by design), index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts, WeakRef (strong), FinalizationRegistry (never calls back) and structuredClone exist, still absent Proxy, BigInt, Intl and the Atomics and SharedArrayBuffer family
+- [ ] Missing semantics noted so far: top level let, const, var and functions of a script stay local to it like in a module so scripts use globalThis to share names (by design), index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts, WeakRef (strong), FinalizationRegistry (never calls back) and structuredClone exist
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks

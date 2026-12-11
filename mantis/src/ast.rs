@@ -175,6 +175,8 @@ pub enum MemberProp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),
+    /// A BigInt literal, the digits without the suffix.
+    BigInt(String),
     String(String),
     /// A regular expression literal with its pattern and flags.
     RegExp(String, String),

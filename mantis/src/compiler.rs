@@ -365,6 +365,7 @@ fn walk_class(c: &Class, out: &mut BTreeSet<String>) {
 fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
     match e {
         Expr::Number(_)
+        | Expr::BigInt(_)
         | Expr::String(_)
         | Expr::RegExp(..)
         | Expr::Bool(_)
@@ -554,6 +555,7 @@ fn writes_late(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Number(_)
+            | Expr::BigInt(_)
             | Expr::String(_)
             | Expr::Bool(_)
             | Expr::Null
@@ -669,6 +671,7 @@ impl Compiler {
         let f = self.f();
         let existing = f.constants.iter().position(|k| match (k, &c) {
             (Constant::Number(a), Constant::Number(b)) => a.to_bits() == b.to_bits(),
+            (Constant::BigInt(a), Constant::BigInt(b)) => a == b,
             (Constant::String(a), Constant::String(b)) | (Constant::Name(a), Constant::Name(b)) => {
                 a == b
             }
@@ -1891,6 +1894,10 @@ impl Compiler {
     fn expr_to_inner(&mut self, e: &Expr, dst: Reg) -> CResult<()> {
         match e {
             Expr::Number(n) => self.load_number(dst, *n),
+            Expr::BigInt(digits) => {
+                let k = self.constant(Constant::BigInt(digits.clone()));
+                self.emit(Op::LoadConst(dst, k));
+            }
             Expr::String(s) => {
                 let k = self.constant(Constant::String(s.clone()));
                 self.emit(Op::LoadConst(dst, k));
@@ -2851,7 +2858,7 @@ impl Compiler {
                 }
             } else {
                 let old = self.alloc()?;
-                self.emit(Op::Unary(UnOp::ToNumber, old, var));
+                self.emit(Op::Unary(UnOp::ToNumeric, old, var));
                 self.emit(Op::Incr(var, old, delta));
                 self.emit(Op::Move(dst, old));
             }
@@ -2860,7 +2867,7 @@ impl Compiler {
         let old = self.alloc()?;
         self.read_target(target, old);
         if !prefix && !discard {
-            self.emit(Op::Unary(UnOp::ToNumber, old, old));
+            self.emit(Op::Unary(UnOp::ToNumeric, old, old));
         }
         let new = self.alloc()?;
         self.emit(Op::Incr(new, old, delta));

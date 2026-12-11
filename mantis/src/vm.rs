@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 mod arrays;
+mod bigints;
 mod collections;
 mod console;
 mod date;
@@ -166,6 +167,7 @@ struct Realm {
     /// Shared by the iterators of arrays, strings, maps and sets.
     iterator_prototype: Handle,
     symbol_prototype: Handle,
+    bigint_prototype: Handle,
     /// Prototypes of the error types, indexed by `ErrorKind`.
     errors: [Handle; 5],
 }
@@ -323,6 +325,7 @@ impl Vm {
         let regexp_prototype = plain(&mut heap);
         let iterator_prototype = plain(&mut heap);
         let symbol_prototype = plain(&mut heap);
+        let bigint_prototype = plain(&mut heap);
         let errors = [
             error_proto,
             heap.alloc_object(Some(error_proto)),
@@ -378,6 +381,7 @@ impl Vm {
             regexp_prototype,
             iterator_prototype,
             symbol_prototype,
+            bigint_prototype,
             errors,
         };
         let mut vm = Vm {
@@ -476,6 +480,10 @@ impl Vm {
             .iter()
             .map(|c| match c {
                 Constant::Number(n) => Value::number(*n),
+                Constant::BigInt(text) => {
+                    let value = crate::bigint::BigInt::parse_text(text).unwrap_or_default();
+                    self.heap.alloc_bigint(value)
+                }
                 Constant::String(s) => self.heap.alloc_string(s),
                 Constant::Name(s) => Value::string(self.heap.intern(s)),
             })
@@ -697,10 +705,13 @@ impl Vm {
                     let x = reg!(a);
                     reg!(d) = match x.as_number() {
                         Some(p) => Value::number(p + f64::from(n)),
-                        None => {
-                            let num = self.unary(UnOp::ToNumber, x)?;
-                            self.binary(BinOp::Add, num, Value::int(i32::from(n)))?
-                        }
+                        None => match self.bigint_step(x, n)? {
+                            Some(v) => v,
+                            None => {
+                                let num = self.unary(UnOp::ToNumeric, x)?;
+                                self.binary(BinOp::Add, num, Value::int(i32::from(n)))?
+                            }
+                        },
                     };
                 }
                 Op::GetProto(d, s) => {
@@ -1677,6 +1688,7 @@ impl Vm {
                 r.regexp_prototype,
                 r.iterator_prototype,
                 r.symbol_prototype,
+                r.bigint_prototype,
                 r.global,
             ] {
                 roots.push(Value::object(h));
@@ -1849,6 +1861,7 @@ impl Vm {
             )),
             Some(Kind::Bool) => self.object_get(self.realm.boolean_prototype, key, obj),
             Some(Kind::Symbol) => self.object_get(self.realm.symbol_prototype, key, obj),
+            Some(Kind::BigInt) => self.object_get(self.realm.bigint_prototype, key, obj),
             None | Some(Kind::Int) => self.object_get(self.realm.number_prototype, key, obj),
         }
     }
@@ -2602,6 +2615,11 @@ impl Vm {
 
     fn binary(&mut self, op: BinOp, x: Value, y: Value) -> RResult<Value> {
         use BinOp::*;
+        if x.kind() == Some(Kind::BigInt) || y.kind() == Some(Kind::BigInt) {
+            if let Some(v) = self.bigint_binary(op, x, y)? {
+                return Ok(v);
+            }
+        }
         match op {
             Add => {
                 let (a, b) = (self.primitive_of(x)?, self.primitive_of(y)?);
@@ -2685,9 +2703,22 @@ impl Vm {
     }
 
     fn unary(&mut self, op: UnOp, v: Value) -> RResult<Value> {
+        if v.kind() == Some(Kind::BigInt) {
+            if let Some(r) = self.bigint_unary(op, v)? {
+                return Ok(r);
+            }
+        }
         Ok(match op {
             UnOp::Neg => Value::number(-self.to_number(v)?),
             UnOp::ToNumber => Value::number(self.to_number(v)?),
+            UnOp::ToNumeric => {
+                let p = self.primitive_with(v, Hint::Number)?;
+                if p.kind() == Some(Kind::BigInt) {
+                    p
+                } else {
+                    Value::number(self.to_number(p)?)
+                }
+            }
             UnOp::Not => Value::bool(!self.to_boolean(v)),
             UnOp::BitNot => Value::int(!number::to_int32(self.to_number(v)?)),
             UnOp::ToStr => {
@@ -2859,6 +2890,7 @@ impl Vm {
         reflect::install(self);
         extras::install(self);
         proxy::install(self);
+        bigints::install(self);
     }
 
     // Conversions
@@ -2871,6 +2903,7 @@ impl Vm {
             Some(Kind::Bool) => "boolean",
             Some(Kind::String) => "string",
             Some(Kind::Symbol) => "symbol",
+            Some(Kind::BigInt) => "bigint",
             Some(Kind::Object) => match self.heap.object(v.as_object().unwrap()).kind {
                 ObjectKind::Function(_) | ObjectKind::Native(_) => "function",
                 _ => "object",
@@ -2888,6 +2921,7 @@ impl Vm {
             Some(Kind::Bool) => v.as_bool().unwrap(),
             Some(Kind::String) => !self.heap.string(v.as_string().unwrap()).is_empty(),
             Some(Kind::Object | Kind::Symbol) => true,
+            Some(Kind::BigInt) => !self.heap.bigint(v.as_bigint().unwrap()).is_zero(),
         }
     }
 
@@ -2974,6 +3008,7 @@ impl Vm {
                 Ok(number::parse(&text))
             }
             Some(Kind::Symbol) => Err(RuntimeError::Type("cannot convert a symbol to a number")),
+            Some(Kind::BigInt) => Err(RuntimeError::Type("cannot convert a BigInt to a number")),
             Some(Kind::Object) => {
                 let p = self.primitive_with(v, Hint::Number)?;
                 self.to_number(p)
@@ -2998,6 +3033,7 @@ impl Vm {
             }),
             Some(Kind::String) => Ok(self.heap.string(v.as_string().unwrap()).to_vec()),
             Some(Kind::Symbol) => Err(RuntimeError::Type("cannot convert a symbol to a string")),
+            Some(Kind::BigInt) => text(&self.heap.bigint(v.as_bigint().unwrap()).to_decimal()),
             Some(Kind::Object) => {
                 let handle = v.as_object().unwrap();
                 match &self.heap.object(handle).kind {
@@ -3084,6 +3120,9 @@ impl Vm {
         if let (Some(a), Some(b)) = (x.as_string(), y.as_string()) {
             return self.heap.string(a) == self.heap.string(b);
         }
+        if let (Some(a), Some(b)) = (x.as_bigint(), y.as_bigint()) {
+            return self.heap.bigint(a) == self.heap.bigint(b);
+        }
         x == y
     }
 
@@ -3094,6 +3133,11 @@ impl Vm {
         }
         if x.kind() == y.kind() || (x.is_number() && y.is_number()) {
             return Ok(self.strict_equals(x, y));
+        }
+        if x.kind() == Some(Kind::BigInt) || y.kind() == Some(Kind::BigInt) {
+            return Ok(self
+                .bigint_binary(BinOp::Eq, x, y)?
+                .is_some_and(|v| v == Value::TRUE));
         }
         let is_str = |v: Value| v.kind() == Some(Kind::String);
         if (x.is_number() && is_str(y))
@@ -3246,6 +3290,10 @@ fn builtin_object_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResul
         "Boolean"
     } else if this.as_string().is_some() {
         "String"
+    } else if this.as_bigint().is_some() {
+        "BigInt"
+    } else if this.kind() == Some(Kind::Symbol) {
+        "Symbol"
     } else {
         "Object"
     }
@@ -6071,6 +6119,20 @@ mod tests {
             run_async("async function* inner() { const a = yield 'q1'; out.push('got ' + a); const b = yield 'q2'; out.push('got ' + b); } async function* outer() { yield* inner(); } (async () => { const g = outer(); await g.next(); await g.next('A'); await g.next('B'); })();"),
             "got A,got B"
         );
+    }
+
+    #[test]
+    fn bigint_values_and_operators() {
+        assert_eq!(run("typeof 10n + ',' + (2n ** 100n) + ',' + (7n / 2n) + ',' + (-7n % 3n) + ',' + (5n - 8n) + ',' + 0x1fn + ',' + 0b11n + ',' + 1_000n"), "bigint,1267650600228229401496703205376,3,-1,-3,31,3,1000");
+        assert_eq!(run("[1n < 2, 2n > 1.5, 1n == 1, 1n === 1, 1n == '1', 10n > '9', 3n === 3n, 2n <= 2n, 1n < 0.5, 1n == true].join()"), "true,true,true,false,true,true,true,true,false,true");
+        assert_eq!(
+            run("[6n & 3n, 6n | 3n, 6n ^ 3n, ~6n, 1n << 70n, -9n >> 1n, -(-5n)].join()"),
+            "2,7,5,-7,1180591620717411303424,-5,5"
+        );
+        assert_eq!(run("let e = []; for (const f of [() => 1n + 1, () => 1n * 2.5, () => +1n, () => 1n >>> 1n, () => 1n / 0n, () => 2n ** -1n, () => BigInt(1.5), () => BigInt('x'), () => JSON.stringify({ a: 1n })]) { try { f(); } catch (x) { e.push(x.constructor.name); } } e.join()"), "TypeError,TypeError,TypeError,TypeError,RangeError,RangeError,RangeError,TypeError,TypeError");
+        assert_eq!(run("[BigInt(42), BigInt('0x10'), BigInt(true), BigInt('  12  '), BigInt(2 ** 60), Number(2n ** 53n + 1n), String(5n), `${6n}`, 5n + 'x', (255n).toString(16), BigInt.asUintN(8, -1n), BigInt.asIntN(8, 255n)].join()"), "42,16,1,12,1152921504606846976,9007199254740992,5,6,5x,ff,255,-1");
+        assert_eq!(run("let i = 0n; i++; i++; --i; const m = new Map([[1n, 'a']]); [i, m.get(1n), m.has(1), new Set([1n, 1n, 2n]).size, [3n, 1n, 2n].includes(2n), [10n, 9n, 100n].sort() + ''].join()"), "1,a,false,2,true,10,100,9");
+        assert_eq!(run("let f = 1n; for (let n = 2n; n <= 25n; n++) f *= n; f + ',' + (f > 2n ** 80n) + ',' + (!0n) + ',' + (!!1n) + ',' + Object.prototype.toString.call(1n) + ',' + (1n ? 'y' : 'n')"), "15511210043330985984000000,true,true,true,[object BigInt],y");
     }
 
     #[test]

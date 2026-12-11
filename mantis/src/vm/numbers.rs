@@ -215,7 +215,13 @@ fn math_random(vm: &mut Vm, _this: Value, _args: &[Value]) -> RResult<Value> {
 fn number_function(vm: &mut Vm, this: Value, args: &[Value]) -> RResult<Value> {
     let n = match args.first() {
         None => Value::int(0),
-        Some(v) => Value::number(vm.to_number(*v)?),
+        Some(v) => {
+            let p = vm.primitive_with(*v, Hint::Number)?;
+            match p.as_bigint() {
+                Some(h) => Value::number(vm.heap.bigint(h).to_f64()),
+                None => Value::number(vm.to_number(p)?),
+            }
+        }
     };
     let proto = vm.realm.number_prototype;
     Ok(vm.wrap_new(this, n, proto).unwrap_or(n))

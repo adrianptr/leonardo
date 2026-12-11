@@ -10,6 +10,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod ast;
+pub mod bigint;
 pub mod bytecode;
 pub mod compiler;
 pub mod heap;

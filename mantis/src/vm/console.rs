@@ -60,6 +60,11 @@ impl Vm {
             out.push('\'');
             return;
         }
+        if let Some(b) = v.as_bigint() {
+            out.push_str(&self.heap.bigint(b).to_decimal());
+            out.push('n');
+            return;
+        }
         let Some(h) = v.as_object() else {
             out.push_str(&self.display(v));
             return;

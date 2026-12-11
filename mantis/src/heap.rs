@@ -261,6 +261,7 @@ pub enum MapKey {
     Num(u64),
     Str(JsString),
     Id(u64),
+    Big(String),
 }
 
 /// Entries in insertion order. Deleted entries leave a hole so iterators keep
@@ -452,6 +453,8 @@ enum Cell {
     Interned(JsString),
     /// A symbol with its description; the flag marks a private class name.
     Symbol(Option<Handle>, bool),
+    /// An arbitrary precision integer.
+    BigInt(crate::bigint::BigInt),
     Object(Object),
     /// A mutable variable shared between closures.
     Box(Value),
@@ -505,6 +508,7 @@ fn cell_bytes(cell: &Cell) -> usize {
     let base = core::mem::size_of::<Cell>();
     base + match cell {
         Cell::Free(_) | Cell::Symbol(..) | Cell::Box(_) => 0,
+        Cell::BigInt(b) => b.limbs() * 4,
         Cell::String(s) | Cell::Interned(s) => s.capacity() * 2,
         Cell::Object(o) => {
             let entries = o.entries.capacity() * core::mem::size_of::<(PropertyKey, Property)>();
@@ -626,6 +630,7 @@ impl Heap {
                 Cell::Free(_) => continue,
                 Cell::String(_) | Cell::Interned(_) => &mut stats.strings,
                 Cell::Symbol(..) => &mut stats.symbols,
+                Cell::BigInt(_) => &mut stats.other,
                 Cell::Box(_) => &mut stats.boxes,
                 Cell::Object(o) => match &o.kind {
                     ObjectKind::Array(_) => &mut stats.arrays,
@@ -667,6 +672,18 @@ impl Heap {
         let handle = self.alloc(Cell::Interned(units.clone()));
         self.interned.insert(units, handle);
         handle
+    }
+
+    pub fn alloc_bigint(&mut self, value: crate::bigint::BigInt) -> Value {
+        Value::bigint(self.alloc(Cell::BigInt(value)))
+    }
+
+    /// The number inside a BigInt cell.
+    pub fn bigint(&self, handle: Handle) -> &crate::bigint::BigInt {
+        match &self.cells[handle.0 as usize] {
+            Cell::BigInt(b) => b,
+            _ => panic!("handle {} is not a BigInt", handle.0),
+        }
     }
 
     /// The code units of a string cell.
@@ -894,6 +911,7 @@ impl Heap {
                 match &self.cells[slot] {
                     Cell::Free(_) | Cell::String(_) | Cell::Interned(_) => {}
                     Cell::Symbol(description, _) => work.extend(*description),
+                    Cell::BigInt(_) => {}
                     Cell::Box(value) => work.extend(value.heap_handle()),
                     Cell::Object(object) => {
                         work.extend(object.proto);

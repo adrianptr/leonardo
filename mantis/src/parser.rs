@@ -1232,6 +1232,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Number(n))
             }
+            TokenKind::BigInt(digits) => {
+                self.advance();
+                Ok(Expr::BigInt(digits))
+            }
             TokenKind::String(s) => {
                 self.advance();
                 Ok(Expr::String(s))
