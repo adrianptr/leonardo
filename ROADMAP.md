@@ -26,7 +26,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Objects and arrays (literals, spread, getters and setters), member access, method calls and this, optional chaining, new with prototypes, instanceof, in, delete, global object, call and apply, native function support
 - [x] Exceptions: throw, try, catch, finally (including return, break and continue through finally), Error types as catchable objects, uncaught errors returned to the host, instruction budget (fuel) that ends runaway scripts uncatchably, limits on string and array sizes, fuzz test with random programs
 - [x] Heap memory quota with a catchable out of memory error, and optional engine modules loaded on demand (`Mantis.require`), starting with the `memory` module (stats, limit, gc)
-- [ ] Debug module (stack traces with source positions, call stack API, inspector protocol for a future devtool), loaded on demand
+- [x] Debug module, first part (source positions on calls, new, throw and member reads, `Error.stack`, `debug.stack()`, stack limit, script names), loaded on demand
+- [ ] Debug module, second part (inspector protocol for a future devtool, breakpoints and stepping, variable inspection, heap snapshots, positions for assignments and every statement)
 - [ ] Resilience follow ups: stack traces in errors, structured fuzzing of valid programs, auditing the remaining internal invariants that can still panic
 - [x] Classes (constructors, methods, getters and setters, static members, fields, extends, super calls and super member access, class constructors need new) and spread in calls
 - [x] Class gaps closed: private fields, methods and accessors (including static and the `#x in o` check), static blocks, named class expression inner binding, subclassing native Array and Map, field initializers no longer see constructor parameters, function name and length

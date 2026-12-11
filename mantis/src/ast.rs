@@ -4,6 +4,13 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// A place in the source text, counted from 1. A line of 0 means unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pos {
+    pub line: u32,
+    pub column: u32,
+}
+
 /// A parsed script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -68,7 +75,7 @@ pub enum Stmt {
     DoWhile(Box<Stmt>, Expr),
     Break(Option<String>),
     Continue(Option<String>),
-    Throw(Expr),
+    Throw(Expr, Pos),
     Try {
         block: Vec<Stmt>,
         param: Option<Pattern>,
@@ -202,12 +209,16 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<Expr>,
         optional: bool,
+        /// Where the call is written, for stack traces.
+        pos: Pos,
     },
-    New(Box<Expr>, Vec<Expr>),
+    New(Box<Expr>, Vec<Expr>, Pos),
     Member {
         object: Box<Expr>,
         prop: MemberProp,
         optional: bool,
+        /// Where the property is written, for stack traces.
+        pos: Pos,
     },
     Sequence(Vec<Expr>),
 }

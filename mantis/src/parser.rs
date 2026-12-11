@@ -82,6 +82,24 @@ impl Parser {
         &self.tokens[i]
     }
 
+    /// The position of the current token.
+    fn pos_here(&self) -> Pos {
+        let t = self.tok();
+        Pos {
+            line: t.line,
+            column: t.column,
+        }
+    }
+
+    /// The position of the token before the current one, where a call is named.
+    fn pos_before(&self) -> Pos {
+        let t = &self.tokens[self.pos.saturating_sub(1)];
+        Pos {
+            line: t.line,
+            column: t.column,
+        }
+    }
+
     fn at_eof(&self) -> bool {
         self.tok().kind == TokenKind::Eof
     }
@@ -288,13 +306,14 @@ impl Parser {
                 })
             }
             TokenKind::Keyword("throw") => {
+                let pos = self.pos_here();
                 self.advance();
                 if self.tok().newline_before {
                     return self.error("newline after throw");
                 }
                 let value = self.expression()?;
                 self.semicolon()?;
-                Ok(Stmt::Throw(value))
+                Ok(Stmt::Throw(value, pos))
             }
             TokenKind::Keyword("try") => self.try_statement(),
             TokenKind::Keyword("switch") => self.switch_statement(),
@@ -1085,17 +1104,20 @@ impl Parser {
     fn suffixes(&mut self, mut expr: Expr, calls: bool) -> PResult<Expr> {
         loop {
             if self.eat_punct(".") {
+                let pos = self.pos_here();
                 let name = self.name()?;
-                expr = member(expr, member_prop(name), false);
+                expr = member(expr, member_prop(name), false, pos);
             } else if self.is_punct("[") {
+                let pos = self.pos_here();
                 self.advance();
                 let index = self.expression()?;
                 self.expect_punct("]")?;
-                expr = member(expr, MemberProp::Computed(Box::new(index)), false);
+                expr = member(expr, MemberProp::Computed(Box::new(index)), false, pos);
             } else if let (true, TokenKind::Template(strings, raws, sources)) =
                 (calls, self.tok().kind.clone())
             {
                 // A tagged template calls the tag with the strings and the values.
+                let pos = self.pos_before();
                 self.advance();
                 let mut args = alloc::vec![Expr::TemplateObject(strings, raws)];
                 args.extend(self.template_exprs(&sources)?);
@@ -1103,16 +1125,20 @@ impl Parser {
                     callee: Box::new(expr),
                     args,
                     optional: false,
+                    pos,
                 };
             } else if calls && self.is_punct("(") {
+                let pos = self.pos_before();
                 self.advance();
                 let args = self.arguments()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
                     args,
                     optional: false,
+                    pos,
                 };
             } else if calls && self.is_punct("?.") {
+                let pos = self.pos_before();
                 self.advance();
                 if self.eat_punct("(") {
                     let args = self.arguments()?;
@@ -1120,14 +1146,15 @@ impl Parser {
                         callee: Box::new(expr),
                         args,
                         optional: true,
+                        pos,
                     };
                 } else if self.eat_punct("[") {
                     let index = self.expression()?;
                     self.expect_punct("]")?;
-                    expr = member(expr, MemberProp::Computed(Box::new(index)), true);
+                    expr = member(expr, MemberProp::Computed(Box::new(index)), true, pos);
                 } else {
                     let name = self.name()?;
-                    expr = member(expr, member_prop(name), true);
+                    expr = member(expr, member_prop(name), true, pos);
                 }
             } else {
                 return Ok(expr);
@@ -1145,6 +1172,7 @@ impl Parser {
     }
 
     fn new_expression(&mut self) -> PResult<Expr> {
+        let pos = self.pos_here();
         self.expect_kw("new")?;
         let callee = if self.is_kw("new") {
             self.new_expression()?
@@ -1157,7 +1185,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        Ok(Expr::New(Box::new(callee), args))
+        Ok(Expr::New(Box::new(callee), args, pos))
     }
 
     fn primary(&mut self) -> PResult<Expr> {
@@ -1421,11 +1449,12 @@ fn member_prop(name: String) -> MemberProp {
     }
 }
 
-fn member(object: Expr, prop: MemberProp, optional: bool) -> Expr {
+fn member(object: Expr, prop: MemberProp, optional: bool, pos: Pos) -> Expr {
     Expr::Member {
         object: Box::new(object),
         prop,
         optional,
+        pos,
     }
 }
 

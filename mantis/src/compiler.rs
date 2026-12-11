@@ -112,6 +112,7 @@ struct FnState {
     /// Jumps taken when an optional chain short circuits, while one is being compiled.
     chain: Option<Vec<usize>>,
     handlers: Vec<Handler>,
+    lines: Vec<LineEntry>,
     /// The `finally` blocks that are active around the code being compiled, innermost last.
     finallys: Vec<FinallyCtx>,
     /// Set while compiling a class constructor.
@@ -152,6 +153,7 @@ impl FnState {
             name,
             chain: None,
             handlers: Vec::new(),
+            lines: Vec::new(),
             finallys: Vec::new(),
             class_ctx: None,
             uses_arguments: false,
@@ -167,6 +169,7 @@ impl FnState {
             constants: self.constants,
             num_regs: self.max_reg as u16,
             handlers: self.handlers,
+            lines: self.lines,
             functions: self.functions,
             upvalues: self.upvalues.into_iter().map(|(_, d, _)| d).collect(),
             num_params,
@@ -211,7 +214,7 @@ fn walk_stmts(list: &[Stmt], out: &mut BTreeSet<String>, inside: bool) {
 fn walk_stmt(s: &Stmt, out: &mut BTreeSet<String>, inside: bool) {
     match s {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
-        Stmt::Expr(e) | Stmt::Throw(e) => walk_expr(e, out, inside),
+        Stmt::Expr(e) | Stmt::Throw(e, _) => walk_expr(e, out, inside),
         Stmt::Var(_, decls) => walk_decls(decls, out, inside),
         Stmt::Function(f) => walk_function(f, out),
         Stmt::Class(c) => walk_class(c, out),
@@ -419,7 +422,7 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
                 walk_expr(a, out, inside);
             }
         }
-        Expr::New(c, args) => {
+        Expr::New(c, args, _) => {
             walk_expr(c, out, inside);
             for a in args {
                 walk_expr(a, out, inside);
@@ -611,6 +614,20 @@ impl Compiler {
         let f = self.f();
         f.code.push(op);
         f.code.len() - 1
+    }
+
+    /// Notes that the next instruction belongs to the given place in the source.
+    fn mark(&mut self, pos: Pos) {
+        if pos.line == 0 {
+            return;
+        }
+        let f = self.f();
+        let pc = f.code.len() as u32;
+        f.lines.push(LineEntry {
+            pc,
+            line: pos.line,
+            column: pos.column,
+        });
     }
 
     fn here(&mut self) -> u32 {
@@ -1014,8 +1031,9 @@ impl Compiler {
                 }
                 None => fail("continue outside of a loop"),
             },
-            Stmt::Throw(e) => {
+            Stmt::Throw(e, pos) => {
                 let r = self.expr(e)?;
+                self.mark(*pos);
                 self.emit(Op::Throw(r));
                 Ok(())
             }
@@ -2014,7 +2032,7 @@ impl Compiler {
                 self.emit(Op::Closure(dst, index));
             }
             Expr::Member { .. } | Expr::Call { .. } => self.chain_top(e, dst)?,
-            Expr::New(callee, args) => {
+            Expr::New(callee, args, pos) => {
                 if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
                     return unsupported();
                 }
@@ -2026,6 +2044,7 @@ impl Compiler {
                     let r = self.alloc()?;
                     self.expr_to(a, r)?;
                 }
+                self.mark(*pos);
                 self.emit(Op::New(dst, first, args.len() as u16));
             }
             Expr::Object(props) => self.object_literal(props, dst)?,
@@ -2124,6 +2143,7 @@ impl Compiler {
                 object,
                 prop,
                 optional,
+                pos,
             } => {
                 let o = self.chain_operand(object)?;
                 if *optional {
@@ -2132,10 +2152,12 @@ impl Compiler {
                 match prop {
                     MemberProp::Name(n) => {
                         let k = self.name_const(n)?;
+                        self.mark(*pos);
                         self.emit(Op::GetProp(dst, o, k));
                     }
                     MemberProp::Computed(c) => {
                         let kr = self.expr(c)?;
+                        self.mark(*pos);
                         self.emit(Op::GetElem(dst, o, kr));
                     }
                 }
@@ -2145,7 +2167,8 @@ impl Compiler {
                 callee,
                 args,
                 optional,
-            } => self.call(callee, args, *optional, dst),
+                pos,
+            } => self.call(callee, args, *optional, *pos, dst),
             _ => unsupported(),
         }
     }
@@ -2184,10 +2207,17 @@ impl Compiler {
         }
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Expr], optional: bool, dst: Reg) -> CResult<()> {
+    fn call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        optional: bool,
+        pos: Pos,
+        dst: Reg,
+    ) -> CResult<()> {
         let spread = args.iter().any(|a| matches!(a, Expr::Spread(_)));
         if spread {
-            return self.call_spread(callee, args, optional, dst);
+            return self.call_spread(callee, args, optional, pos, dst);
         }
         let first = self.alloc()?;
         match callee {
@@ -2201,6 +2231,7 @@ impl Compiler {
                 object,
                 prop,
                 optional: false,
+                ..
             } if matches!(**object, Expr::Super) => {
                 let this = self.alloc()?;
                 self.emit(Op::Move(this, 0));
@@ -2213,6 +2244,7 @@ impl Compiler {
                 object,
                 prop,
                 optional: member_optional,
+                pos: member_pos,
             } => {
                 let this = self.alloc()?;
                 self.chain_expr_to(object, this)?;
@@ -2222,12 +2254,14 @@ impl Compiler {
                 match prop {
                     MemberProp::Name(n) => {
                         let k = self.name_const(n)?;
+                        self.mark(*member_pos);
                         self.emit(Op::GetProp(first, this, k));
                     }
                     MemberProp::Computed(c) => {
                         // The key register is freed so the arguments stay next to `this`.
                         let mark = self.f().next_reg;
                         let kr = self.expr(c)?;
+                        self.mark(*member_pos);
                         self.emit(Op::GetElem(first, this, kr));
                         self.f().next_reg = mark;
                     }
@@ -2249,6 +2283,7 @@ impl Compiler {
         if args.len() > u16::MAX as usize {
             return fail("too many arguments");
         }
+        self.mark(pos);
         if matches!(callee, Expr::Super) {
             self.emit(Op::SuperCall(dst, first, args.len() as u16));
             self.after_super_call(dst)?;
@@ -2281,6 +2316,7 @@ impl Compiler {
         callee: &Expr,
         args: &[Expr],
         optional: bool,
+        pos: Pos,
         dst: Reg,
     ) -> CResult<()> {
         let first = self.alloc()?;
@@ -2299,6 +2335,7 @@ impl Compiler {
                 object,
                 prop,
                 optional: false,
+                ..
             } if matches!(**object, Expr::Super) => {
                 self.emit(Op::Move(this, 0));
                 self.expr_to(object, func)?;
@@ -2308,11 +2345,13 @@ impl Compiler {
                 object,
                 prop,
                 optional: member_optional,
+                pos: member_pos,
             } => {
                 self.chain_expr_to(object, this)?;
                 if *member_optional {
                     self.chain_exit(this)?;
                 }
+                self.mark(*member_pos);
                 self.member_get(func, this, prop)?;
             }
             other => {
@@ -2336,11 +2375,13 @@ impl Compiler {
             self.f().next_reg = mark;
         }
         if matches!(callee, Expr::Super) {
+            self.mark(pos);
             self.emit(Op::SuperCall(dst, first, u16::MAX));
             self.after_super_call(dst)?;
         } else {
             let k = self.name_const("apply")?;
             self.emit(Op::GetProp(first, func, k));
+            self.mark(pos);
             self.emit(Op::Call(dst, first, 2));
         }
         Ok(())
@@ -2473,6 +2514,7 @@ impl Compiler {
                         callee: Box::new(Expr::Super),
                         args: alloc::vec![Expr::Spread(Box::new(Expr::Ident("args".into())))],
                         optional: false,
+                        pos: Pos::default(),
                     })]
                 } else {
                     Vec::new()
@@ -2658,6 +2700,7 @@ impl Compiler {
                     object,
                     prop,
                     optional: false,
+                    ..
                 } = arg
                 {
                     let o = self.expr(object)?;
@@ -2696,6 +2739,7 @@ impl Compiler {
                 object,
                 prop,
                 optional: false,
+                ..
             } => {
                 let obj = self.expr(object)?;
                 match prop {

@@ -182,6 +182,12 @@ impl Vm {
 
     /// Turns a value into text for messages, without failing.
     pub fn describe(&mut self, v: Value) -> String {
+        // An error with a trace (the `debug` module) is shown with it.
+        if let Ok(stack) = self.get_property(v, "stack") {
+            if stack.as_string().is_some() {
+                return self.display(stack);
+            }
+        }
         self.describe_thrown(v)
     }
 }

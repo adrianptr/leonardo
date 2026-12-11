@@ -220,6 +220,15 @@ pub enum Constant {
     Name(String),
 }
 
+/// Source position of an instruction, kept for stack traces. Entries are
+/// ordered by `pc` and an entry covers the instructions up to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineEntry {
+    pub pc: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
 /// A compiled unit of code.
 #[derive(Debug, Clone, Default)]
 pub struct Chunk {
@@ -227,6 +236,7 @@ pub struct Chunk {
     pub constants: Vec<Constant>,
     pub num_regs: u16,
     pub handlers: Vec<Handler>,
+    pub lines: Vec<LineEntry>,
     pub functions: Vec<Chunk>,
     pub upvalues: Vec<UpvalueDesc>,
     pub num_params: u16,
@@ -249,6 +259,9 @@ pub struct Proto {
     pub consts: Vec<Value>,
     pub num_regs: u16,
     pub handlers: Vec<Handler>,
+    pub lines: Vec<LineEntry>,
+    /// Name of the script the function came from.
+    pub file: Rc<str>,
     pub functions: Vec<Rc<Proto>>,
     pub upvalues: Vec<UpvalueDesc>,
     pub num_params: u16,

@@ -23,6 +23,7 @@ mod arrays;
 mod collections;
 mod console;
 mod date;
+mod debug;
 mod json;
 mod memory;
 mod modules;
@@ -239,6 +240,11 @@ pub struct Vm {
     /// Remaining budget of backward jumps and calls.
     fuel: u64,
     /// Fuel to give back after an out of memory error was raised.
+    /// Name given to the code of the next scripts, shown in stack traces.
+    script_name: Rc<str>,
+    /// Errors get a `stack` property while this is on (the `debug` module turns it on).
+    trace_errors: bool,
+    stack_limit: usize,
     saved_fuel: u64,
     oom: OutOfMemory,
     /// Optional modules that scripts asked for, by name.
@@ -372,6 +378,9 @@ impl Vm {
             native_depth: 0,
             cur_pc: 0,
             fuel: u64::MAX,
+            script_name: Rc::from("script"),
+            trace_errors: false,
+            stack_limit: Vm::default_stack_limit(),
             saved_fuel: 0,
             oom: OutOfMemory::None,
             modules: Vec::new(),
@@ -464,6 +473,8 @@ impl Vm {
             consts,
             num_regs: chunk.num_regs,
             handlers: chunk.handlers.clone(),
+            lines: chunk.lines.clone(),
+            file: self.script_name.clone(),
             functions,
             upvalues: chunk.upvalues.clone(),
             num_params: chunk.num_params,
@@ -598,6 +609,7 @@ impl Vm {
                 flags: WRITABLE | CONFIGURABLE,
             },
         );
+        self.attach_stack(object);
         Value::object(object)
     }
 
@@ -1528,6 +1540,10 @@ impl Vm {
                 let args_at = self.stack.len();
                 self.stack.extend_from_slice(args);
                 let stop = self.frames.len();
+                // The running frame stays where the native call was made, for stack traces.
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.pc = self.cur_pc;
+                }
                 if let Err(e) = self.enter_closure(handle, this, args_at, args.len(), 0, construct)
                 {
                     self.stack.truncate(args_at);
@@ -3178,6 +3194,7 @@ fn make_error(vm: &mut Vm, this: Value, args: &[Value], kind: ErrorKind) -> RRes
             },
         );
     }
+    vm.attach_stack(object);
     Ok(Value::object(object))
 }
 
@@ -5827,11 +5844,60 @@ mod tests {
     }
 
     #[test]
+    fn errors_have_no_trace_until_the_debug_module_is_loaded() {
+        assert_eq!(run("typeof new Error('x').stack"), "undefined");
+        assert_eq!(
+            run("Mantis.require('debug'); typeof new Error('x').stack"),
+            "string"
+        );
+    }
+
+    #[test]
+    fn stack_traces_name_functions_and_positions() {
+        let text = run(
+            "Mantis.require('debug');\nfunction inner() {\n  return new Error('boom');\n}\nfunction outer() {\n  return inner();\n}\nouter().stack",
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Error: boom");
+        assert_eq!(lines[1], "    at inner (script:3:10)");
+        assert_eq!(lines[2], "    at outer (script:6:10)");
+        assert_eq!(lines[3], "    at script:8:1");
+    }
+
+    #[test]
+    fn runtime_errors_and_thrown_errors_carry_traces() {
+        let text = run(
+            "Mantis.require('debug');\nfunction f() { null.x; }\nlet s; try { f(); } catch (e) { s = e.stack; } s",
+        );
+        assert!(text.starts_with("TypeError"), "{text}");
+        assert!(text.contains("at f (script:"), "{text}");
+        let text = run(
+            "Mantis.require('debug');\nclass E extends Error {}\nfunction g() { throw new E('bad'); }\nlet s; try { g(); } catch (e) { s = e.stack; } s",
+        );
+        assert!(text.contains("at g (script:3:"), "{text}");
+    }
+
+    #[test]
+    fn traces_cross_native_callbacks_and_respect_the_limit() {
+        let text = run(
+            "Mantis.require('debug');\nfunction cb() { return new Error('x').stack; }\n[1].map(cb)[0]",
+        );
+        assert!(text.contains("at cb (script:2:"), "{text}");
+        assert!(text.contains("at script:3:"), "{text}");
+        let text = run(
+            "const d = Mantis.require('debug'); d.setStackLimit(2);\nfunction a(n) { return n ? a(n - 1) : new Error('x').stack; }\na(10)",
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
+        let text = run("const d = Mantis.require('debug'); function f() { return d.stack(); } JSON.stringify(f().map(x => x.function))");
+        assert_eq!(text, "[\"f\",\"\"]");
+    }
+
+    #[test]
     fn memory_module() {
         // Nothing exists until a script asks for it.
         assert_eq!(
             run("typeof Mantis + typeof Mantis.require + Mantis.modules().join()"),
-            "objectfunctionmemory"
+            "objectfunctionmemory,debug"
         );
         assert_eq!(
             run("let m = Mantis.require('memory'); let a = []; for (let i = 0; i < 100; i++) a.push('s' + i); let s = m.stats(); (s.cells > 100) + ',' + (s.byKind.strings.count >= 100) + ',' + (s.bytes > 1000) + ',' + (m.stats === Mantis.require('memory').stats) + ',' + typeof m.gc().freedCells"),

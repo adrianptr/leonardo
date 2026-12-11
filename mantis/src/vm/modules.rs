@@ -10,7 +10,7 @@ use super::*;
 /// Builds a module object on first use.
 type Builder = fn(&mut Vm) -> Value;
 
-const MODULES: [(&str, Builder); 1] = [("memory", memory::build)];
+const MODULES: [(&str, Builder); 2] = [("memory", memory::build), ("debug", debug::build)];
 
 pub(super) fn install(vm: &mut Vm) {
     let mantis = vm.host_object("Mantis");

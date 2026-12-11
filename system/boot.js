@@ -2,6 +2,13 @@
 
 console.log("Hello from JavaScript");
 
+// Errors carry stack traces once the debug module is loaded.
+Mantis.require("debug");
+function traceDemo() {
+  return new Error("trace check").stack;
+}
+console.log(traceDemo());
+
 // Hardware events reach the system through Kernel.dispatch(vector, data).
 // Drivers register themselves in this table, keyed by interrupt vector.
 const handlers = new Map();

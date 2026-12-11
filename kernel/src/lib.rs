@@ -74,6 +74,7 @@ pub fn start(script: &str) -> ! {
     vm.set_monotonic(cpu::uptime_ms);
     vm.seed_random(host::entropy());
     runtime::install(&mut vm);
+    vm.set_script_name("boot.js");
     cpu::enable_interrupts();
     if let Err(e) = vm.eval(script) {
         host::print(&alloc::format!("boot script failed, {e}\n"));

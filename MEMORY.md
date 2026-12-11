@@ -73,3 +73,9 @@ Choices and conventions of the project. Update this file whenever a new decision
 - The page allocator is a bitmap with one bit per 4 KiB page covering 32 GiB, with runs of contiguous pages and a rotating search start.
 - The boot code gives the heap only 16 MiB. The heap grows in chunks of at least 4 MiB from the page allocator and never returns memory.
 - Scripts read the counters with `Kernel.memory.stats()`.
+
+## Debug module
+
+- `Mantis.require("debug")` turns on `stack` for every error created afterwards. Positions come from a per function table (`Proto.lines`) filled by the compiler at calls, `new`, `throw` and member reads, so a frame shows the line of the last such mark before its program counter.
+- Call positions point at the called name (for `a.b()` at `b`), `new` and `throw` at the keyword.
+- Hosts name the script with `Vm::set_script_name`, the kernel uses `boot.js`. `Vm::describe` shows the trace when an error has one.
