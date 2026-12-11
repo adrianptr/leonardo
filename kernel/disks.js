@@ -13,6 +13,8 @@ class DiskScan {
     // Called with (disk, partitions) for every disk and (partition, volume, path) for every mount.
     this.onDisk = [];
     this.onVolume = [];
+    // Called without arguments when the scan is over and the volumes are mounted.
+    this.onDone = [];
   }
 
   // Every data partition is mounted on a path named after it.
@@ -49,6 +51,9 @@ class DiskScan {
     }
     this.mountAll();
     storage.partitions = this.partitions;
+    for (const listener of this.onDone) {
+      listener();
+    }
   }
 }
 

@@ -293,6 +293,7 @@ pub struct Vm {
     /// The ES modules the host added, by name, and the ones being run.
     es_modules: BTreeMap<String, esmodules::EsModule>,
     module_stack: Vec<String>,
+    module_run: esmodules::Running,
     /// The modules scripts may ask for, or all of them when `None`.
     allowed_modules: Option<Vec<String>>,
     /// Set when a generator frame suspended instead of returning.
@@ -445,6 +446,7 @@ impl Vm {
             modules: Vec::new(),
             es_modules: BTreeMap::new(),
             module_stack: Vec::new(),
+            module_run: esmodules::Running::default(),
             allowed_modules: None,
             yielded: false,
             async_yielded: false,
@@ -515,8 +517,11 @@ impl Vm {
         self.native_depth = p.floor;
         self.pause_floor = p.floor;
         let result = self.dispatch(p.stop);
-        self.finish_resumable(result, p)
-            .map_err(|e| self.host_error(e))
+        let result = self.finish_resumable(result, p);
+        if self.module_run.current.is_some() {
+            return self.module_resumed(result);
+        }
+        result.map_err(|e| self.host_error(e))
     }
 
     /// Calls a function like `call_value`, but a preemptible machine can pause

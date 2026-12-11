@@ -23,6 +23,17 @@ pub(super) struct EsModule {
     done: bool,
 }
 
+/// Where the run of the modules is. A preemptible machine can pause in the
+/// middle of a module, `resume` then finishes it and goes on with the others.
+#[derive(Default)]
+pub(super) struct Running {
+    /// The modules that did not start yet, the next one last.
+    queue: Vec<String>,
+    /// The module that runs or is paused, and the script name to put back after it.
+    pub(super) current: Option<(String, Rc<str>)>,
+    entry: String,
+}
+
 /// Turns the name written in an import into the name the module was added with.
 /// Names that start with `./` or `../` are relative to the importing module.
 fn resolve_specifier(importer: &str, spec: &str) -> String {
@@ -59,16 +70,50 @@ impl Vm {
         );
     }
 
+    /// The names a module imports, as written in its source. A host reads them
+    /// to know which modules to add before it runs the first one.
+    pub fn module_imports(source: &str) -> Result<Vec<String>, Error> {
+        Ok(parse_module(source).map_err(Error::Parse)?.imports)
+    }
+
     /// Runs a module and the ones it imports, unless they ran already, and
-    /// returns the object that holds its exports.
+    /// returns the object that holds its exports. On a preemptible machine it
+    /// can return `Error::Paused`, `resume` goes on and ends the whole run.
     pub fn run_module(&mut self, name: &str) -> Result<Value, Error> {
+        if self.module_run.current.is_some() || !self.module_run.queue.is_empty() {
+            return Err(Error::Runtime(RuntimeError::Internal(
+                "modules are already running",
+            )));
+        }
         let mut order = Vec::new();
         let mut visiting = Vec::new();
         self.visit_module(name, &mut order, &mut visiting)?;
-        for module in order {
-            self.evaluate_module(&module)?;
-        }
+        order.reverse();
+        self.module_run.queue = order;
+        self.module_run.entry = String::from(name);
+        self.continue_modules()?;
         Ok(self.namespace_of(name))
+    }
+
+    /// Starts the waiting modules one after the other.
+    fn continue_modules(&mut self) -> Result<(), Error> {
+        while let Some(next) = self.module_run.queue.pop() {
+            if let Err(e) = self.evaluate_module(&next) {
+                if !matches!(e, Error::Paused) {
+                    self.module_run.queue.clear();
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// A paused module went on, finish it and run the rest.
+    pub(super) fn module_resumed(&mut self, result: RResult<Value>) -> Result<Value, Error> {
+        self.finish_module(result)?;
+        self.continue_modules()?;
+        let entry = self.module_run.entry.clone();
+        Ok(self.namespace_of(&entry))
     }
 
     fn missing(name: &str) -> Error {
@@ -138,18 +183,35 @@ impl Vm {
         let chunk = compile(&program).map_err(Error::Compile)?;
         self.module_stack.push(String::from(name));
         let saved = core::mem::replace(&mut self.script_name, Rc::from(name));
+        self.module_run.current = Some((String::from(name), saved));
         let result = self.run(&chunk);
+        self.finish_module(result)
+    }
+
+    /// Ends the bookkeeping of the module that ran, unless it only paused.
+    fn finish_module(&mut self, result: RResult<Value>) -> Result<(), Error> {
+        if matches!(result, Err(RuntimeError::Paused)) {
+            return Err(Error::Paused);
+        }
+        let Some((name, saved)) = self.module_run.current.take() else {
+            return Err(Error::Runtime(RuntimeError::Internal("no module runs")));
+        };
         self.script_name = saved;
         self.module_stack.pop();
         match result {
             Ok(_) => {
-                if let Some(entry) = self.es_modules.get_mut(name) {
+                if let Some(entry) = self.es_modules.get_mut(&name) {
                     entry.done = true;
                 }
                 Ok(())
             }
-            Err(RuntimeError::Thrown(v)) => Err(Error::Uncaught(self.describe_thrown(v))),
-            Err(e) => Err(self.host_error(e)),
+            Err(e) => {
+                self.module_run.queue.clear();
+                Err(match e {
+                    RuntimeError::Thrown(v) => Error::Uncaught(self.describe_thrown(v)),
+                    other => self.host_error(other),
+                })
+            }
         }
     }
 

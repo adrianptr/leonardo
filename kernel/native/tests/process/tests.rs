@@ -129,4 +129,21 @@ fn processes_run_talk_and_end() {
 
     // Syntax errors are reported.
     assert!(spawn("bad", "let = ;", DEFAULT_MEMORY, 1000, None).is_err());
+    a_process_can_be_a_set_of_modules();
+}
+
+// Called from the combined test, the table is global.
+fn a_process_can_be_a_set_of_modules() {
+    setup();
+    let source = "//@@leonardo-modules@@ /app/main.js\n//@@leonardo-module@@ /app/main.js\n\
+        import { double } from './util.js';\n\
+        process.onmessage = (from, m) => process.send(from, { n: double(m.n) });\n\
+        \n//@@leonardo-module@@ /app/util.js\n\
+        export function double(n) { return n * 2; }";
+    let pid = spawn("modules", source, DEFAULT_MEMORY, DEFAULT_START_MS, None).unwrap();
+    assert_eq!(run(pid, 1000).unwrap().state, State::Idle);
+    send(0, pid, "{\"n\":21}".into()).unwrap();
+    run(pid, 1000).unwrap();
+    let (_, text) = take_kernel_mail().pop().unwrap();
+    assert_eq!(text, "{\"n\":42}");
 }

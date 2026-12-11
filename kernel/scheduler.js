@@ -3,6 +3,8 @@
 // choice lives here so it can change without touching native code.
 
 import { interrupts } from "./interrupts.js";
+import { Path } from "./vfs.js";
+import { ModuleLoader } from "./modules.js";
 import { files, installServices } from "./services.js";
 
 installServices(interrupts);
@@ -35,6 +37,12 @@ export class ProcessScheduler {
       files.grant(pid, options.fs);
     }
     return pid;
+  }
+
+  // Starts a program made of ES modules, entry is the path of the first file
+  // and the others are found through its imports.
+  spawnModule(name, entry, options = {}) {
+    return this.spawn(name, ModuleLoader.pack(Path.join(Path.split(entry))), options);
   }
 
   setPriority(pid, priority) {

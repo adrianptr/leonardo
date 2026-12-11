@@ -466,6 +466,25 @@ const MAX_MESSAGE: usize = 8 << 20;
 /// Marks where the prelude ends and the source of the process begins.
 const SOURCE_MARK: &str = "\n//@@leonardo-source@@\n";
 
+/// Starts the source of a process that is a set of modules, the entry name follows.
+const MODULES_MARK: &str = "//@@leonardo-modules@@ ";
+/// Starts one module of the set, the name of the module follows.
+const MODULE_MARK: &str = "\n//@@leonardo-module@@ ";
+
+/// Runs the source of a process, a plain script or a set of modules.
+fn run_source(vm: &mut Vm, source: &str) -> Result<Value, Error> {
+    let Some(rest) = source.strip_prefix(MODULES_MARK) else {
+        return vm.eval(source);
+    };
+    let mut parts = rest.split(MODULE_MARK);
+    let entry = parts.next().unwrap_or("");
+    for part in parts {
+        let (name, text) = part.split_once('\n').unwrap_or((part, ""));
+        vm.add_module(name, text);
+    }
+    vm.run_module(entry)
+}
+
 /// Sets the script that runs in every new process before its own source.
 pub fn set_prelude(text: &str) {
     let _guard = Guard::new();
@@ -1134,8 +1153,8 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
         Some(vm.resume())
     } else {
         source.map(|source| match source.split_once(SOURCE_MARK) {
-            Some((prelude, user)) => vm.eval(prelude).and_then(|_| vm.eval(user)),
-            None => vm.eval(source),
+            Some((prelude, user)) => vm.eval(prelude).and_then(|_| run_source(vm, user)),
+            None => run_source(vm, source),
         })
     };
     match begun {

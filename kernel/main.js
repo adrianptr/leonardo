@@ -7,5 +7,6 @@ import { scan } from "./disks.js";
 import "./tests/filesystems.js";
 import "./tests/scheduler.js";
 import "./tests/process-files.js";
+import "./tests/process-modules.js";
 
 scan.run();

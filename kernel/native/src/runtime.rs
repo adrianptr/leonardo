@@ -21,6 +21,15 @@ pub fn install(vm: &mut Vm) {
     vm.host_function(kernel, "breakpointsHandled", |_, _, _| {
         Ok(Value::number(cpu::breakpoints_handled() as f64))
     });
+    let module = vm.host_child(kernel, "module");
+    // The names that a module imports, so a loader can fetch them before the module runs.
+    vm.host_function(module, "imports", |vm, _, a| {
+        let source = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        let names = Vm::module_imports(&source)
+            .map_err(|e| RuntimeError::Reference(alloc::format!("{e}")))?;
+        let items = names.iter().map(|n| vm.host_string(n)).collect();
+        Ok(vm.host_array(items))
+    });
     vm.host_function(kernel, "halt", |_, _, _| cpu::halt_forever());
     let memory = vm.host_child(kernel, "memory");
     vm.host_function(memory, "stats", |vm, _, _| {

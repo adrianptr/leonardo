@@ -101,6 +101,10 @@ Output of `console.log` is prefixed with `[pid name]`.
 
 An error thrown by `process.onmessage` is printed and the process goes on.
 
+## Programs made of modules
+
+`scheduler.spawnModule(name, path, options)` starts a process from an ES module on a volume. The kernel reads the file, follows its imports (relative names such as `./lib/math.js` or absolute ones such as `/data/app/util.js`, bare names are refused), reads every module and starts the process with all of them, so the process needs no file access to load its own code. Modules run in dependency order and a long module is paused like any script. Options are the same as for `spawn`. The loader is in `kernel/modules.js` and `Kernel.module.imports(source)` gives the names a source imports. A set of modules can be sent to `Kernel.process.spawn` directly, it is a text that starts with `//@@leonardo-modules@@ ` and the entry name, followed by one `\n//@@leonardo-module@@ ` line and the source for each module.
+
 ## Files in a process
 
 Every process has a global `fs` object whose calls return promises. It sends requests to the kernel and the file service in kernel/services.js answers them. A process has no access at all unless the spawn options say `fs: { read: [paths], write: [paths] }`, and every path covers the folders and files under it. A call outside the grant is rejected with "access denied". Binary data crosses the message as base64.

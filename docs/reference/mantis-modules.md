@@ -24,6 +24,8 @@ Rules
 - The graph of imports is read first and the modules run once, in order, the imported ones before the importers. A cycle is allowed, the module that runs first sees the other one empty until it has run.
 - Imported names are live, a module reads them from the exports of the other one each time. Assigning to an imported name is a `SyntaxError`.
 - Exports are read only properties of the namespace object, which has no prototype.
+- On a preemptible machine `run_module` can return `Error::Paused` in the middle of a module. `resume` finishes that module and runs the ones that wait, and returns the exports of the entry module when all are done.
+- `Vm::module_imports(source)` returns the names a module imports, so a host can fetch them before it runs the module.
 - Imports must be at the top level. `import()` and top level `await` are not supported yet.
 - The engine defines three hidden functions for the modules, `$moduleImport`, `$moduleExport` and `$moduleExportAll`. Programs should not call them.
 

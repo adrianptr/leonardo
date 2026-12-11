@@ -165,3 +165,29 @@ fn imports_cannot_be_assigned_and_can_be_shadowed() {
         ]);
     assert_eq!(out, "10,1");
 }
+
+#[test]
+fn a_paused_module_goes_on_with_the_others() {
+    let mut vm = Vm::new();
+    vm.set_preemptible(true);
+    vm.add_module(
+        "main.js",
+        "import { total } from './lib.js';\nglobalThis.out = 'main ' + total;",
+    );
+    vm.add_module(
+        "lib.js",
+        "let t = 0; for (let i = 0; i < 20000; i++) t += i;\nexport const total = t;",
+    );
+    vm.set_fuel(2000);
+    let mut pauses = 0;
+    let mut result = vm.run_module("main.js");
+    while matches!(result, Err(Error::Paused)) {
+        pauses += 1;
+        vm.set_fuel(2000);
+        result = vm.resume();
+    }
+    assert!(result.is_ok(), "{result:?}");
+    assert!(pauses > 1, "the module never paused");
+    let out = vm.eval("globalThis.out").unwrap();
+    assert_eq!(vm.display(out), "main 199990000");
+}
