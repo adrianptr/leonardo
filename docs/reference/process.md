@@ -2,17 +2,19 @@
 
 A process is an isolated Mantis machine with its own heap, timers and mailbox. It never touches hardware and shares nothing with other processes. Messages are copied as JSON text.
 
+A process is preemptible. When it uses up the instructions of a turn it is paused in the middle of its script and goes on from the same place at its next turn, with its variables and calls intact.
+
 The native side lives in `kernel/native/src/process.rs`. The policy about who runs and when belongs to the scheduler, see [scheduler.md](scheduler.md).
 
 ## States
 
 | State | Meaning |
 | --- | --- |
-| ready | Has work now, messages, promise jobs or a timer that is due |
+| ready | Has work now, a paused script, messages, promise jobs or a timer that is due |
 | waiting | Only waits for a timer |
 | idle | Has a message handler and nothing to do until mail arrives |
 | exited | Ended on its own or with `process.exit` or `Kernel.process.kill` |
-| crashed | Threw an error or ran out of its instruction budget |
+| crashed | Threw an error, reached its cpu limit or a native call ran for too long |
 
 A process whose script finishes with no timers, no jobs and no message handler exits.
 
@@ -29,13 +31,16 @@ Options, all optional.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | memoryLimit | 16 MiB | Heap limit in bytes |
-| fuel | 5000000 | Instruction budget of the first run |
+| fuel | 20000 | Instruction budget of the first run, a script that needs more is paused |
+| cpuLimit | none | Total instructions the process may use, it is ended when it reaches the limit |
 
 ### Kernel.process.run(pid, fuel)
 
 Runs one turn. Delivers waiting messages, runs promise jobs and due timers, within `fuel` instructions (default 20000). Returns `{ pid, state, error, wake }`. `error` is set when the process ended badly and `wake` is the milliseconds until the next timer when there is one. Throws a `RangeError` for an unknown process.
 
-A process that spends all its fuel in one turn is ended and reported as crashed.
+A process that spends all its fuel in one turn is paused and reports `ready`. It keeps running at the next turn until it finishes or reaches its `cpuLimit`.
+
+Only code that no built in function is in the middle of can be paused. A callback given to a built in such as `array.map` may borrow up to 8 more slices, and a process that still has not returned is ended as crashed.
 
 ### Kernel.process.send(pid, value)
 
@@ -56,6 +61,7 @@ Returns an array with one entry per process, including the ones that ended.
 | state | One of the states above |
 | mail | Messages waiting |
 | heapBytes | Heap size after its last turn |
+| cpu | Instructions used so far |
 | wake | Milliseconds until the next timer, when set |
 
 ## Inside a process, the process object

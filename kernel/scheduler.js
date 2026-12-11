@@ -58,8 +58,8 @@ globalThis.Scheduler = Scheduler;
 
 setInterval(() => Scheduler.round(), TICK);
 
-// Demonstration, two processes talk, a runaway one is stopped and one
-// finishes after a timer.
+// Demonstration, two processes talk, a long computation and a runaway loop
+// share the processor with them, and one process finishes after a timer.
 const pong = Scheduler.spawn("pong", `
   process.onmessage = (from, m) => {
     console.log("pong got", m.n);
@@ -78,19 +78,23 @@ const ping = Scheduler.spawn("ping", `
   };
 `);
 Kernel.process.send(ping, { n: 0, peer: pong });
-let runaway = "none";
-try {
-  Scheduler.spawn("spinner", "while (true) {}", { fuel: 20000 });
-} catch (e) {
-  runaway = "stopped";
-}
+// Both of these are paused at the end of every slice and go on at the next one.
+const worker = Scheduler.spawn("worker", `
+  let total = 0;
+  for (let i = 0; i < 200000; i++) total += i;
+  console.log("worker total", total);
+`);
+const spinner = Scheduler.spawn("spinner", "while (true) {}", { cpuLimit: 300000 });
 Scheduler.spawn("sleeper", `setTimeout(() => console.log("sleeper woke up"), 60);`);
 
 const wait = setInterval(() => {
   const live = Kernel.process.list().filter((p) => p.state === "ready" || p.state === "waiting");
   if (live.length === 0 || Kernel.ticks() > 2000) {
     clearInterval(wait);
-    console.log("Runaway process", runaway);
+    const spun = Kernel.process.list().find((p) => p.pid === spinner);
+    const done = Kernel.process.list().find((p) => p.pid === worker);
+    console.log("Runaway process", spun.state === "crashed" ? "stopped" : "still " + spun.state);
+    console.log("Worker used", done.cpu, "instructions in", Scheduler.stats(worker).runs, "turns");
     console.log("Scheduler OK");
     console.log("Leonardo ready");
   }

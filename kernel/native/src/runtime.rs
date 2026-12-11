@@ -87,6 +87,7 @@ fn install_process(vm: &mut Vm, kernel: Value) {
         let source = vm.display(a.get(1).copied().unwrap_or(Value::UNDEFINED));
         let mut memory = process::DEFAULT_MEMORY;
         let mut fuel = process::DEFAULT_START_FUEL;
+        let mut cpu_limit = None;
         if let Some(options) = a.get(2).copied().filter(|o| o.as_object().is_some()) {
             if let Ok(v) = vm.get_property(options, "memoryLimit") {
                 if v.is_number() {
@@ -98,8 +99,13 @@ fn install_process(vm: &mut Vm, kernel: Value) {
                     fuel = vm.to_number(v)? as u64;
                 }
             }
+            if let Ok(v) = vm.get_property(options, "cpuLimit") {
+                if v.is_number() {
+                    cpu_limit = Some(vm.to_number(v)? as u64);
+                }
+            }
         }
-        match process::spawn(&name, &source, memory, fuel) {
+        match process::spawn(&name, &source, memory, fuel, cpu_limit) {
             Ok(pid) => Ok(Value::number(f64::from(pid))),
             Err(_) => Err(RuntimeError::Type("the process could not start")),
         }
@@ -132,6 +138,7 @@ fn install_process(vm: &mut Vm, kernel: Value) {
                 ("pid", f64::from(info.pid)),
                 ("mail", info.mail as f64),
                 ("heapBytes", info.heap_bytes as f64),
+                ("cpu", info.cpu as f64),
             ]);
             let name = vm.host_string(&info.name);
             vm.host_set(object, "name", name);

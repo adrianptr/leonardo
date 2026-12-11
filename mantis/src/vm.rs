@@ -52,6 +52,8 @@ pub enum RuntimeError {
     Thrown(Value),
     /// The instruction budget ran out. Scripts cannot catch this.
     Terminated,
+    /// A preemptible machine used up its slice. The state is kept and `resume` goes on.
+    Paused,
 }
 
 /// Any error produced while evaluating source text.
@@ -63,6 +65,8 @@ pub enum Error {
     Uncaught(String),
     /// The script ran out of its instruction budget.
     Terminated,
+    /// A preemptible machine used up its slice, see `Vm::set_preemptible`.
+    Paused,
     Runtime(RuntimeError),
 }
 
@@ -73,6 +77,7 @@ impl fmt::Display for Error {
             Error::Compile(e) => write!(f, "SyntaxError {e}"),
             Error::Uncaught(text) => write!(f, "Uncaught {text}"),
             Error::Terminated => write!(f, "Terminated, the instruction budget is exhausted"),
+            Error::Paused => write!(f, "Paused, the slice is used up"),
             Error::Runtime(e) => write!(f, "{e:?}"),
         }
     }
@@ -97,6 +102,24 @@ impl From<RuntimeError> for Error {
 }
 
 pub type RResult<T> = Result<T, RuntimeError>;
+
+/// Slices that a call which cannot be paused may borrow before the script ends.
+const MAX_OVERDRAFT: u32 = 8;
+
+/// A call that ran out of slice and waits for `Vm::resume`.
+#[derive(Debug, Clone, Copy)]
+struct Paused {
+    /// Frames below this belong to the host.
+    stop: usize,
+    /// Where the arguments of a host call start on the register stack.
+    args_at: usize,
+    /// The `native_depth` while the call runs.
+    floor: usize,
+    /// The `native_depth` of the host.
+    outside: usize,
+    /// A whole script, whose frames are cleared when it ends.
+    script: bool,
+}
 
 /// Maximum depth of nested calls.
 const MAX_FRAMES: usize = 10_000;
@@ -243,6 +266,15 @@ pub struct Vm {
     pinned: Vec<Value>,
     realm: Realm,
     native_depth: usize,
+    /// Running out of fuel pauses the machine instead of ending the script.
+    preemptible: bool,
+    /// The `native_depth` at which a pause is possible, `usize::MAX` outside resumable calls.
+    pause_floor: usize,
+    /// The fuel of the last `set_fuel`, also the size of an overdraft.
+    slice: u64,
+    /// Slices lent so far to a native call that cannot be paused.
+    overdraft: u32,
+    paused: Option<Paused>,
     /// Program counter of the instruction being executed, kept for exception handling.
     cur_pc: usize,
     /// Remaining budget of backward jumps and calls.
@@ -394,6 +426,11 @@ impl Vm {
                 .collect(),
             realm,
             native_depth: 0,
+            preemptible: false,
+            pause_floor: usize::MAX,
+            slice: 0,
+            overdraft: 0,
+            paused: None,
             cur_pc: 0,
             fuel: u64::MAX,
             script_name: Rc::from("script"),
@@ -434,15 +471,121 @@ impl Vm {
         match self.run(&chunk) {
             Ok(v) => Ok(v),
             Err(RuntimeError::Thrown(v)) => Err(Error::Uncaught(self.describe_thrown(v))),
-            Err(RuntimeError::Terminated) => Err(Error::Terminated),
-            Err(e) => Err(Error::Runtime(e)),
+            Err(e) => Err(self.host_error(e)),
         }
+    }
+
+    /// Turns what a call ended with into the error a host sees.
+    fn host_error(&mut self, e: RuntimeError) -> Error {
+        match e {
+            RuntimeError::Thrown(v) => Error::Uncaught(self.describe_thrown(v)),
+            RuntimeError::Terminated => Error::Terminated,
+            RuntimeError::Paused => Error::Paused,
+            other => Error::Runtime(other),
+        }
+    }
+
+    /// Makes running out of fuel pause the machine instead of ending the script.
+    /// `eval`, `call_resumable` and the timers then return `Error::Paused` and
+    /// `resume` goes on. Only code that no native function is in the middle of
+    /// can pause. A native call such as `array.map(callback)` borrows a few
+    /// more slices and then ends the script if it is still running.
+    pub fn set_preemptible(&mut self, on: bool) {
+        self.preemptible = on;
+    }
+
+    /// True when a call is paused and waits for `resume`.
+    pub fn is_paused(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    /// Continues a paused call with the fuel given by `set_fuel`. Returns the
+    /// value of the call when it ends and `Error::Paused` when it pauses again.
+    pub fn resume(&mut self) -> Result<Value, Error> {
+        let Some(p) = self.paused.take() else {
+            return Err(Error::Runtime(RuntimeError::Internal("nothing is paused")));
+        };
+        self.overdraft = 0;
+        self.native_depth = p.floor;
+        self.pause_floor = p.floor;
+        let result = self.dispatch(p.stop);
+        self.finish_resumable(result, p)
+            .map_err(|e| self.host_error(e))
+    }
+
+    /// Calls a function like `call_value`, but a preemptible machine can pause
+    /// in the middle of it, see `set_preemptible`.
+    pub fn call_resumable(
+        &mut self,
+        f: Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        self.call_resumable_raw(f, this, args)
+            .map_err(|e| self.host_error(e))
+    }
+
+    pub(crate) fn call_resumable_raw(
+        &mut self,
+        f: Value,
+        this: Value,
+        args: &[Value],
+    ) -> RResult<Value> {
+        if self.paused.is_some() {
+            return Err(RuntimeError::Internal("a call is already paused"));
+        }
+        let Callable::Closure(handle) = self.callable(f) else {
+            return self.call_value(f, this, args);
+        };
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(RuntimeError::StackOverflow);
+        }
+        let args_at = self.stack.len();
+        self.stack.extend_from_slice(args);
+        let stop = self.frames.len();
+        if let Some(frame) = self.frames.last_mut() {
+            frame.pc = self.cur_pc;
+        }
+        if let Err(e) = self.enter_closure(handle, this, args_at, args.len(), 0, false) {
+            self.stack.truncate(args_at);
+            return Err(e);
+        }
+        let outside = self.native_depth;
+        self.native_depth += 1;
+        self.pause_floor = self.native_depth;
+        let p = Paused {
+            stop,
+            args_at,
+            floor: self.native_depth,
+            outside,
+            script: false,
+        };
+        let result = self.dispatch(stop);
+        self.finish_resumable(result, p)
+    }
+
+    fn finish_resumable(&mut self, result: RResult<Value>, p: Paused) -> RResult<Value> {
+        self.native_depth = p.outside;
+        if matches!(result, Err(RuntimeError::Paused)) {
+            self.paused = Some(p);
+            return result;
+        }
+        self.pause_floor = usize::MAX;
+        if p.script {
+            self.stack.clear();
+            self.frames.clear();
+        } else {
+            self.stack.truncate(p.args_at);
+        }
+        result
     }
 
     /// Limits the work of the next scripts. Every backward jump and call spends
     /// one unit, and when none is left the script ends with `Error::Terminated`,
     /// which the script cannot catch. The default is practically unlimited.
     pub fn set_fuel(&mut self, fuel: u64) {
+        self.slice = fuel;
+        self.overdraft = 0;
         // A new budget from the host also clears a pending out of memory state,
         // the next collection looks at the heap again.
         self.oom = OutOfMemory::None;
@@ -517,6 +660,9 @@ impl Vm {
     }
 
     fn execute(&mut self, script: Rc<Proto>) -> RResult<Value> {
+        if self.paused.is_some() {
+            return Err(RuntimeError::Internal("a call is paused, resume it first"));
+        }
         self.stack.clear();
         self.frames.clear();
         self.native_depth = 0;
@@ -531,7 +677,19 @@ impl Vm {
             construct: false,
             generator: None,
         });
+        self.pause_floor = 0;
         let result = self.dispatch(0);
+        if matches!(result, Err(RuntimeError::Paused)) {
+            self.paused = Some(Paused {
+                stop: 0,
+                args_at: 0,
+                floor: 0,
+                outside: 0,
+                script: true,
+            });
+            return result;
+        }
+        self.pause_floor = usize::MAX;
         self.stack.clear();
         self.frames.clear();
         result
@@ -543,6 +701,8 @@ impl Vm {
         loop {
             match self.run_frames(stop) {
                 Ok(v) => return Ok(v),
+                // The frames stay as they are, `resume` goes on from here.
+                Err(RuntimeError::Paused) => return Err(RuntimeError::Paused),
                 Err(RuntimeError::Terminated) => {
                     // Not catchable, so drop the frames this call owns.
                     self.unwind_all(stop);
@@ -613,6 +773,7 @@ impl Vm {
             RuntimeError::Unsupported(m) => (ErrorKind::Error, alloc::format!("unsupported: {m}")),
             RuntimeError::Internal(m) => (ErrorKind::Error, alloc::format!("internal error: {m}")),
             RuntimeError::Terminated => (ErrorKind::Error, "terminated".to_string()),
+            RuntimeError::Paused => (ErrorKind::Error, "paused".to_string()),
         };
         self.new_error(kind, &message)
     }
@@ -656,7 +817,7 @@ impl Vm {
         macro_rules! burn {
             () => {
                 if self.fuel == 0 {
-                    return Err(self.fuel_exhausted());
+                    self.out_of_fuel(pc)?;
                 }
                 self.fuel -= 1;
             };
@@ -1742,6 +1903,27 @@ impl Vm {
             self.fuel = self.saved_fuel;
             self.oom = OutOfMemory::None;
         }
+    }
+
+    /// A fuel check found no fuel. A preemptible machine pauses so that the
+    /// instruction runs again on `resume`, or lends one more slice to a native
+    /// call that cannot be paused, up to a limit. Anything else ends the script.
+    #[cold]
+    fn out_of_fuel(&mut self, pc: usize) -> RResult<()> {
+        if self.preemptible && self.oom == OutOfMemory::None {
+            if self.native_depth == self.pause_floor {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.pc = pc - 1;
+                }
+                return Err(RuntimeError::Paused);
+            }
+            if self.overdraft < MAX_OVERDRAFT && self.slice > 0 {
+                self.overdraft += 1;
+                self.fuel = self.slice;
+                return Ok(());
+            }
+        }
+        Err(self.fuel_exhausted())
     }
 
     /// The error for a fuel check that found no fuel: the script ran out of
@@ -4826,6 +5008,67 @@ mod tests {
             after - before,
             prelude.len()
         );
+    }
+
+    #[test]
+    fn a_preemptible_machine_pauses_and_resumes() {
+        let mut vm = Vm::new();
+        vm.set_preemptible(true);
+        vm.set_fuel(1_000);
+        let mut pauses = 0;
+        let mut result = vm.eval("let s = 0; for (let i = 0; i < 20000; i++) { s += i; } s");
+        while matches!(result, Err(Error::Paused)) {
+            pauses += 1;
+            assert!(vm.is_paused());
+            vm.set_fuel(1_000);
+            result = vm.resume();
+        }
+        assert!(pauses >= 15, "{pauses}");
+        assert_eq!(vm.display(result.unwrap()), "199990000");
+        assert!(!vm.is_paused());
+        // The machine runs the next script as usual.
+        vm.set_fuel(1_000_000);
+        assert_eq!(vm.eval("1 + 1").map(|v| vm.display(v)), Ok("2".into()));
+    }
+
+    #[test]
+    fn a_paused_call_keeps_its_state_and_other_calls_wait() {
+        let mut vm = Vm::new();
+        vm.set_preemptible(true);
+        vm.set_fuel(100_000);
+        vm.eval(
+            "globalThis.f = (n) => { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }",
+        )
+        .unwrap();
+        let f = vm.eval("f").unwrap();
+        vm.set_fuel(500);
+        let mut result = vm.call_resumable(f, Value::UNDEFINED, &[Value::number(10_000.0)]);
+        assert_eq!(result, Err(Error::Paused));
+        // Another call cannot start until this one ends.
+        assert!(matches!(
+            vm.call_resumable(f, Value::UNDEFINED, &[Value::number(1.0)]),
+            Err(Error::Runtime(_))
+        ));
+        while result == Err(Error::Paused) {
+            vm.set_fuel(500);
+            result = vm.resume();
+        }
+        assert_eq!(vm.display(result.unwrap()), "49995000");
+    }
+
+    #[test]
+    fn natives_cannot_pause_but_runaway_callbacks_still_end() {
+        let mut vm = Vm::new();
+        vm.set_preemptible(true);
+        vm.set_fuel(1_000);
+        // Fits in the borrowed slices, so the native call finishes.
+        let ok = vm.eval("[1, 2, 3].map((x) => { let s = 0; for (let i = 0; i < 2000; i++) s += i; return s + x; }).length");
+        assert_eq!(ok.map(|v| vm.display(v)), Ok("3".into()));
+        // A callback that never ends is stopped for good.
+        vm.set_fuel(1_000);
+        let spin = vm.eval("[1].map(() => { while (true) {} })");
+        assert_eq!(spin, Err(Error::Terminated));
+        assert!(!vm.is_paused());
     }
 
     #[test]

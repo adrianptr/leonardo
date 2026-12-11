@@ -68,8 +68,9 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Memory management, second part (own page tables with write protection and no execute, guard pages, per process address spaces, memory map for ARM)
 - [x] Interrupts and timers (leave the firmware services, own GDT, TSS and IDT, exception reports, remapped PIC, PIT at 1 kHz, keyboard interrupt, event queue, JavaScript dispatch through Kernel.dispatch, setTimeout and setInterval in Mantis, event loop with idle)
 - [ ] Interrupt details left: APIC and IOAPIC instead of the legacy controller, tickless idle, floating point and SSE state (the UEFI target is soft float, a custom target with SSE2 will speed Mantis up and needs state saving on context switches), ARM interrupt controller
-- [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in kernel/scheduler.js, instruction budget as watchdog
-- [ ] Resumable preemption (a process interrupted mid script and continued later), per process address spaces and syscalls
+- [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in kernel/scheduler.js
+- [x] Resumable preemption: a preemptible Mantis machine pauses when its slice ends and `resume` goes on (Vm::set_preemptible, call_resumable, resume), processes use it with a cpu limit. Built in functions in the middle of a call cannot pause, they borrow up to 8 slices and then end the script
+- [ ] Per process address spaces and syscalls
 - [ ] Process isolation and system calls
 
 ## Phase 3 - Drivers

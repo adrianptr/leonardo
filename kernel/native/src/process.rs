@@ -6,8 +6,10 @@
 //! JavaScript, which calls `run` with an instruction budget for every turn.
 //!
 //! A turn delivers the waiting messages to `process.onmessage`, runs the
-//! promise jobs and the timers that are due. A script that spends its whole
-//! budget is ended, so a runaway process can never hold the machine.
+//! promise jobs and the timers that are due. A process that spends its slice
+//! is paused in the middle of its script and goes on at its next turn, so a
+//! busy process cannot hold the machine. A total instruction limit, set by the
+//! spawner, ends a process that never stops.
 //!
 //! Messages are copied as JSON text, so processes share nothing.
 
@@ -25,7 +27,8 @@ const MAX_MAIL: usize = 1024;
 /// Heap limit of a new process unless the spawner says otherwise, 16 MiB.
 pub const DEFAULT_MEMORY: usize = 16 << 20;
 /// Instruction budget for the first run of a script unless the spawner says otherwise.
-pub const DEFAULT_START_FUEL: u64 = 5_000_000;
+/// A script that needs more is paused and goes on at the next turn.
+pub const DEFAULT_START_FUEL: u64 = 20_000;
 
 /// What the machine provides to the processes it hosts.
 #[derive(Clone, Copy)]
@@ -81,6 +84,7 @@ pub struct Info {
     pub mail: usize,
     pub wake_in: Option<f64>,
     pub heap_bytes: usize,
+    pub cpu: u64,
 }
 
 struct Slot {
@@ -90,6 +94,12 @@ struct Slot {
     mail: VecDeque<(u32, String)>,
     /// When the next timer is due, on the monotonic clock.
     wake_at: Option<f64>,
+    /// The script was paused in the middle and has work left.
+    paused: bool,
+    /// Instructions the process has used so far.
+    cpu: u64,
+    /// The process is ended when it has used this many.
+    cpu_limit: Option<u64>,
     heap_bytes: usize,
     name: String,
 }
@@ -148,8 +158,15 @@ fn print_prefixed(text: &str) {
 }
 
 /// Starts a process from source text. The script runs at once, up to `fuel`
-/// instructions. Returns the process number.
-pub fn spawn(name: &str, source: &str, memory: usize, fuel: u64) -> Result<u32, String> {
+/// instructions, and goes on at the next turn when it is not finished.
+/// Returns the process number.
+pub fn spawn(
+    name: &str,
+    source: &str,
+    memory: usize,
+    fuel: u64,
+    cpu_limit: Option<u64>,
+) -> Result<u32, String> {
     let environment = table().environment.ok_or("processes are not set up")?;
     let mut vm = Box::new(Vm::new());
     vm.set_output(print_prefixed);
@@ -157,6 +174,7 @@ pub fn spawn(name: &str, source: &str, memory: usize, fuel: u64) -> Result<u32, 
     vm.set_monotonic(environment.monotonic);
     vm.seed_random((environment.entropy)());
     vm.set_memory_limit(Some(memory));
+    vm.set_preemptible(true);
     vm.set_script_name(name);
     let pid = table().slots.len() as u32 + 1;
     install_process_object(&mut vm, pid, name);
@@ -165,6 +183,9 @@ pub fn spawn(name: &str, source: &str, memory: usize, fuel: u64) -> Result<u32, 
         ended: None,
         mail: VecDeque::new(),
         wake_at: None,
+        paused: false,
+        cpu: 0,
+        cpu_limit,
         heap_bytes: 0,
         name: name.to_string(),
     });
@@ -231,6 +252,7 @@ fn end(pid: u32, state: State, error: Option<String>) {
         s.process = None;
         s.mail.clear();
         s.wake_at = None;
+        s.paused = false;
         s.heap_bytes = 0;
         s.ended = Some((state, error));
     }
@@ -268,18 +290,26 @@ fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
     };
     process.vm.set_fuel(fuel);
     let outcome = work(&mut process, pid, source);
+    let used = fuel.saturating_sub(process.vm.fuel());
     process.vm.set_fuel(u64::MAX);
+    let (cpu, cpu_limit) = slot(pid).map_or((0, None), |s| {
+        s.cpu = s.cpu.saturating_add(used);
+        (s.cpu, s.cpu_limit)
+    });
     table().current = previous;
     let exit = core::mem::take(&mut table().exit_requested);
     let heap_bytes = process.vm.memory_stats().total.bytes;
     let mail_waiting = slot(pid).is_some_and(|s| !s.mail.is_empty());
     let has_handler = has_message_handler(&mut process.vm);
     let has_jobs = process.vm.has_jobs();
+    let paused = matches!(outcome, Ok(Step::Paused));
     let state = match &outcome {
         Err(Ended::Terminated) if exit => State::Exited,
         Err(Ended::Terminated) => State::Crashed,
         Err(Ended::Failed(_)) => State::Crashed,
-        Ok(wake) => {
+        Ok(_) if cpu_limit.is_some_and(|l| cpu >= l) => State::Crashed,
+        Ok(Step::Paused) => State::Ready,
+        Ok(Step::Done(wake)) => {
             if mail_waiting || has_jobs {
                 State::Ready
             } else if wake.is_some() {
@@ -295,7 +325,11 @@ fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
         Err(Ended::Terminated) if exit => (None, None),
         Err(Ended::Terminated) => (Some("the instruction budget ran out".to_string()), None),
         Err(Ended::Failed(text)) => (Some(text), None),
-        Ok(wake) => (None, wake),
+        Ok(_) if cpu_limit.is_some_and(|l| cpu >= l) => {
+            (Some("the cpu limit was reached".to_string()), None)
+        }
+        Ok(Step::Paused) => (None, None),
+        Ok(Step::Done(wake)) => (None, wake),
     };
     if matches!(state, State::Exited | State::Crashed) {
         let s = &mut table().slots[pid as usize - 1];
@@ -305,6 +339,7 @@ fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
     } else {
         let s = &mut table().slots[pid as usize - 1];
         s.wake_at = wake_in.map(|w| now() + w);
+        s.paused = paused;
         s.heap_bytes = heap_bytes;
         s.process = Some(process);
     }
@@ -313,6 +348,14 @@ fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
         error,
         wake_in,
     }
+}
+
+/// How the work of a turn ended.
+enum Step {
+    /// Everything that was due is done, with the wait until the next timer.
+    Done(Option<f64>),
+    /// The slice ran out in the middle of a script.
+    Paused,
 }
 
 enum Ended {
@@ -336,11 +379,21 @@ fn has_message_handler(vm: &mut Vm) -> bool {
         .is_ok_and(|f| f.as_object().is_some())
 }
 
-/// The work of one turn. Returns the wait until the next timer.
-fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Option<f64>, Ended> {
+/// The work of one turn.
+fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, Ended> {
     let vm = &mut process.vm;
-    if let Some(source) = source {
-        vm.eval(source).map_err(failed)?;
+    // A script paused by its last turn goes on first.
+    let begun = if vm.is_paused() {
+        Some(vm.resume())
+    } else {
+        source.map(|source| vm.eval(source))
+    };
+    match begun {
+        Some(Err(Error::Paused)) => return Ok(Step::Paused),
+        Some(other) => {
+            other.map_err(failed)?;
+        }
+        None => {}
     }
     // Messages that arrive during the turn wait for the next one.
     let count = slot(pid).map_or(0, |s| s.mail.len());
@@ -348,15 +401,21 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Option<
         let Some((from, text)) = slot(pid).and_then(|s| s.mail.pop_front()) else {
             break;
         };
-        deliver(vm, from, &text).map_err(failed)?;
+        match deliver(vm, from, &text) {
+            Err(Error::Paused) => return Ok(Step::Paused),
+            other => other.map_err(failed)?,
+        }
         vm.run_jobs().map_err(failed)?;
     }
     vm.run_jobs().map_err(failed)?;
-    let wake = vm.run_timers().map_err(failed)?;
+    let wake = match vm.run_timers() {
+        Err(Error::Paused) => return Ok(Step::Paused),
+        other => other.map_err(failed)?,
+    };
     for reason in vm.take_unhandled_rejections() {
         print_prefixed(&format!("unhandled rejection, {reason}\n"));
     }
-    Ok(wake)
+    Ok(Step::Done(wake))
 }
 
 fn deliver(vm: &mut Vm, from: u32, text: &str) -> Result<(), Error> {
@@ -367,18 +426,13 @@ fn deliver(vm: &mut Vm, from: u32, text: &str) -> Result<(), Error> {
         return Ok(());
     }
     let data = vm.host_json_parse(text)?;
-    match vm.call_value(handler, process, &[Value::number(f64::from(from)), data]) {
+    match vm.call_resumable(handler, process, &[Value::number(f64::from(from)), data]) {
         Ok(_) => Ok(()),
-        Err(RuntimeError::Terminated) => Err(Error::Terminated),
-        Err(RuntimeError::Thrown(v)) => {
-            let text = vm.describe(v);
+        Err(Error::Uncaught(text)) => {
             print_prefixed(&format!("Uncaught {text}\n"));
             Ok(())
         }
-        Err(other) => {
-            print_prefixed(&format!("message handler failed, {other:?}\n"));
-            Ok(())
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -395,7 +449,7 @@ pub fn list() -> Vec<Info> {
             let s = slot(pid)?;
             let state = match &s.ended {
                 Some((state, _)) => *state,
-                None if !s.mail.is_empty() => State::Ready,
+                None if s.paused || !s.mail.is_empty() => State::Ready,
                 None => match s.wake_at {
                     Some(at) if at <= now => State::Ready,
                     Some(_) => State::Waiting,
@@ -409,6 +463,7 @@ pub fn list() -> Vec<Info> {
                 mail: s.mail.len(),
                 wake_in: s.wake_at.map(|at| (at - now).max(0.0)),
                 heap_bytes: s.heap_bytes,
+                cpu: s.cpu,
             })
         })
         .collect()
@@ -444,7 +499,7 @@ mod tests {
     fn processes_run_talk_and_end() {
         setup();
         // A script that finishes at once exits.
-        let a = spawn("once", "1 + 1", DEFAULT_MEMORY, DEFAULT_START_FUEL).unwrap();
+        let a = spawn("once", "1 + 1", DEFAULT_MEMORY, DEFAULT_START_FUEL, None).unwrap();
         assert_eq!(run(a, 1000).unwrap().state, State::Exited);
 
         // A process with a handler waits for mail and answers it.
@@ -453,6 +508,7 @@ mod tests {
             "let seen = 0; process.onmessage = (from, m) => { seen++; process.send(from, { n: m.n + 1, seen }); };",
             DEFAULT_MEMORY,
             DEFAULT_START_FUEL,
+            None,
         )
         .unwrap();
         assert_eq!(run(echo, 1000).unwrap().state, State::Idle);
@@ -461,6 +517,7 @@ mod tests {
             "globalThis.got = []; process.onmessage = (from, m) => { got.push(m.n); if (m.n >= 3) process.exit(); else process.send(from, { n: m.n + 1 }); };",
             DEFAULT_MEMORY,
             DEFAULT_START_FUEL,
+            None,
         )
         .unwrap();
         // The listener starts the exchange by hand: a message from it to echo.
@@ -476,8 +533,53 @@ mod tests {
         assert_eq!(end.state, State::Exited, "{:?}", end.error);
 
         // A runaway loop is ended when its budget is gone.
-        let spin = spawn("spin", "while (true) {}", DEFAULT_MEMORY, 10_000);
-        assert!(spin.unwrap_err().contains("budget"));
+        // A busy process is paused, not ended, and its limit ends it in the end.
+        let spin = spawn(
+            "spin",
+            "while (true) {}",
+            DEFAULT_MEMORY,
+            10_000,
+            Some(50_000),
+        )
+        .unwrap();
+        assert_eq!(
+            list().iter().find(|i| i.pid == spin).unwrap().state,
+            State::Ready
+        );
+        let mut turns = 0;
+        let end = loop {
+            turns += 1;
+            let report = run(spin, 10_000).unwrap();
+            if report.state != State::Ready {
+                break report;
+            }
+        };
+        assert_eq!(end.state, State::Crashed);
+        assert!(end.error.unwrap().contains("cpu limit"));
+        assert!(turns >= 3, "{turns}");
+
+        // A long computation finishes over several turns and tells its result.
+        let worker = spawn(
+            "worker",
+            "let s = 0; for (let i = 0; i < 30000; i++) s += i; globalThis.total = s; process.onmessage = () => process.send(0, s);",
+            DEFAULT_MEMORY,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let mut turns = 1;
+        while list().iter().find(|i| i.pid == worker).unwrap().state == State::Ready {
+            run(worker, 5_000).unwrap();
+            turns += 1;
+        }
+        assert!(turns >= 3, "{turns}");
+        assert_eq!(
+            list().iter().find(|i| i.pid == worker).unwrap().state,
+            State::Idle
+        );
+        send(0, worker, "1".into()).unwrap();
+        run(worker, 100_000).unwrap();
+        assert!(list().iter().find(|i| i.pid == worker).unwrap().cpu > 30_000);
 
         // A timer makes a process wait, and a message to a dead process fails.
         let timer = spawn(
@@ -485,6 +587,7 @@ mod tests {
             "setTimeout(() => {}, 50); process.onmessage = () => {};",
             DEFAULT_MEMORY,
             DEFAULT_START_FUEL,
+            None,
         )
         .unwrap();
         let info = list().into_iter().find(|i| i.pid == timer).unwrap();
@@ -500,10 +603,11 @@ mod tests {
             "const a = []; while (true) { a.push(new Array(1000).fill('x'.repeat(100))); }",
             1 << 20,
             50_000_000,
+            None,
         );
         assert!(hungry.is_err());
 
         // Syntax errors are reported.
-        assert!(spawn("bad", "let = ;", DEFAULT_MEMORY, 1000).is_err());
+        assert!(spawn("bad", "let = ;", DEFAULT_MEMORY, 1000, None).is_err());
     }
 }

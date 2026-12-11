@@ -115,11 +115,16 @@ impl Vm {
             let at = self.pinned.len();
             self.pinned.push(callback);
             self.pinned.extend(args.iter().copied());
-            let result = self.call_value(callback, Value::UNDEFINED, &args);
+            let result = if self.preemptible {
+                self.call_resumable_raw(callback, Value::UNDEFINED, &args)
+            } else {
+                self.call_value(callback, Value::UNDEFINED, &args)
+            };
             self.pinned.truncate(at);
             match result {
                 Ok(_) => {}
                 Err(RuntimeError::Terminated) => return Err(Error::Terminated),
+                Err(RuntimeError::Paused) => return Err(Error::Paused),
                 Err(e) => {
                     let value = self.error_to_value(e);
                     let text = self.describe_thrown(value);
