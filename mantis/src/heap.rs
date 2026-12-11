@@ -161,6 +161,81 @@ pub enum ObjectKind {
     Collection(Box<CollectionData>),
     /// An iterator over a collection.
     CollectionIter(Box<CollectionIter>),
+    /// The bytes of an ArrayBuffer.
+    Buffer(Vec<u8>),
+    /// A typed array, a window of numbers over a buffer.
+    Typed(Box<TypedData>),
+    /// A DataView, a window of bytes over a buffer.
+    DataView(Box<ViewData>),
+}
+
+/// The element type of a typed array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedKind {
+    pub const ALL: [TypedKind; 9] = [
+        TypedKind::Int8,
+        TypedKind::Uint8,
+        TypedKind::Uint8Clamped,
+        TypedKind::Int16,
+        TypedKind::Uint16,
+        TypedKind::Int32,
+        TypedKind::Uint32,
+        TypedKind::Float32,
+        TypedKind::Float64,
+    ];
+
+    /// Bytes per element.
+    pub fn size(self) -> usize {
+        match self {
+            TypedKind::Int8 | TypedKind::Uint8 | TypedKind::Uint8Clamped => 1,
+            TypedKind::Int16 | TypedKind::Uint16 => 2,
+            TypedKind::Int32 | TypedKind::Uint32 | TypedKind::Float32 => 4,
+            TypedKind::Float64 => 8,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TypedKind::Int8 => "Int8Array",
+            TypedKind::Uint8 => "Uint8Array",
+            TypedKind::Uint8Clamped => "Uint8ClampedArray",
+            TypedKind::Int16 => "Int16Array",
+            TypedKind::Uint16 => "Uint16Array",
+            TypedKind::Int32 => "Int32Array",
+            TypedKind::Uint32 => "Uint32Array",
+            TypedKind::Float32 => "Float32Array",
+            TypedKind::Float64 => "Float64Array",
+        }
+    }
+}
+
+/// A typed array. `offset` is in bytes and `length` in elements.
+#[derive(Debug, Clone, Copy)]
+pub struct TypedData {
+    pub kind: TypedKind,
+    pub buffer: Handle,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// A DataView, with `offset` and `length` in bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewData {
+    pub buffer: Handle,
+    pub offset: usize,
+    pub length: usize,
 }
 
 /// The compiled form of a regular expression and the text it came from.
@@ -427,6 +502,7 @@ fn cell_bytes(cell: &Cell) -> usize {
             let index = o.index.as_ref().map_or(0, |i| i.len() * 48);
             let kind = match &o.kind {
                 ObjectKind::Array(items) => items.capacity() * 8,
+                ObjectKind::Buffer(bytes) => bytes.capacity(),
                 ObjectKind::Function(f) => {
                     core::mem::size_of::<FunctionData>() + f.upvalues.capacity() * 4
                 }
@@ -813,7 +889,10 @@ impl Heap {
                     Cell::Object(object) => {
                         work.extend(object.proto);
                         match &object.kind {
-                            ObjectKind::Ordinary | ObjectKind::Date(_) | ObjectKind::RegExp(_) => {}
+                            ObjectKind::Ordinary
+                            | ObjectKind::Date(_)
+                            | ObjectKind::RegExp(_)
+                            | ObjectKind::Buffer(_) => {}
                             ObjectKind::Collection(c) => {
                                 if c.weak {
                                     weak.push(handle);
@@ -825,6 +904,8 @@ impl Heap {
                                 }
                             }
                             ObjectKind::CollectionIter(i) => work.push(i.collection),
+                            ObjectKind::Typed(t) => work.push(t.buffer),
+                            ObjectKind::DataView(d) => work.push(d.buffer),
                             ObjectKind::Wrapper(v) => work.extend(v.heap_handle()),
                             ObjectKind::ListIter(i) => work.extend(i.source.heap_handle()),
                             ObjectKind::Native(n) => {

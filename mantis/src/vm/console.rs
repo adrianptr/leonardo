@@ -83,6 +83,21 @@ impl Vm {
                 out.push_str(&alloc::format!("[Function: {}]", n.name));
                 return;
             }
+            ObjectKind::Buffer(bytes) => {
+                out.push_str(&alloc::format!(
+                    "ArrayBuffer {{ byteLength: {} }}",
+                    bytes.len()
+                ));
+                return;
+            }
+            ObjectKind::DataView(d) => {
+                out.push_str(&alloc::format!(
+                    "DataView {{ byteLength: {}, byteOffset: {} }}",
+                    d.length,
+                    d.offset
+                ));
+                return;
+            }
             ObjectKind::Date(_) | ObjectKind::RegExp(_) | ObjectKind::Promise(_) => {
                 let text = self.display(v);
                 out.push_str(&text);
@@ -127,6 +142,18 @@ impl Vm {
                 open = '[';
                 close = ']';
                 let items = items.clone();
+                hidden = items.len().saturating_sub(MAX_ITEMS);
+                for item in items.into_iter().take(MAX_ITEMS) {
+                    let mut part = String::new();
+                    self.inspect(item, depth + 1, seen, &mut part);
+                    parts.push(part);
+                }
+            }
+            ObjectKind::Typed(t) => {
+                open = '[';
+                close = ']';
+                prefix = alloc::format!("{}({}) ", t.kind.name(), t.length);
+                let items = self.typed_values(h);
                 hidden = items.len().saturating_sub(MAX_ITEMS);
                 for item in items.into_iter().take(MAX_ITEMS) {
                     let mut part = String::new();

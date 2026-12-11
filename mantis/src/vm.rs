@@ -33,6 +33,7 @@ mod regexp;
 mod strings;
 mod symbols;
 mod timers;
+mod typed;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -1801,6 +1802,11 @@ impl Vm {
         let mut pk: Option<PropertyKey> = None;
         let mut current = Some(start);
         while let Some(o) = current {
+            if let (ObjectKind::Typed(_), Key::Index(i)) = (&self.heap.object(o).kind, key) {
+                return Ok(self
+                    .typed_element(o, i as usize)
+                    .unwrap_or(Value::UNDEFINED));
+            }
             if let ObjectKind::Array(items) = &self.heap.object(o).kind {
                 match key {
                     Key::Index(i) => {
@@ -1910,6 +1916,9 @@ impl Vm {
     }
 
     fn object_set(&mut self, h: Handle, key: Key, value: Value, receiver: Value) -> RResult<()> {
+        if let (ObjectKind::Typed(_), Key::Index(i)) = (&self.heap.object(h).kind, key) {
+            return self.typed_store(h, i as usize, value);
+        }
         if let ObjectKind::Array(_) = self.heap.object(h).kind {
             match key {
                 Key::Index(i) => return self.set_array_index(h, i, value),
@@ -2124,6 +2133,9 @@ impl Vm {
         let mut pk: Option<PropertyKey> = None;
         let mut current = Some(h);
         while let Some(o) = current {
+            if let (ObjectKind::Typed(t), Key::Index(i)) = (&self.heap.object(o).kind, key) {
+                return (i as usize) < t.length;
+            }
             if let ObjectKind::Array(items) = &self.heap.object(o).kind {
                 match key {
                     Key::Index(i) if (i as usize) < items.len() => return true,
@@ -2150,8 +2162,13 @@ impl Vm {
     /// The own enumerable properties of an object as (key, value or getter) pairs.
     fn own_enumerable(&mut self, h: Handle) -> Vec<(PropertyKey, Property)> {
         let mut out = Vec::new();
-        if let ObjectKind::Array(items) = &self.heap.object(h).kind {
-            let values: Vec<Value> = items.clone();
+        let typed = self.typed_values(h);
+        let array_items = match &self.heap.object(h).kind {
+            ObjectKind::Array(items) => Some(items.clone()),
+            _ if !typed.is_empty() => Some(typed),
+            _ => None,
+        };
+        if let Some(values) = array_items {
             for (i, v) in values.into_iter().enumerate() {
                 let k = PropertyKey::String(self.heap.intern(&number::to_string(i as f64)));
                 out.push((
@@ -2445,6 +2462,9 @@ impl Vm {
         if let Some(h) = v.as_object() {
             if let ObjectKind::Array(items) = &self.heap.object(h).kind {
                 return Ok(items.clone());
+            }
+            if let ObjectKind::Typed(_) = &self.heap.object(h).kind {
+                return Ok(self.typed_values(h));
             }
         }
         if let Some(h) = v.as_string() {
@@ -2755,6 +2775,7 @@ impl Vm {
         console::install(self);
         timers::install(self);
         modules::install(self);
+        typed::install(self);
     }
 
     // Conversions
@@ -2911,6 +2932,19 @@ impl Vm {
                     }
                     ObjectKind::Array(_) => Ok(JsString::new()),
                     ObjectKind::Ordinary => text("[object Object]"),
+                    ObjectKind::Typed(_) => {
+                        let items = self.typed_values(handle);
+                        let mut out = JsString::new();
+                        for (i, item) in items.iter().enumerate() {
+                            if i > 0 {
+                                out.push(b',' as u16);
+                            }
+                            out.extend(self.to_string_depth(*item, depth + 1)?);
+                        }
+                        Ok(out)
+                    }
+                    ObjectKind::Buffer(_) => text("[object ArrayBuffer]"),
+                    ObjectKind::DataView(_) => text("[object DataView]"),
                     ObjectKind::Generator(_) => text("[object Generator]"),
                     ObjectKind::Promise(_) => text("[object Promise]"),
                     ObjectKind::Date(t) => text(&date::full(*t)),
@@ -3133,6 +3167,9 @@ fn builtin_object_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResul
             ObjectKind::Function(_) | ObjectKind::Native(_) => "Function",
             ObjectKind::Date(_) => "Date",
             ObjectKind::RegExp(_) => "RegExp",
+            ObjectKind::Typed(t) => t.kind.name(),
+            ObjectKind::Buffer(_) => "ArrayBuffer",
+            ObjectKind::DataView(_) => "DataView",
             _ => "Object",
         };
         tag = builtin.into();
@@ -5841,6 +5878,98 @@ mod tests {
             .unwrap();
         NOW.fetch_add(5, Ordering::Relaxed);
         assert_eq!(vm.run_timers().unwrap(), None);
+    }
+
+    #[test]
+    fn typed_arrays_store_numbers_in_a_buffer() {
+        assert_eq!(run("const a = new Uint8Array(3); a[0] = 257; a[1] = -1; a[5] = 9; [a[0], a[1], a[5], a.length] + ''"), "1,255,,3");
+        assert_eq!(
+            run("const a = new Int8Array([127, 128, -129]); a + ''"),
+            "127,-128,127"
+        );
+        assert_eq!(
+            run("const a = new Uint8ClampedArray([300, -5, 1.5, 2.5, 0.4]); a + ''"),
+            "255,0,2,2,0"
+        );
+        assert_eq!(
+            run("const a = new Float32Array([0.5, 1.1]); (a[0] + ',' + (a[1] === 1.1))"),
+            "0.5,false"
+        );
+        assert_eq!(run("const a = new Int16Array([40000]); a[0]"), "-25536");
+        assert_eq!(run("const a = new Uint32Array([-1]); a[0]"), "4294967295");
+        assert_eq!(
+            run("new Float64Array(2).byteLength + ',' + Float64Array.BYTES_PER_ELEMENT"),
+            "16,8"
+        );
+    }
+
+    #[test]
+    fn typed_arrays_share_buffers() {
+        assert_eq!(
+            run("const b = new ArrayBuffer(8); const w = new Uint32Array(b); const v = new Uint8Array(b, 4, 2); w[1] = 0x0102; [v[0], v[1], v.length, v.byteOffset, b.byteLength] + ''"),
+            "2,1,2,4,8"
+        );
+        assert_eq!(
+            run("const a = new Uint8Array([1,2,3,4,5]); const s = a.subarray(1, 4); s[0] = 9; const c = a.slice(1, 3); c[0] = 7; [a + '', s + '', c + ''].join('|')"),
+            "1,9,3,4,5|9,3,4|7,3"
+        );
+        assert_eq!(run("new ArrayBuffer(10).slice(2, 6).byteLength"), "4");
+        assert_eq!(
+            run("ArrayBuffer.isView(new Uint8Array(1)) + ',' + ArrayBuffer.isView({})"),
+            "true,false"
+        );
+        assert_eq!(run("let e; try { new Uint32Array(new ArrayBuffer(6)); } catch (x) { e = x instanceof RangeError; } e"), "true");
+    }
+
+    #[test]
+    fn typed_array_methods() {
+        assert_eq!(
+            run("const a = new Uint8Array(5); a.fill(7, 1, 4); a + ''"),
+            "0,7,7,7,0"
+        );
+        assert_eq!(
+            run("const a = new Int32Array(4); a.set([1, 2], 1); a + ''"),
+            "0,1,2,0"
+        );
+        assert_eq!(
+            run("new Float32Array([3, 1, 2, -1, 10]).sort() + ''"),
+            "-1,1,2,3,10"
+        );
+        assert_eq!(
+            run("new Uint8Array([3, 1, 2]).sort((a, b) => b - a) + ''"),
+            "3,2,1"
+        );
+        assert_eq!(
+            run("new Uint8Array([1, 2, 3]).map(x => x * 100) + ''"),
+            "100,200,44"
+        );
+        assert_eq!(
+            run("new Uint8Array([1, 2, 3, 4]).filter(x => x % 2 === 0) + ''"),
+            "2,4"
+        );
+        assert_eq!(run("new Uint8Array([1, 2, 3]).reverse() + ''"), "3,2,1");
+        assert_eq!(run("const a = new Uint16Array([5, 6, 7]); [a.indexOf(6), a.includes(9), a.join('-'), a.reduce((s, x) => s + x, 0), a.at(-1)] + ''"), "1,false,5-6-7,18,7");
+        assert_eq!(run("[...new Uint8Array([1, 2])].length + ',' + Array.from(new Uint8Array([4, 5])) + ',' + Object.keys(new Uint8Array(2))"), "2,4,5,0,1");
+        assert_eq!(run("let s = 0; for (const x of new Uint8Array([1, 2, 3])) s += x; for (const i in new Uint8Array(2)) s += 10; s"), "26");
+        assert_eq!(
+            run("Uint8Array.from([1, 2], x => x * 2) + ',' + Uint16Array.of(1, 2, 3).length"),
+            "2,4,3"
+        );
+        assert_eq!(
+            run("Object.prototype.toString.call(new Float64Array(1)) + new Uint8Array([1, 2])"),
+            "[object Float64Array]1,2"
+        );
+        assert_eq!(run("class P extends Uint8Array { sum() { return this.reduce((a, b) => a + b, 0); } } new P([1, 2, 3]).sum()"), "6");
+    }
+
+    #[test]
+    fn data_views_read_and_write_with_byte_order() {
+        assert_eq!(
+            run("const v = new DataView(new ArrayBuffer(8)); v.setUint16(0, 0x1234); v.setUint16(2, 0x1234, true); v.setFloat32(4, 1.5, true); [v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint16(0), v.getUint16(2, true), v.getFloat32(4, true), v.getInt8(2)] + ''"),
+            "18,52,52,4660,4660,1.5,52"
+        );
+        assert_eq!(run("let e; try { new DataView(new ArrayBuffer(2)).getUint32(0); } catch (x) { e = x instanceof RangeError; } e"), "true");
+        assert_eq!(run("const v = new DataView(new ArrayBuffer(8), 2, 4); v.byteOffset + ',' + v.byteLength"), "2,4");
     }
 
     #[test]

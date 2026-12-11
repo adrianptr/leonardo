@@ -37,6 +37,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Symbols (Symbol(), Symbol.iterator), the iterator protocol for for-of, spread and destructuring, and the arguments object
 - [x] Closing iterators on early exit (for of and array destructuring), destructuring in catch clauses
 - [x] Well known symbols toPrimitive, toStringTag and hasInstance (Object.prototype.toString reports tags)
+- [x] ArrayBuffer, typed arrays (Int8 to Float64, Uint8Clamped), DataView, console output for them
 - [ ] Still open here: the symbols match, replace, split, search, species and unscopables, releasing pinned constants of finished chunks, closing an iterator when a destructuring default throws
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
