@@ -106,6 +106,7 @@ pub fn install(vm: &mut Vm) {
             None => Value::NULL,
         })
     });
+    install_device(vm, kernel);
     let irq = vm.host_child(kernel, "irq");
     vm.host_function(irq, "enable", |vm, _, a| {
         cpu::enable_irq(irq_number(vm, a)?);
@@ -305,5 +306,81 @@ pub fn run(vm: &mut Vm) -> ! {
         if events::is_empty() && !vm.has_jobs() {
             cpu::idle();
         }
+    }
+}
+
+/// An address from a script, a number below 2 to the 53rd power.
+fn address(vm: &mut Vm, args: &[Value], index: usize) -> RResult<usize> {
+    let n = number(vm, args, index)?;
+    if (0.0..9_007_199_254_740_992.0).contains(&n) {
+        Ok(n as usize)
+    } else {
+        Err(RuntimeError::Range("address is out of range"))
+    }
+}
+
+/// `Kernel.device`, the register and DMA access for drivers.
+fn install_device(vm: &mut Vm, kernel: Value) {
+    let device = vm.host_child(kernel, "device");
+    vm.host_function(device, "mapRegisters", |vm, _, a| {
+        let (start, bytes) = (address(vm, a, 0)?, address(vm, a, 1)?);
+        Ok(Value::bool(crate::device::map_registers(start, bytes)))
+    });
+    vm.host_function(device, "dmaAlloc", |vm, _, a| {
+        let pages = address(vm, a, 0)?;
+        Ok(match crate::device::dma_alloc(pages) {
+            Some(start) => Value::number(start as f64),
+            None => Value::NULL,
+        })
+    });
+    vm.host_function(device, "dmaFree", |vm, _, a| {
+        Ok(Value::bool(crate::device::dma_free(address(vm, a, 0)?)))
+    });
+    vm.host_function(device, "read8", |vm, _, a| read_register(vm, a, 1));
+    vm.host_function(device, "read16", |vm, _, a| read_register(vm, a, 2));
+    vm.host_function(device, "read32", |vm, _, a| read_register(vm, a, 4));
+    vm.host_function(device, "write8", |vm, _, a| write_register(vm, a, 1));
+    vm.host_function(device, "write16", |vm, _, a| write_register(vm, a, 2));
+    vm.host_function(device, "write32", |vm, _, a| write_register(vm, a, 4));
+    vm.host_function(device, "copyOut", |vm, _, a| {
+        let (start, bytes) = (address(vm, a, 0)?, address(vm, a, 1)?);
+        if bytes > (1 << 20) {
+            return Err(RuntimeError::Range("copy is too long"));
+        }
+        let mut data = alloc::vec![0u8; bytes];
+        if !crate::device::copy_out(start, &mut data) {
+            return Err(RuntimeError::Range("address is not in a device region"));
+        }
+        vm.host_uint8_array(&data)
+            .ok_or(RuntimeError::Type("no Uint8Array"))
+    });
+    vm.host_function(device, "copyIn", |vm, _, a| {
+        let start = address(vm, a, 0)?;
+        let source = a.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let data = match vm.host_bytes_mut(source) {
+            Some(bytes) => bytes.to_vec(),
+            None => return Err(RuntimeError::Type("copyIn needs a typed array")),
+        };
+        if !crate::device::copy_in(start, &data) {
+            return Err(RuntimeError::Range("address is not in a device region"));
+        }
+        Ok(Value::UNDEFINED)
+    });
+}
+
+fn read_register(vm: &mut Vm, args: &[Value], width: usize) -> RResult<Value> {
+    let at = address(vm, args, 0)?;
+    crate::device::read(at, width)
+        .map(|v| Value::number(f64::from(v)))
+        .ok_or(RuntimeError::Range("address is not in a device region"))
+}
+
+fn write_register(vm: &mut Vm, args: &[Value], width: usize) -> RResult<Value> {
+    let at = address(vm, args, 0)?;
+    let value = number(vm, args, 1)?;
+    if crate::device::write(at, width, value as u32) {
+        Ok(Value::UNDEFINED)
+    } else {
+        Err(RuntimeError::Range("address is not in a device region"))
     }
 }

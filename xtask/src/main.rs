@@ -69,10 +69,20 @@ fn build() -> Result<PathBuf, String> {
     Ok(esp)
 }
 
+/// Makes the small disk the storage driver is tested with. Its first sector
+/// holds a marker, the driver writes to a disk only when it finds it.
+fn make_test_disk(path: &Path) -> Result<(), String> {
+    let mut data = vec![0u8; 1 << 20];
+    data[..13].copy_from_slice(b"LEONARDO-TEST");
+    fs::write(path, data).map_err(|e| format!("cannot write the test disk: {e}"))
+}
+
 /// The QEMU command that boots the image, without any serial or display choice.
 fn qemu_command(esp: &Path) -> Result<Command, String> {
     let vars = root().join("target/OVMF_VARS.fd");
     fs::copy(OVMF_VARS, &vars).map_err(|e| format!("OVMF vars not found: {e}"))?;
+    let disk = root().join("target/disk.img");
+    make_test_disk(&disk)?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-m", "256M", "-smp", "4"])
         .arg("-drive")
@@ -81,6 +91,12 @@ fn qemu_command(esp: &Path) -> Result<Command, String> {
         .arg(format!("if=pflash,format=raw,file={}", vars.display()))
         .arg("-drive")
         .arg(format!("format=raw,file=fat:rw:{}", esp.display()))
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id=disk0,format=raw,file={}",
+            disk.display()
+        ))
+        .args(["-device", "virtio-blk-pci,drive=disk0,disable-legacy=on"])
         .arg("-no-reboot");
     Ok(qemu)
 }
@@ -187,6 +203,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
         {
             return Err("the kernel reported an exception of its own".into());
         }
+    }
+    if !log.contains("Storage read ok") || !log.contains("Storage write ok") {
+        return Err("the storage driver could not read and write the test disk".into());
     }
     if !log.contains("Scheduler OK") {
         return Err("the scheduler demo did not finish".into());

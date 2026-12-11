@@ -15,6 +15,7 @@ pub mod acpi;
 #[cfg(target_arch = "x86_64")]
 pub mod apic;
 pub mod cpu;
+pub mod device;
 pub mod events;
 pub mod framebuffer;
 pub mod heap;

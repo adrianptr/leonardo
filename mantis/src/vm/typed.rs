@@ -131,6 +131,24 @@ impl Vm {
         }
     }
 
+    /// The bytes a typed array covers, for hosts that move data to devices.
+    pub fn host_bytes_mut(&mut self, value: Value) -> Option<&mut [u8]> {
+        let t = self.typed_data(value.as_object()?)?;
+        let end = t.offset + t.length * t.kind.size();
+        self.buffer_bytes_mut(t.buffer).get_mut(t.offset..end)
+    }
+
+    /// Makes a Uint8Array holding a copy of `bytes`.
+    pub fn host_uint8_array(&mut self, bytes: &[u8]) -> Option<Value> {
+        let global = Value::object(self.realm.global);
+        let ctor = self.get_property(global, "Uint8Array").ok()?;
+        let proto = self.get_property(ctor, "prototype").ok()?.as_object();
+        let h = self.new_typed(proto, TypedKind::Uint8, bytes.len());
+        let t = self.typed_data(h)?;
+        self.buffer_bytes_mut(t.buffer).copy_from_slice(bytes);
+        Some(Value::object(h))
+    }
+
     fn typed_data(&self, h: Handle) -> Option<TypedData> {
         match &self.heap.object(h).kind {
             ObjectKind::Typed(t) => Some(**t),
