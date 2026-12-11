@@ -21,6 +21,7 @@ use core::fmt;
 
 mod arrays;
 mod collections;
+mod console;
 mod date;
 mod json;
 mod numbers;
@@ -238,6 +239,8 @@ pub struct Vm {
     jobs: VecDeque<Job>,
     /// Promises rejected while nothing was waiting for them, for the host to report.
     rejections: Vec<Handle>,
+    /// Where `console` writes, installed by the host.
+    output: Option<fn(&str)>,
     /// Milliseconds since the epoch, supplied by the host for `Date`.
     clock: fn() -> f64,
     /// Compiled patterns by source and flags, so loops do not compile again.
@@ -352,6 +355,7 @@ impl Vm {
             rng: 0x9E37_79B9_7F4A_7C15,
             jobs: VecDeque::new(),
             rejections: Vec::new(),
+            output: None,
             clock: || 0.0,
             regex_cache: BTreeMap::new(),
             symbol_registry: BTreeMap::new(),
@@ -2651,6 +2655,7 @@ impl Vm {
         date::install(self);
         regexp::install(self);
         symbols::install(self);
+        console::install(self);
     }
 
     // Conversions
@@ -5688,6 +5693,26 @@ mod tests {
         assert_eq!(
             run("typeof Symbol.toPrimitive + String(Symbol.hasInstance)"),
             "symbolSymbol(Symbol.hasInstance)"
+        );
+    }
+
+    #[test]
+    fn console_writes_to_the_host() {
+        use std::sync::Mutex;
+        static LINES: Mutex<String> = Mutex::new(String::new());
+        fn sink(text: &str) {
+            LINES.lock().unwrap().push_str(text);
+        }
+        let mut vm = Vm::new();
+        vm.set_output(sink);
+        vm.eval("console.log('a', 1, true, null, undefined); console.log([1, 'x', [2, [3, [4]]]], { a: 1, b: { c: 'd' }, f() {} }); console.log(new Map([[1, 'a']]), new Set([1, 2]), new Error('bad'), class K {}, () => 1); let o = { n: 1 }; o.self = o; console.error(o, Symbol('s'));").unwrap();
+        let got = LINES.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            "a 1 true null undefined\n\
+             [ 1, 'x', [ 2, [ 3, [Array] ] ] ] { a: 1, b: { c: 'd' }, f: [Function: f] }\n\
+             Map(1) { 1 => 'a' } Set(2) { 1, 2 } Error: bad [class K] [Function (anonymous)]\n\
+             { n: 1, self: [Circular] } Symbol(s)\n"
         );
     }
 

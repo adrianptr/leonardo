@@ -24,7 +24,7 @@
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
 | mantis | Mantis, the JavaScript engine (Rust) |
-| kernel | Minimal native glue that hosts Mantis on bare metal |
+| kernel | Minimal native glue that hosts Mantis on bare metal (allocator, text output, clock) |
 | system | The operating system itself, written in JavaScript |
 | tools | Build and run scripts |
 | docs | Documentation |

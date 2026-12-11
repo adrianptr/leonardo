@@ -50,7 +50,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks
 - [x] Heap with UTF-16 strings, interning, objects, arrays and mark and sweep collector
-- [ ] Host interface and serial console output from Mantis on bare metal
+- [x] Host interface and console output from Mantis on bare metal (console object, Vm::set_output, clock, entropy), kernel crate with its own allocator, boot script system/boot.js running at boot, cargo xtask smoke and screenshot
+- [ ] Host interface details left: fuel for the boot script, a way for scripts to read input, a real time source beyond the RTC, replacing the first allocator with page based memory management
 - [x] Run in an emulator (QEMU) with a reproducible script
 
 ## Phase 2 - Kernel core in JavaScript

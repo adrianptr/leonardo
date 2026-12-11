@@ -37,7 +37,10 @@ fn unsupported<T>() -> CResult<T> {
 
 /// Compiles a parsed script.
 pub fn compile(program: &Program) -> CResult<Chunk> {
-    let mut c = Compiler { fns: Vec::new() };
+    let mut c = Compiler {
+        fns: Vec::new(),
+        pending_name: None,
+    };
     c.fns.push(FnState::new(
         true,
         false,
@@ -181,6 +184,8 @@ impl FnState {
 
 struct Compiler {
     fns: Vec<FnState>,
+    /// The name an anonymous function gets from where it is written, taken by `function_in`.
+    pending_name: Option<String>,
 }
 
 // Name analysis
@@ -1600,8 +1605,18 @@ impl Compiler {
         Ok(())
     }
 
+    /// Remembers the name that an anonymous function written as `e` receives from its context.
+    fn infer_name(&mut self, name: &str, e: &Expr) {
+        if matches!(e, Expr::Function(f) if f.name.is_none()) {
+            self.pending_name = Some(name.into());
+        }
+    }
+
     fn var_decl(&mut self, kind: VarKind, decls: &[Declarator]) -> CResult<()> {
         for d in decls {
+            if let (Pattern::Identifier(n), Some(init)) = (&d.target, &d.init) {
+                self.infer_name(n, init);
+            }
             let Pattern::Identifier(name) = &d.target else {
                 let Some(init) = &d.init else {
                     return fail("destructuring needs an initializer");
@@ -1698,12 +1713,9 @@ impl Compiler {
             param_patterns.push(r);
         }
         let captured = captured_names(&func.body, &param_patterns);
-        self.fns.push(FnState::new(
-            false,
-            func.is_arrow,
-            func.name.clone(),
-            captured,
-        ));
+        let name = func.name.clone().or_else(|| self.pending_name.take());
+        self.fns
+            .push(FnState::new(false, func.is_arrow, name, captured));
         self.f().class_ctx = class_ctx;
         self.f().is_generator = func.is_generator;
         self.f().is_async = func.is_async;
@@ -2515,6 +2527,9 @@ impl Compiler {
                 }
                 MemberKind::Method => {
                     let Some(value) = &m.value else { continue };
+                    if !matches!(m.key, PropKey::Computed(_)) {
+                        self.infer_name(&static_key(&m.key), value);
+                    }
                     let fr = self.expr(value)?;
                     self.emit(Op::SetHome(fr, target));
                     match &m.key {
@@ -2586,6 +2601,7 @@ impl Compiler {
                     key => {
                         let name = static_key(key);
                         let k = self.name_const(&name)?;
+                        self.infer_name(&name, &p.value);
                         let vr = self.expr(&p.value)?;
                         self.emit(Op::InitProp(dst, k, vr));
                     }

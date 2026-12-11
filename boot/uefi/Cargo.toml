@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+leonardo-kernel = { path = "../../kernel" }
+
 [[bin]]
 name = "leonardo-boot-uefi"
 test = false
