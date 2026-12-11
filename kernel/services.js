@@ -3,6 +3,7 @@
 // message back. The process side of the conversation is the prelude, a script
 // that runs in every new process before its own source.
 
+import { ModuleLoader } from "./modules.js";
 import { Path, vfs } from "./vfs.js";
 
 const KERNEL_MAIL_VECTOR = 0x40;
@@ -93,6 +94,11 @@ const PROCESS_PRELUDE = `
     list: (path) => request("list", path),
     exists: (path) => request("stat", path).then((r) => r !== null),
   };
+  // import() in a process asks the kernel for the sources of a module it does not have.
+  Object.defineProperty(globalThis, "$moduleLoader", {
+    value: (name) => request("modules", name),
+    configurable: true,
+  });
   // Processes get the API as a global, the only way for a plain script to see it.
   Object.defineProperty(globalThis, "fs", { value: api, configurable: true });
 })();
@@ -129,6 +135,11 @@ export class FileService {
     switch (request.op) {
       case "read":
         return vfs.readFile(this.#allowed(pid, "read", request.path)).toBase64();
+      case "modules":
+        // The files of a module, and the ones it imports, must all be readable.
+        return ModuleLoader.bundle(Path.join(Path.split(request.path)), (path) =>
+          vfs.readFile(this.#allowed(pid, "read", path)),
+        );
       case "stat":
         return vfs.stat(this.#allowed(pid, "read", request.path));
       case "list":

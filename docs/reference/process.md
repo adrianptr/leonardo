@@ -103,7 +103,9 @@ An error thrown by `process.onmessage` is printed and the process goes on.
 
 ## Programs made of modules
 
-`scheduler.spawnModule(name, path, options)` starts a process from an ES module on a volume. The kernel reads the file, follows its imports (relative names such as `./lib/math.js` or absolute ones such as `/data/app/util.js`, bare names are refused), reads every module and starts the process with all of them, so the process needs no file access to load its own code. Modules run in dependency order and a long module is paused like any script. Options are the same as for `spawn`. The loader is in `kernel/modules.js` and `Kernel.module.imports(source)` gives the names a source imports. A set of modules can be sent to `Kernel.process.spawn` directly, it is a text that starts with `//@@leonardo-modules@@ ` and the entry name, followed by one `\n//@@leonardo-module@@ ` line and the source for each module.
+`scheduler.spawnModule(name, path, options)` starts a process from an ES module on a volume. The kernel reads the file, follows its imports (relative names such as `./lib/math.js` or absolute ones such as `/data/app/util.js`, bare names are refused), reads every module and starts the process with all of them, so the process needs no file access to load its own code. Modules run in dependency order and a long module is paused like any script. Options are the same as for `spawn`. The loader is in `kernel/modules.js` and `Kernel.module.imports(source)` gives the names a source imports. Inside the program `await` works at the top level of a module and `import("./other.js")` loads a module later on. The kernel reads that file for the process, and only when the grant of the process allows reading it and everything it imports, otherwise the promise is rejected with "access denied". The same holds for files read with `fs`.
+
+A set of modules can be sent to `Kernel.process.spawn` directly, it is a text that starts with `//@@leonardo-modules@@ ` and the entry name, followed by one `\n//@@leonardo-module@@ ` line and the source for each module.
 
 ## Files in a process
 

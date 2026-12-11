@@ -554,6 +554,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Process modules ok hello modules 14 44999850000") {
         return Err("a process could not run its modules".into());
     }
+    if !log.contains("Process dynamic ok read at the top 42") {
+        return Err("a process could not use await and import()".into());
+    }
+    if !log.contains("Process import denied") {
+        return Err("a process imported a module it was not granted".into());
+    }
     if !log.contains("Processors 4 of 4") {
         return Err("the processor tables were not read".into());
     }

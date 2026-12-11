@@ -6,13 +6,32 @@
 //! The graph of imports is read first and the modules run one after the other,
 //! the ones that are imported before the ones that import them, so a module
 //! never starts another one in the middle of its own run. A cycle is allowed,
-//! the module that runs first sees the other one empty until it has run. Imported names are live, a module reads them from the exports
-//! of the other one each time they are used. There is no `import()` expression
-//! or top level `await` yet.
+//! the module that runs first sees the other one empty until it has run.
+//! Imported names are live, a module reads them from the exports of the other
+//! one each time they are used.
+//!
+//! A module can `await` at its top level, its body then runs as an async
+//! function and the modules that import it wait until it is done. The
+//! expression `import(name)` gives a promise for the exports of a module.
+//! When the module was not added yet the engine asks the function
+//! `$moduleLoader(name)`, which a host defines and which gives back, as a
+//! promise or at once, an object of sources by module name, the module and
+//! everything it imports. All of this advances between the jobs of the host,
+//! see `Vm::run_jobs`, never in the middle of a script.
 
 use super::*;
 use crate::ast::Program;
 use crate::parser::parse_module;
+
+/// Where a module is in its run.
+#[derive(Clone)]
+enum State {
+    Idle,
+    /// The top level awaits, the promise settles when the module is done.
+    Awaiting(Handle),
+    Done,
+    Failed(String),
+}
 
 /// A module the host added.
 pub(super) struct EsModule {
@@ -20,18 +39,52 @@ pub(super) struct EsModule {
     program: Option<Program>,
     /// The object that holds the exports, made when it is first needed.
     pub(super) namespace: Option<Value>,
-    done: bool,
+    state: State,
+}
+
+impl EsModule {
+    /// The promise of the top level while the module awaits.
+    pub(super) fn awaiting_root(&self) -> Option<Value> {
+        match self.state {
+            State::Awaiting(p) => Some(Value::object(p)),
+            _ => None,
+        }
+    }
+}
+
+/// What must run so that one module is ready, for the first run of the host or for an `import()`.
+struct Task {
+    entry: String,
+    /// The modules still to run, the next one last. Empty until planned.
+    order: Vec<String>,
+    planned: bool,
+    /// The promise of the loader while the sources are on their way.
+    loading: Option<Handle>,
+    /// The promise given to `import()`, none for the run of the host.
+    result: Option<Handle>,
 }
 
 /// Where the run of the modules is. A preemptible machine can pause in the
-/// middle of a module, `resume` then finishes it and goes on with the others.
+/// middle of a module, `resume` then finishes it and goes on.
 #[derive(Default)]
 pub(super) struct Running {
-    /// The modules that did not start yet, the next one last.
-    queue: Vec<String>,
+    tasks: Vec<Task>,
     /// The module that runs or is paused, and the script name to put back after it.
     pub(super) current: Option<(String, Rc<str>)>,
-    entry: String,
+    /// Something changed that the next pause between jobs must look at.
+    pub(super) wanted: bool,
+}
+
+impl Running {
+    /// The values the collector must keep.
+    pub(super) fn roots(&self) -> Vec<Value> {
+        let mut roots = Vec::new();
+        for task in &self.tasks {
+            roots.extend(task.loading.map(Value::object));
+            roots.extend(task.result.map(Value::object));
+        }
+        roots
+    }
 }
 
 /// Turns the name written in an import into the name the module was added with.
@@ -65,7 +118,7 @@ impl Vm {
                 source: String::from(source),
                 program: None,
                 namespace: None,
-                done: false,
+                state: State::Idle,
             },
         );
     }
@@ -79,45 +132,194 @@ impl Vm {
     /// Runs a module and the ones it imports, unless they ran already, and
     /// returns the object that holds its exports. On a preemptible machine it
     /// can return `Error::Paused`, `resume` goes on and ends the whole run.
+    /// A module that awaits at its top level is not done when this returns,
+    /// the host goes on with `run_jobs`.
     pub fn run_module(&mut self, name: &str) -> Result<Value, Error> {
-        if self.module_run.current.is_some() || !self.module_run.queue.is_empty() {
+        if self.module_run.current.is_some() {
             return Err(Error::Runtime(RuntimeError::Internal(
                 "modules are already running",
             )));
         }
+        let order = self.plan_modules(name)?;
+        self.module_run.tasks.push(Task {
+            entry: String::from(name),
+            order,
+            planned: true,
+            loading: None,
+            result: None,
+        });
+        self.pump_modules()?;
+        Ok(self.namespace_of(name))
+    }
+
+    /// The modules below an entry in running order, the next one last.
+    fn plan_modules(&mut self, name: &str) -> Result<Vec<String>, Error> {
         let mut order = Vec::new();
         let mut visiting = Vec::new();
         self.visit_module(name, &mut order, &mut visiting)?;
         order.reverse();
-        self.module_run.queue = order;
-        self.module_run.entry = String::from(name);
-        self.continue_modules()?;
-        Ok(self.namespace_of(name))
-    }
-
-    /// Starts the waiting modules one after the other.
-    fn continue_modules(&mut self) -> Result<(), Error> {
-        while let Some(next) = self.module_run.queue.pop() {
-            if let Err(e) = self.evaluate_module(&next) {
-                if !matches!(e, Error::Paused) {
-                    self.module_run.queue.clear();
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
+        Ok(order)
     }
 
     /// A paused module went on, finish it and run the rest.
     pub(super) fn module_resumed(&mut self, result: RResult<Value>) -> Result<Value, Error> {
         self.finish_module(result)?;
-        self.continue_modules()?;
-        let entry = self.module_run.entry.clone();
-        Ok(self.namespace_of(&entry))
+        self.pump_modules()?;
+        Ok(Value::UNDEFINED)
     }
 
     fn missing(name: &str) -> Error {
         Error::Uncaught(format!("cannot find module {name}"))
+    }
+
+    /// Moves every waiting task as far as it can go. An error of the run of
+    /// the host is returned, the ones of an `import()` reject its promise.
+    pub(super) fn pump_modules(&mut self) -> Result<(), Error> {
+        self.module_run.wanted = false;
+        self.settle_awaiting();
+        let mut index = 0;
+        let mut failure = None;
+        while index < self.module_run.tasks.len() {
+            match self.advance_task(index) {
+                Ok(false) => index += 1,
+                Ok(true) => {
+                    let task = self.module_run.tasks.remove(index);
+                    self.finish_task(task, Ok(()));
+                }
+                Err(Error::Paused) => return Err(Error::Paused),
+                Err(e) => {
+                    let task = self.module_run.tasks.remove(index);
+                    if task.result.is_none() && failure.is_none() {
+                        failure = Some(e);
+                    } else {
+                        self.finish_task(task, Err(e));
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Looks at the modules that wait for their top level to end.
+    fn settle_awaiting(&mut self) {
+        let waiting: Vec<(String, Handle)> = self
+            .es_modules
+            .iter()
+            .filter_map(|(name, m)| match m.state {
+                State::Awaiting(p) => Some((name.clone(), p)),
+                _ => None,
+            })
+            .collect();
+        for (name, promise) in waiting {
+            let Some(data) = self.promise_data(promise) else {
+                continue;
+            };
+            let (state, value) = (data.state, data.value);
+            let next = match state {
+                PromiseState::Pending => continue,
+                PromiseState::Fulfilled => State::Done,
+                PromiseState::Rejected => State::Failed(self.describe_thrown(value)),
+            };
+            if let Some(module) = self.es_modules.get_mut(&name) {
+                module.state = next;
+            }
+        }
+    }
+
+    /// Moves one task forward. True when its module is ready.
+    fn advance_task(&mut self, index: usize) -> Result<bool, Error> {
+        if self.module_run.current.is_some() {
+            return Ok(false);
+        }
+        loop {
+            if let Some(loading) = self.module_run.tasks[index].loading {
+                let Some(data) = self.promise_data(loading) else {
+                    return Ok(false);
+                };
+                let (state, value) = (data.state, data.value);
+                match state {
+                    PromiseState::Pending => return Ok(false),
+                    PromiseState::Rejected => {
+                        let text = self.describe_thrown(value);
+                        return Err(Error::Uncaught(text));
+                    }
+                    PromiseState::Fulfilled => {
+                        self.add_loaded(value)?;
+                        self.module_run.tasks[index].loading = None;
+                    }
+                }
+            }
+            if !self.module_run.tasks[index].planned {
+                let entry = self.module_run.tasks[index].entry.clone();
+                let order = self.plan_modules(&entry)?;
+                let task = &mut self.module_run.tasks[index];
+                task.order = order;
+                task.planned = true;
+            }
+            let Some(next) = self.module_run.tasks[index].order.last().cloned() else {
+                return Ok(true);
+            };
+            let state = self
+                .es_modules
+                .get(&next)
+                .map(|m| m.state.clone())
+                .ok_or_else(|| Self::missing(&next))?;
+            match state {
+                State::Done => {
+                    self.module_run.tasks[index].order.pop();
+                }
+                State::Failed(text) => return Err(Error::Uncaught(text)),
+                State::Awaiting(_) => return Ok(false),
+                State::Idle => {
+                    self.evaluate_module(&next)?;
+                }
+            }
+        }
+    }
+
+    /// Adds the modules an object of sources holds, except the ones the machine has.
+    fn add_loaded(&mut self, bundle: Value) -> Result<(), Error> {
+        let Some(object) = bundle.as_object() else {
+            return Err(Error::Uncaught(String::from(
+                "the module loader must give an object of sources",
+            )));
+        };
+        let keys: Vec<PropertyKey> = self.heap.object(object).own_keys().collect();
+        for key in keys {
+            let PropertyKey::String(handle) = key else {
+                continue;
+            };
+            let name = String::from_utf16_lossy(self.heap.string(handle));
+            if self.es_modules.contains_key(&name) {
+                continue;
+            }
+            let value = self
+                .get_value(bundle, Key::Name(handle))
+                .map_err(Error::Runtime)?;
+            let source = self.display(value);
+            self.add_module(&name, &source);
+        }
+        Ok(())
+    }
+
+    /// A task ended, give the promise of `import()` its answer.
+    fn finish_task(&mut self, task: Task, outcome: Result<(), Error>) {
+        let Some(promise) = task.result else {
+            return;
+        };
+        match outcome {
+            Ok(()) => {
+                let namespace = self.namespace_of(&task.entry);
+                let _ = self.resolve_promise(promise, namespace);
+            }
+            Err(e) => {
+                let reason = self.new_error(ErrorKind::Error, &format!("{e}"));
+                self.reject_promise(promise, reason);
+            }
+        }
     }
 
     /// Reads the imports of a module and of everything below it, in running order.
@@ -137,7 +339,7 @@ impl Vm {
             .es_modules
             .get(name)
             .ok_or_else(|| Self::missing(name))?;
-        if entry.done {
+        if matches!(entry.state, State::Done) {
             return Ok(());
         }
         if entry.program.is_none() {
@@ -175,7 +377,7 @@ impl Vm {
 
     fn evaluate_module(&mut self, name: &str) -> Result<(), Error> {
         let program = match self.es_modules.get(name) {
-            Some(e) if e.done => return Ok(()),
+            Some(e) if matches!(e.state, State::Done) => return Ok(()),
             Some(e) => e.program.clone().ok_or_else(|| Self::missing(name))?,
             None => return Err(Self::missing(name)),
         };
@@ -198,21 +400,98 @@ impl Vm {
         };
         self.script_name = saved;
         self.module_stack.pop();
-        match result {
-            Ok(_) => {
-                if let Some(entry) = self.es_modules.get_mut(&name) {
-                    entry.done = true;
+        let awaits = self
+            .es_modules
+            .get(&name)
+            .and_then(|m| m.program.as_ref())
+            .is_some_and(|p| p.top_level_await);
+        let state = match result {
+            Ok(value) if awaits => match self.as_promise(value) {
+                Some(promise) => {
+                    let pump = self.pump_function();
+                    self.perform_then(promise, pump, pump, None);
+                    State::Awaiting(promise)
                 }
-                Ok(())
-            }
+                None => State::Done,
+            },
+            Ok(_) => State::Done,
             Err(e) => {
-                self.module_run.queue.clear();
-                Err(match e {
-                    RuntimeError::Thrown(v) => Error::Uncaught(self.describe_thrown(v)),
-                    other => self.host_error(other),
-                })
+                let text = match e {
+                    RuntimeError::Thrown(v) => self.describe_thrown(v),
+                    other => format!("{}", self.host_error(other)),
+                };
+                State::Failed(text)
+            }
+        };
+        let failed = match &state {
+            State::Failed(text) => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(module) = self.es_modules.get_mut(&name) {
+            module.state = state;
+        }
+        match failed {
+            Some(text) => Err(Error::Uncaught(text)),
+            None => Ok(()),
+        }
+    }
+
+    /// The function that asks for a look at the modules when a promise settles.
+    fn pump_function(&mut self) -> Value {
+        let global = Value::object(self.realm.global);
+        let key = self.heap.intern("$modulePump");
+        self.get_value(global, Key::Name(key))
+            .unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Starts the run for `import(name)` and returns its promise.
+    fn dynamic_import(&mut self, target: String) -> Value {
+        let promise = self.new_promise();
+        let at = self.pinned.len();
+        self.pinned.push(Value::object(promise));
+        let mut loading = None;
+        let mut failure = None;
+        if !self.es_modules.contains_key(&target) {
+            let global = Value::object(self.realm.global);
+            let key = self.heap.intern("$moduleLoader");
+            let loader = self
+                .get_value(global, Key::Name(key))
+                .unwrap_or(Value::UNDEFINED);
+            if matches!(self.callable(loader), Callable::No) {
+                failure = Some(format!("cannot find module {target}"));
+            } else {
+                let name = self.heap.alloc_string(&target);
+                let outcome = self
+                    .call_value(loader, Value::UNDEFINED, &[name])
+                    .and_then(|v| self.coerce_promise(v));
+                match outcome {
+                    Ok(p) => {
+                        let pump = self.pump_function();
+                        self.perform_then(p, pump, pump, None);
+                        loading = Some(p);
+                    }
+                    Err(e) => {
+                        let value = self.error_to_value(e);
+                        failure = Some(self.describe_thrown(value));
+                    }
+                }
             }
         }
+        self.pinned.truncate(at);
+        if let Some(text) = failure {
+            let reason = self.new_error(ErrorKind::Error, &text);
+            self.reject_promise(promise, reason);
+            return Value::object(promise);
+        }
+        self.module_run.tasks.push(Task {
+            entry: target,
+            order: Vec::new(),
+            planned: false,
+            loading,
+            result: Some(promise),
+        });
+        self.module_run.wanted = true;
+        Value::object(promise)
     }
 
     /// The exports object of the module that is running.
@@ -230,6 +509,21 @@ impl Vm {
 
 pub(super) fn install(vm: &mut Vm) {
     let global = vm.realm.global;
+    // Asks for a look at the modules, the host does it between jobs.
+    vm.define_native(global, "$modulePump", |vm, _, _| {
+        vm.module_run.wanted = true;
+        Ok(Value::UNDEFINED)
+    });
+    vm.define_native(global, "$moduleSelf", |vm, _, _| {
+        let name = vm.module_stack.last().cloned().unwrap_or_default();
+        Ok(vm.heap.alloc_string(&name))
+    });
+    vm.define_native(global, "$moduleDynamic", |vm, _, a| {
+        let spec = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        let importer = vm.display(a.get(1).copied().unwrap_or(Value::UNDEFINED));
+        let target = resolve_specifier(&importer, &spec);
+        Ok(vm.dynamic_import(target))
+    });
     vm.define_native(global, "$moduleImport", |vm, _, a| {
         let spec = match a.first() {
             Some(v) if v.as_string().is_some() => vm.display(*v),

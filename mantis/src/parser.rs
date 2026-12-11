@@ -71,6 +71,7 @@ fn parse_script(source: &str, top_level_await: bool) -> PResult<Program> {
         body,
         imports: Vec::new(),
         import_bindings: Vec::new(),
+        top_level_await: false,
     })
 }
 
@@ -78,12 +79,27 @@ fn parse_script(source: &str, top_level_await: bool) -> PResult<Program> {
 /// `$moduleImport`, `$moduleExport` and `$moduleExportAll` at the top of the
 /// program, the engine provides those functions while it loads the module.
 pub fn parse_module(source: &str) -> PResult<Program> {
+    match parse_module_with(source, false) {
+        Ok(program) => Ok(program),
+        Err(first) => {
+            // A module that awaits at its top level runs as the body of an async function.
+            if source.contains("await") {
+                if let Ok(program) = parse_module_with(source, true) {
+                    return Ok(program);
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
+fn parse_module_with(source: &str, top_level_await: bool) -> PResult<Program> {
     let mut parser = Parser {
         tokens: tokenize(source)?,
         pos: 0,
         no_in: false,
         depth: 0,
-        in_async: false,
+        in_async: top_level_await,
         pending_async: false,
         module: Some(ModuleParts::default()),
     };
@@ -94,6 +110,15 @@ pub fn parse_module(source: &str) -> PResult<Program> {
     let parts = parser.module.take().unwrap_or_default();
     let mut all = parts.imports;
     let specifiers = parts.specifiers;
+    if parts.uses_self {
+        all.insert(
+            0,
+            const_statement(vec![(
+                String::from("__moduleSelf"),
+                call_named("$moduleSelf", Vec::new()),
+            )]),
+        );
+    }
     if !parts.exports.is_empty() {
         all.push(Stmt::Expr(call_named(
             "$moduleExport",
@@ -101,11 +126,25 @@ pub fn parse_module(source: &str) -> PResult<Program> {
         )));
     }
     all.extend(body);
-    Ok(Program {
+    let program = Program {
         body: all,
         imports: specifiers,
         import_bindings: parts.bindings,
-    })
+        top_level_await,
+    };
+    if top_level_await {
+        let mut wrapped = wrap_in_async_function(Program {
+            body: program.body,
+            imports: Vec::new(),
+            import_bindings: Vec::new(),
+            top_level_await: false,
+        });
+        wrapped.imports = program.imports;
+        wrapped.import_bindings = program.import_bindings;
+        wrapped.top_level_await = true;
+        return Ok(wrapped);
+    }
+    Ok(program)
 }
 
 fn call_named(name: &str, args: Vec<Expr>) -> Expr {
@@ -206,6 +245,7 @@ fn wrap_in_async_function(program: Program) -> Program {
         body: alloc::vec![Stmt::Expr(call)],
         imports: Vec::new(),
         import_bindings: Vec::new(),
+        top_level_await: false,
     }
 }
 
@@ -236,6 +276,8 @@ struct ModuleParts {
     specifiers: Vec<String>,
     /// Imported names, see `Program::import_bindings`.
     bindings: Vec<(String, String, String)>,
+    /// A dynamic import needs to know the name of this module.
+    uses_self: bool,
 }
 
 const ASSIGN_OPS: &[&str] = &[
@@ -1625,6 +1667,30 @@ impl Parser {
             TokenKind::Identifier(name) => {
                 self.advance();
                 Ok(Expr::Ident(name))
+            }
+            TokenKind::Keyword("import") if self.is_punct_at(1, "(") => {
+                let pos = self.pos_here();
+                self.advance();
+                self.advance();
+                let specifier = self.assignment()?;
+                self.eat_punct(",");
+                if !self.eat_punct(")") {
+                    return self.error("import() takes one name");
+                }
+                // The name of the module that asks, so relative names work later on.
+                let importer = match self.module.as_mut() {
+                    Some(parts) => {
+                        parts.uses_self = true;
+                        Expr::Ident(String::from("__moduleSelf"))
+                    }
+                    None => Expr::String(String::new()),
+                };
+                Ok(Expr::Call {
+                    callee: Box::new(Expr::Ident(String::from("$moduleDynamic"))),
+                    args: alloc::vec![specifier, importer],
+                    optional: false,
+                    pos,
+                })
             }
             TokenKind::Keyword("this") => {
                 self.advance();

@@ -30,8 +30,9 @@ export class ModuleLoader {
     return parts.join("/");
   }
 
-  // Follows the imports of the entry file and returns the source for a process.
-  static pack(entry) {
+  // Reads the entry file and everything it imports, returns a Map of sources by
+  // module name. The read function gets a path and gives the bytes of the file.
+  static collect(entry, read) {
     const sources = new Map();
     const pending = [entry];
     while (pending.length > 0) {
@@ -42,16 +43,36 @@ export class ModuleLoader {
       if (sources.size >= MAX_MODULES) {
         throw new Error("the program has too many modules");
       }
-      const text = Utf8.decode(vfs.readFile(Path.join(Path.split(name))));
+      const text = Utf8.decode(read(Path.join(Path.split(name))));
       sources.set(name, text);
       for (const specifier of Kernel.module.imports(text)) {
         pending.push(ModuleLoader.resolve(name, specifier));
       }
     }
+    return sources;
+  }
+
+  // The same as collect, as a plain object, which is what import() wants.
+  static bundle(entry, read) {
+    const bundle = {};
+    for (const [name, text] of ModuleLoader.collect(entry, read)) {
+      bundle[name] = text;
+    }
+    return bundle;
+  }
+
+  // Follows the imports of the entry file and returns the source for a process.
+  static pack(entry) {
     let packed = MODULES_MARK + entry;
-    for (const [name, text] of sources) {
+    for (const [name, text] of ModuleLoader.collect(entry, (path) => vfs.readFile(path))) {
       packed += MODULE_MARK + name + "\n" + text;
     }
     return packed;
   }
 }
+
+// import() in the kernel reads the file system.
+Object.defineProperty(globalThis, "$moduleLoader", {
+  value: (name) => ModuleLoader.bundle(name, (path) => vfs.readFile(path)),
+  configurable: true,
+});

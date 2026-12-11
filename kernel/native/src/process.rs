@@ -1174,9 +1174,13 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
             Err(Error::Paused) => return Ok(Step::Paused),
             other => other.map_err(failed)?,
         }
-        vm.run_jobs().map_err(failed)?;
+        if jobs(vm)? {
+            return Ok(Step::Paused);
+        }
     }
-    vm.run_jobs().map_err(failed)?;
+    if jobs(vm)? {
+        return Ok(Step::Paused);
+    }
     let wake = match vm.run_timers() {
         Err(Error::Paused) => return Ok(Step::Paused),
         other => other.map_err(failed)?,
@@ -1185,6 +1189,17 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
         ask::say(&format!("unhandled rejection, {reason}\n"));
     }
     Ok(Step::Done(wake))
+}
+
+/// Runs the waiting jobs. True when the process used up its slice in the middle of one.
+fn jobs(vm: &mut Vm) -> Result<bool, Ended> {
+    match vm.run_jobs() {
+        Err(Error::Paused) => Ok(true),
+        other => {
+            other.map_err(failed)?;
+            Ok(false)
+        }
+    }
 }
 
 fn deliver(vm: &mut Vm, from: u32, text: &str) -> Result<(), Error> {

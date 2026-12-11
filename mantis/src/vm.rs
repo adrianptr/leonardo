@@ -1821,6 +1821,8 @@ impl Vm {
             roots.extend(self.pinned.iter().copied());
             roots.push(self.callee);
             roots.extend(self.es_modules.values().filter_map(|m| m.namespace));
+            roots.extend(self.module_run.roots());
+            roots.extend(self.es_modules.values().filter_map(|m| m.awaiting_root()));
             roots.extend(self.rejections.iter().map(|h| Value::object(*h)));
             for timer in &self.timers {
                 roots.extend(timer.roots());
@@ -3614,20 +3616,27 @@ impl Vm {
     /// Only a terminated script (see `set_fuel`) stops it early, leaving the
     /// remaining jobs queued.
     pub fn run_jobs(&mut self) -> Result<(), Error> {
-        while let Some(job) = self.jobs.pop_front() {
-            match self.run_job(job) {
-                Ok(()) => {}
-                Err(RuntimeError::Terminated) => return Err(Error::Terminated),
-                // Anything else was turned into a rejection or is not worth stopping for.
-                Err(_) => {}
+        loop {
+            while let Some(job) = self.jobs.pop_front() {
+                match self.run_job(job) {
+                    Ok(()) => {}
+                    Err(RuntimeError::Terminated) => return Err(Error::Terminated),
+                    // Anything else was turned into a rejection or is not worth stopping for.
+                    Err(_) => {}
+                }
             }
+            // Between jobs, with no script running, the modules can go on.
+            let idle = self.frames.is_empty() && self.paused.is_none();
+            if !(self.module_run.wanted && idle && self.module_run.current.is_none()) {
+                return Ok(());
+            }
+            self.pump_modules()?;
         }
-        Ok(())
     }
 
     /// True while promise jobs are waiting.
     pub fn has_jobs(&self) -> bool {
-        !self.jobs.is_empty()
+        !self.jobs.is_empty() || self.module_run.wanted
     }
 
     fn run_job(&mut self, job: Job) -> RResult<()> {

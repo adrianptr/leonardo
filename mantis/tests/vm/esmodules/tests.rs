@@ -191,3 +191,147 @@ fn a_paused_module_goes_on_with_the_others() {
     let out = vm.eval("globalThis.out").unwrap();
     assert_eq!(vm.display(out), "main 199990000");
 }
+
+/// Like `run`, but lets promises and timers finish before it reads `globalThis.out`.
+fn run_async(modules: &[(&str, &str)], setup: &str) -> String {
+    let mut vm = Vm::new();
+    for (name, source) in modules {
+        vm.add_module(name, source);
+    }
+    if let Err(e) = vm.eval(setup) {
+        return alloc::format!("setup error: {e}");
+    }
+    if let Err(e) = vm.run_module(modules[0].0) {
+        return alloc::format!("error: {e}");
+    }
+    for _ in 0..50 {
+        if let Err(e) = vm.run_jobs() {
+            return alloc::format!("error: {e}");
+        }
+        let _ = vm.run_timers();
+    }
+    match vm.eval("String(globalThis.out)") {
+        Ok(v) => vm.display(v),
+        Err(e) => alloc::format!("error: {e}"),
+    }
+}
+
+#[test]
+fn top_level_await_holds_back_the_importers() {
+    let out = run_async(
+        &[
+            (
+                "main.js",
+                "import { value } from './slow.js';\nglobalThis.log.push('main ' + value);\nglobalThis.out = log.join();",
+            ),
+            (
+                "slow.js",
+                "globalThis.log.push('slow start');\n\
+                 export const value = await new Promise((resolve) => Promise.resolve().then(() => resolve(7)));\n\
+                 globalThis.log.push('slow end');",
+            ),
+        ],
+        "globalThis.log = [];",
+    );
+    assert_eq!(out, "slow start,slow end,main 7");
+}
+
+#[test]
+fn top_level_await_in_the_entry_module_and_in_closures() {
+    let out = run_async(
+        &[
+            (
+                "main.js",
+                "import { twice } from './lib.js';\nconst x = await Promise.resolve(20);\n\
+             const f = () => twice(x);\nglobalThis.out = f();",
+            ),
+            ("lib.js", "export function twice(n) { return n * 2; }"),
+        ],
+        "",
+    );
+    assert_eq!(out, "40");
+}
+
+#[test]
+fn a_failing_top_level_await_is_reported_and_stops_the_importers() {
+    let out = run_async(
+        &[
+            ("main.js", "import './bad.js';\nglobalThis.out = 'reached';"),
+            ("bad.js", "await Promise.reject(new Error('no way'));"),
+        ],
+        "globalThis.out = 'not reached';",
+    );
+    // The host hears about the failure and the importer never runs.
+    assert_eq!(out, "error: Uncaught Error: no way");
+}
+
+#[test]
+fn import_gives_a_promise_for_modules_the_machine_has() {
+    let out = run_async(
+        &[
+            (
+                "main.js",
+                "const m = await import('./lib.js');\nglobalThis.out = m.name + ' ' + m.add(1, 2);",
+            ),
+            (
+                "lib.js",
+                "export const name = 'lib';\nexport function add(a, b) { return a + b; }",
+            ),
+        ],
+        "",
+    );
+    assert_eq!(out, "lib 3");
+}
+
+#[test]
+fn import_asks_the_loader_for_missing_modules() {
+    let out = run_async(
+        &[(
+            "main.js",
+            "const m = await import('/app/extra.js');\nconst n = await import('/app/extra.js');\n\
+             globalThis.out = m.hello('x') + ' ' + (m === n) + ' ' + globalThis.asked;",
+        )],
+        "globalThis.asked = 0;\n\
+         globalThis.$moduleLoader = (name) => { asked++; return Promise.resolve({ \
+           '/app/extra.js': \"import { greeting } from './words.js'; export const hello = (n) => greeting + ' ' + n;\", \
+           '/app/words.js': \"export const greeting = 'hi';\" }); };",
+    );
+    assert_eq!(out, "hi x true 1");
+}
+
+#[test]
+fn import_rejects_when_nothing_can_load_the_module() {
+    let out = run_async(
+        &[(
+            "main.js",
+            "try { await import('/nowhere.js'); globalThis.out = 'loaded'; }\n\
+             catch (e) { globalThis.out = 'rejected ' + e.message; }",
+        )],
+        "",
+    );
+    assert_eq!(out, "rejected cannot find module /nowhere.js");
+}
+
+#[test]
+fn import_works_in_plain_scripts_and_resolves_relative_names() {
+    let mut vm = Vm::new();
+    vm.add_module(
+        "/app/main.js",
+        "const m = await import('./sub/a.js');\nglobalThis.out = m.v;",
+    );
+    vm.add_module("/app/sub/a.js", "export const v = 'relative ok';");
+    vm.run_module("/app/main.js").unwrap();
+    for _ in 0..5 {
+        vm.run_jobs().unwrap();
+    }
+    let v = vm.eval("globalThis.out").unwrap();
+    assert_eq!(vm.display(v), "relative ok");
+    vm.add_module("/lib/b.js", "export const w = 5;");
+    vm.eval("import('/lib/b.js').then((m) => { globalThis.script = m.w; });")
+        .unwrap();
+    for _ in 0..5 {
+        vm.run_jobs().unwrap();
+    }
+    let v = vm.eval("globalThis.script").unwrap();
+    assert_eq!(vm.display(v), "5");
+}

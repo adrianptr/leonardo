@@ -26,7 +26,10 @@ Rules
 - Exports are read only properties of the namespace object, which has no prototype.
 - On a preemptible machine `run_module` can return `Error::Paused` in the middle of a module. `resume` finishes that module and runs the ones that wait, and returns the exports of the entry module when all are done.
 - `Vm::module_imports(source)` returns the names a module imports, so a host can fetch them before it runs the module.
-- Imports must be at the top level. `import()` and top level `await` are not supported yet.
+- Imports must be at the top level.
+- A module can use `await` at its top level. Its body then runs as an async function, the modules that import it wait until it is done, and a failure of its top level stops them. `run_module` returns when the first synchronous part ran, the host goes on with `run_jobs` and `run_timers` as for any promise. An error in a module that waits comes out of `run_jobs`.
+- `import(name)` gives a promise for the exports of a module, in modules and in plain scripts. Relative names are relative to the module that asks, in scripts only absolute names work. When the module was not added with `add_module` the engine calls the global function `$moduleLoader(name)`, which the host defines. It must give an object of sources by module name, with the module and everything it imports, as a promise or at once. The engine adds the ones it did not have and runs them. Without a loader the promise is rejected with "cannot find module".
+- The modules advance between jobs, never in the middle of a script, so `run_jobs` is what finishes an `import()`.
 - The engine defines three hidden functions for the modules, `$moduleImport`, `$moduleExport` and `$moduleExportAll`. Programs should not call them.
 
 ## Engine modules

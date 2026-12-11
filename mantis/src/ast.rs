@@ -21,6 +21,9 @@ pub struct Program {
     /// holds the exports of the module and the exported name. They are read
     /// from the exports each time, so a change in the other module is seen.
     pub import_bindings: Vec<(String, String, String)>,
+    /// A module that uses `await` at its top level. Its body is an async
+    /// function and running it gives back a promise.
+    pub top_level_await: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

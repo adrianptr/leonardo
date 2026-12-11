@@ -1775,7 +1775,9 @@ impl Compiler {
         if let Some(r) = &func.rest {
             param_patterns.push(r);
         }
-        let captured = captured_names(&func.body, &param_patterns);
+        let mut captured = captured_names(&func.body, &param_patterns);
+        // Imported names are read through hidden variables the analysis cannot see.
+        captured.extend(self.imports.values().map(|(module, _)| module.clone()));
         let name = func.name.clone().or_else(|| self.pending_name.take());
         self.fns
             .push(FnState::new(false, func.is_arrow, name, captured));
