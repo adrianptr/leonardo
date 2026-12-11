@@ -7,6 +7,9 @@
 //!
 //! - Nothing is executable except the code of the kernel image.
 //! - The code and the read only data of the image cannot be written.
+//! - Every page is also open to ring 3 for now. Processes run in ring 3 but
+//!   still share these tables, so the user bit is set everywhere. The next
+//!   step is a table per process that leaves the kernel out.
 //! - The first page is unmapped, so a null pointer faults.
 //! - Single pages can be unmapped, which is how guard pages under the stacks
 //!   of the process threads work.
@@ -20,6 +23,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
@@ -65,7 +69,7 @@ unsafe fn descend(slot: *mut u64) -> Option<usize> {
         let value = slot.read();
         if value & PRESENT == 0 {
             let table = new_table()?;
-            slot.write(table as u64 | PRESENT | WRITE);
+            slot.write(table as u64 | PRESENT | WRITE | USER);
             Some(table)
         } else if value & HUGE != 0 {
             None
@@ -104,7 +108,7 @@ unsafe fn map_range(start: usize, bytes: usize) -> bool {
                 return false;
             };
             if slot.read() & PRESENT == 0 {
-                slot.write(address as u64 | PRESENT | WRITE | HUGE | NO_EXECUTE);
+                slot.write(address as u64 | PRESENT | WRITE | USER | HUGE | NO_EXECUTE);
             }
         }
         address += HUGE_SIZE;
@@ -129,11 +133,11 @@ unsafe fn page_entry(address: usize) -> Option<*mut u64> {
         if value & HUGE != 0 {
             let table = new_table()?;
             let base = value & ADDRESS & !((HUGE_SIZE as u64) - 1);
-            let flags = value & (WRITE | NO_EXECUTE) | PRESENT;
+            let flags = value & (WRITE | NO_EXECUTE | USER) | PRESENT;
             for i in 0..ENTRIES {
                 entry(table, i).write((base + (i * PAGE_SIZE) as u64) | flags);
             }
-            slot.write(table as u64 | PRESENT | WRITE);
+            slot.write(table as u64 | PRESENT | WRITE | USER);
         }
         let table = (slot.read() & ADDRESS) as usize;
         Some(entry(table, (address >> 12) & 511))
@@ -147,7 +151,7 @@ fn flush(address: usize) {
 
 /// How a page of the image may be used.
 fn image_flags(write: bool, execute: bool) -> u64 {
-    PRESENT | if write { WRITE } else { 0 } | if execute { 0 } else { NO_EXECUTE }
+    PRESENT | USER | if write { WRITE } else { 0 } | if execute { 0 } else { NO_EXECUTE }
 }
 
 /// Reads the sections of the loaded image and sets the rules of its pages.
@@ -328,7 +332,7 @@ pub fn remap_page(address: usize) {
     // SAFETY: as in `unmap_page`.
     unsafe {
         if let Some(slot) = page_entry(address) {
-            slot.write(address as u64 | PRESENT | WRITE | NO_EXECUTE);
+            slot.write(address as u64 | PRESENT | WRITE | USER | NO_EXECUTE);
         }
     }
     flush(address);

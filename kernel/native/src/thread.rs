@@ -24,6 +24,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, 
 pub const STACK_BYTES: usize = 512 * 1024;
 const STACK_PAGES: usize = STACK_BYTES / crate::memory::PAGE_SIZE;
 const PAGE: usize = crate::memory::PAGE_SIZE;
+/// Pages of the kernel stack that serves a thread while it is in the kernel,
+/// 64 KiB.
+const KERNEL_STACK_PAGES: usize = 16;
 /// What the stack is filled with, to see how deep a thread went.
 const PAINT: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 /// The vector of the software interrupt that switches threads.
@@ -60,8 +63,10 @@ pub struct Thread {
     saved: AtomicPtr<Context>,
     /// While above zero the thread is not switched away from.
     preempt: AtomicU32,
-    /// The lowest address of the stack. Below it lies the guard page.
+    /// The lowest address of the user stack. Below it lies a guard page.
     stack: usize,
+    /// The top of the kernel stack. Under the user stack lies a second guard.
+    kernel_top: usize,
 }
 
 // SAFETY: the kernel runs on one core, and the fields are atomics.
@@ -71,6 +76,7 @@ static KERNEL: Thread = Thread {
     saved: AtomicPtr::new(core::ptr::null_mut()),
     preempt: AtomicU32::new(0),
     stack: 0,
+    kernel_top: 0,
 };
 
 /// The thread that runs, null for the kernel thread.
@@ -91,8 +97,10 @@ pub enum Exit {
     Parked,
     /// Its slice was over and it still has work.
     Preempted,
-    /// It touched the guard page under its stack and cannot go on.
+    /// It touched the guard page under a stack and cannot go on.
     Overflowed,
+    /// It caused an exception in ring 3 that the kernel does not repair.
+    Faulted,
 }
 
 fn current() -> &'static Thread {
@@ -138,11 +146,16 @@ impl Thread {
     /// Makes a thread that starts in `entry` with `arg` as its argument. The
     /// function must never return, it parks when it has nothing to do.
     pub fn new(entry: extern "sysv64" fn(usize) -> !, arg: usize) -> Option<Box<Thread>> {
-        // One more page at the bottom is the guard, unmapped so that running
-        // off the end of the stack faults instead of damaging other memory.
-        let guard = crate::memory::alloc_pages(STACK_PAGES + 1)?;
+        // From the lowest address, a guard page, the user stack, a second
+        // guard page and the kernel stack. The guards are unmapped so that
+        // running off the end of a stack faults instead of damaging memory.
+        let pages = 1 + STACK_PAGES + 1 + KERNEL_STACK_PAGES;
+        let guard = crate::memory::alloc_pages(pages)?;
         let base = guard + PAGE;
+        let kernel_guard = base + STACK_BYTES;
+        let kernel_top = kernel_guard + PAGE + KERNEL_STACK_PAGES * PAGE;
         crate::paging::unmap_page(guard);
+        crate::paging::unmap_page(kernel_guard);
         // SAFETY: the pages are ours and the size is the stack size.
         unsafe {
             let words = base as *mut u64;
@@ -150,11 +163,10 @@ impl Thread {
                 words.add(i).write_volatile(PAINT);
             }
         }
-        let top = base + STACK_BYTES;
         // The thread starts as if it had been called, so the stack pointer is
         // 8 bytes below a multiple of 16.
-        let sp = top - 16 + 8;
-        let context = (top - 16 - core::mem::size_of::<Context>()) & !15;
+        let sp = base + STACK_BYTES - 16 + 8;
+        let context = (kernel_top - 16 - core::mem::size_of::<Context>()) & !15;
         let initial = Context {
             r15: 0,
             r14: 0,
@@ -172,17 +184,18 @@ impl Thread {
             rcx: 0,
             rax: 0,
             rip: entry as usize as u64,
-            cs: u64::from(cpu::KERNEL_CODE),
+            cs: u64::from(cpu::USER_CODE),
             rflags: 0x202,
             rsp: sp as u64,
-            ss: u64::from(cpu::KERNEL_DATA),
+            ss: u64::from(cpu::USER_DATA),
         };
-        // SAFETY: the context lies inside the stack that was just taken.
+        // SAFETY: the context lies inside the kernel stack that was just taken.
         unsafe { (context as *mut Context).write(initial) };
         Some(Box::new(Thread {
             saved: AtomicPtr::new(context as *mut Context),
             preempt: AtomicU32::new(0),
             stack: base,
+            kernel_top,
         }))
     }
 
@@ -204,7 +217,8 @@ impl Drop for Thread {
     fn drop(&mut self) {
         if self.stack != 0 {
             crate::paging::remap_page(self.stack - PAGE);
-            crate::memory::free_pages(self.stack - PAGE, STACK_PAGES + 1);
+            crate::paging::remap_page(self.stack + STACK_BYTES);
+            crate::memory::free_pages(self.stack - PAGE, 1 + STACK_PAGES + 1 + KERNEL_STACK_PAGES);
         }
     }
 }
@@ -220,6 +234,7 @@ pub fn run(thread: &Thread, ms: u64) -> Exit {
     match REASON.load(Ordering::Relaxed) {
         r if r == Exit::Parked as u8 => Exit::Parked,
         r if r == Exit::Overflowed as u8 => Exit::Overflowed,
+        r if r == Exit::Faulted as u8 => Exit::Faulted,
         _ => Exit::Preempted,
     }
 }
@@ -283,14 +298,71 @@ global_asm!(
 
     SWITCH_ENTRY leonardo_timer_entry, leonardo_timer_tick
     SWITCH_ENTRY leonardo_switch_entry, leonardo_switch_tick
-    SWITCH_ENTRY leonardo_fault_entry, leonardo_fault_tick
+    SWITCH_ENTRY leonardo_syscall_entry, leonardo_syscall_tick
+
+    // The entries of exceptions. They give the Rust handler the vector, and
+    // those that the processor pushes no error code for get a zero, so the
+    // context looks the same for all. The stack is aligned before the call.
+    .macro FAULT_ENTRY name, vector, has_code
+    .global \name
+    \name:
+        .if \has_code == 0
+        push 0
+        .endif
+        push rax
+        push rcx
+        push rdx
+        push rbx
+        push rbp
+        push rsi
+        push rdi
+        push r8
+        push r9
+        push r10
+        push r11
+        push r12
+        push r13
+        push r14
+        push r15
+        mov rdi, rsp
+        mov esi, \vector
+        and rsp, -16
+        cld
+        call leonardo_fault_tick
+        mov rsp, rax
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rdi
+        pop rsi
+        pop rbp
+        pop rbx
+        pop rdx
+        pop rcx
+        pop rax
+        iretq
+    .endm
+
+    FAULT_ENTRY leonardo_fault_divide, 0, 0
+    FAULT_ENTRY leonardo_fault_opcode, 6, 0
+    FAULT_ENTRY leonardo_fault_protection, 13, 1
+    FAULT_ENTRY leonardo_fault_page, 14, 1
     "#
 );
 
 extern "C" {
     pub fn leonardo_timer_entry();
     pub fn leonardo_switch_entry();
-    pub fn leonardo_fault_entry();
+    pub fn leonardo_syscall_entry();
+    pub fn leonardo_fault_divide();
+    pub fn leonardo_fault_opcode();
+    pub fn leonardo_fault_protection();
+    pub fn leonardo_fault_page();
 }
 
 fn save(thread: &Thread, context: *mut Context) {
@@ -335,13 +407,16 @@ extern "sysv64" fn leonardo_switch_tick(context: *mut Context) -> *mut Context {
         }
         CURRENT.store(next, Ordering::Relaxed);
         // SAFETY: `run` got the pointer from a live thread.
-        unsafe { (*next).saved.load(Ordering::Relaxed) }
+        unsafe {
+            cpu::set_kernel_stack((*next).kernel_top as u64);
+            (*next).saved.load(Ordering::Relaxed)
+        }
     } else {
         to_kernel()
     }
 }
 
-/// What a page fault leaves on the stack, after the registers that the entry
+/// What an exception leaves on the stack, after the registers that the entry
 /// code pushed.
 #[repr(C)]
 struct FaultContext {
@@ -353,23 +428,57 @@ struct FaultContext {
     rsp: u64,
 }
 
-/// The page fault. A thread that ran off its stack onto the guard page is
-/// stopped and the kernel thread continues. Any other fault is a bug in the
-/// kernel, which is reported before the machine halts.
+/// Every exception that a process can cause. One that came from ring 3 stops
+/// the process, and so does a page fault on a guard page, a stack that ran
+/// out. Anything else is a bug in the kernel, which is reported before the
+/// machine halts.
 #[no_mangle]
-extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext) -> *mut Context {
+extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext, vector: u64) -> *mut Context {
     let address: u64;
     // SAFETY: reading cr2 has no side effects.
     unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
     // SAFETY: the entry code just pushed the context.
     let fault = unsafe { &*context };
     let thread = current();
-    let guard = thread.stack.wrapping_sub(PAGE) as u64;
-    if !is_kernel() && address >= guard && address < guard + PAGE as u64 {
-        REASON.store(Exit::Overflowed as u8, Ordering::Relaxed);
-        // The thread is not resumed, it is dropped by its owner.
+    if !is_kernel() && vector == 14 {
+        let user = thread.stack.wrapping_sub(PAGE) as u64;
+        let kernel = (thread.stack + STACK_BYTES) as u64;
+        let on = |start: u64| address >= start && address < start + PAGE as u64;
+        if on(user) || on(kernel) {
+            REASON.store(Exit::Overflowed as u8, Ordering::Relaxed);
+            // The thread is not resumed, it is dropped by its owner.
+            return to_kernel();
+        }
+    }
+    if !is_kernel() && fault.cs & 3 == 3 {
+        cpu::report_fault(
+            vector as usize,
+            fault.rip,
+            fault.cs,
+            fault.rflags,
+            fault.rsp,
+            fault.code,
+        );
+        REASON.store(Exit::Faulted as u8, Ordering::Relaxed);
         return to_kernel();
     }
-    cpu::report_fault(14, fault.rip, fault.cs, fault.rflags, fault.rsp, fault.code);
+    cpu::report_fault(
+        vector as usize,
+        fault.rip,
+        fault.cs,
+        fault.rflags,
+        fault.rsp,
+        fault.code,
+    );
     cpu::halt_forever()
+}
+
+/// The system call. The number is in rax and the arguments in rdi, rsi and
+/// rdx, as the System V convention puts them, and the result goes back in rax.
+#[no_mangle]
+extern "sysv64" fn leonardo_syscall_tick(context: *mut Context) -> *mut Context {
+    // SAFETY: the entry code just pushed the context.
+    let c = unsafe { &mut *context };
+    c.rax = crate::syscall::dispatch(c.rax, c.rdi, c.rsi, c.rdx);
+    context
 }

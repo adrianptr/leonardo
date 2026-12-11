@@ -160,8 +160,14 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
 /// long native call must not stop the others, so the beats of the heartbeat
 /// process have to appear before the long call is done.
 fn check_scheduler(log: &str) -> Result<(), String> {
-    if log.contains("EXCEPTION") {
-        return Err("the kernel reported an exception".into());
+    // Exceptions that processes cause on purpose come from ring 3 (cs 0x33),
+    // any other one is a fault of the kernel.
+    let lines: Vec<&str> = log.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("EXCEPTION") && !lines.get(i + 1).is_some_and(|l| l.contains("cs 0x33"))
+        {
+            return Err("the kernel reported an exception of its own".into());
+        }
     }
     if !log.contains("Scheduler OK") {
         return Err("the scheduler demo did not finish".into());
@@ -171,6 +177,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("overflow crashed, the stack of the process overflowed") {
         return Err("a stack overflow in a process was not contained".into());
+    }
+    if !log.contains("intruder crashed, the process caused an exception") {
+        return Err("a privileged instruction in a process was not contained".into());
     }
     let done = log
         .find("native call done")

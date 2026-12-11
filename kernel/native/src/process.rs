@@ -191,6 +191,92 @@ fn print_prefixed(text: &str) {
     }
 }
 
+// What process code asks of the kernel. On the machine itself a process runs
+// in ring 3 and every one of these is a system call. Where there are no
+// threads (the host tests) they call the kernel directly.
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+mod ask {
+    use crate::syscall::{self, call};
+    use alloc::boxed::Box;
+    use alloc::string::String;
+
+    pub fn say(text: &str) {
+        call(syscall::PRINT, text.as_ptr() as u64, text.len() as u64, 0);
+    }
+
+    pub fn clock() -> f64 {
+        f64::from_bits(call(syscall::CLOCK, 0, 0, 0))
+    }
+
+    pub fn post(to: u32, text: &str) -> Result<(), &'static str> {
+        match call(
+            syscall::SEND,
+            u64::from(to),
+            text.as_ptr() as u64,
+            text.len() as u64,
+        ) {
+            0 => Ok(()),
+            1 => Err("no such process"),
+            2 => Err("the process has ended"),
+            _ => Err("the mailbox is full"),
+        }
+    }
+
+    pub fn request_exit(pid: u32) {
+        call(syscall::EXIT, u64::from(pid), 0, 0);
+    }
+
+    pub fn take_exit(pid: u32) -> bool {
+        call(syscall::EXIT, u64::from(pid), 1, 0) != 0
+    }
+
+    pub fn mail_count(pid: u32) -> usize {
+        call(syscall::MAIL_COUNT, u64::from(pid), 0, 0) as usize
+    }
+
+    pub fn mail_take(pid: u32) -> Option<(u32, String)> {
+        let pointer = call(syscall::MAIL_TAKE, u64::from(pid), 0, 0) as *mut (u32, String);
+        // SAFETY: the kernel boxed the pair and gave up its ownership.
+        (!pointer.is_null()).then(|| *unsafe { Box::from_raw(pointer) })
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+mod ask {
+    use super::*;
+
+    pub fn say(text: &str) {
+        print_prefixed(text);
+    }
+
+    pub fn clock() -> f64 {
+        table().environment.map_or(0.0, |e| (e.clock)())
+    }
+
+    pub fn post(to: u32, text: &str) -> Result<(), &'static str> {
+        send(current(), to, text.to_string())
+    }
+
+    pub fn request_exit(pid: u32) {
+        if let Some(s) = slot(pid) {
+            s.exit_requested = true;
+        }
+    }
+
+    pub fn take_exit(pid: u32) -> bool {
+        slot(pid).is_some_and(|s| core::mem::take(&mut s.exit_requested))
+    }
+
+    pub fn mail_count(pid: u32) -> usize {
+        slot(pid).map_or(0, |s| s.mail.len())
+    }
+
+    pub fn mail_take(pid: u32) -> Option<(u32, String)> {
+        next_mail(pid)
+    }
+}
+
 /// Starts a process from source text. The script runs at once for up to
 /// `start_ms` milliseconds, and goes on at the next turn when it is not
 /// finished. `cpu_limit_ms` ends the process when it has used that much
@@ -204,8 +290,8 @@ pub fn spawn(
 ) -> Result<u32, String> {
     let environment = table().environment.ok_or("processes are not set up")?;
     let mut vm = Box::new(Vm::new());
-    vm.set_output(print_prefixed);
-    vm.set_clock(environment.clock);
+    vm.set_output(ask::say);
+    vm.set_clock(ask::clock);
     vm.set_monotonic(environment.monotonic);
     vm.seed_random((environment.entropy)());
     vm.set_memory_limit(Some(memory));
@@ -247,15 +333,20 @@ fn install_process_object(vm: &mut Vm, pid: u32, name: &str) {
         let Ok(Some(text)) = vm.host_json_stringify(value) else {
             return Err(RuntimeError::Type("the message cannot be sent"));
         };
-        send(current(), to as u32, text).map_err(RuntimeError::Range)?;
+        ask::post(to as u32, &text).map_err(RuntimeError::Range)?;
         Ok(Value::UNDEFINED)
     });
     vm.host_function(process, "exit", |_, _, _| {
-        let _guard = Guard::new();
-        if let Some(s) = slot(current()) {
-            s.exit_requested = true;
-        }
+        ask::request_exit(current());
         Err(RuntimeError::Terminated)
+    });
+    vm.host_function(process, "breakIn", |_, _, _| {
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        // SAFETY: none, this is meant to fault. Ring 3 may not disable interrupts.
+        unsafe {
+            core::arch::asm!("cli");
+        }
+        Ok(Value::UNDEFINED)
     });
     vm.host_function(process, "overflowStack", |_, _, _| {
         #[cfg(all(target_arch = "x86_64", not(test)))]
@@ -389,31 +480,91 @@ fn make_thread(pid: u32) -> Result<Option<Box<Thread>>, String> {
         .ok_or_else(|| "there is no memory for another thread".to_string())
 }
 
-/// The body of every process thread. Runs a turn, tells the kernel thread what
-/// it found out, parks, and does it again when the kernel thread calls for it.
+/// The body of every process thread, which runs in ring 3. Runs a turn, tells
+/// the kernel what it found out, parks, and does it again when the kernel
+/// thread calls for it.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 extern "sysv64" fn process_thread(pid: usize) -> ! {
+    use crate::syscall::{self, call};
     let pid = pid as u32;
     loop {
-        let (process, source) = {
-            let _guard = Guard::new();
-            let s = slot(pid).expect("the slot of a running process");
-            let process: *mut Process = match s.process.as_mut() {
-                Some(p) => &mut **p,
-                None => core::ptr::null_mut(),
-            };
-            (process, s.source.take())
-        };
+        let process = call(syscall::BEGIN, u64::from(pid), 0, 0) as *mut Process;
+        let source = call(syscall::SOURCE, u64::from(pid), 0, 0) as *mut Option<String>;
+        // SAFETY: the kernel boxed the option and gave up its ownership.
+        let source = *unsafe { Box::from_raw(source) };
         // SAFETY: the process stays in its slot while its thread exists, and
         // only this thread uses it.
         let executed = execute(unsafe { &mut *process }, pid, source.as_deref());
-        {
+        let executed = Box::into_raw(Box::new(executed));
+        call(syscall::REPORT, u64::from(pid), executed as u64, 0);
+        crate::thread::park();
+    }
+}
+
+/// The kernel side of the system calls that processes make.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
+    use crate::syscall as n;
+    let pid = a as u32;
+    match number {
+        n::PRINT => {
+            // SAFETY: the caller passes a text of its own, in memory it shares with us.
+            let bytes = unsafe { core::slice::from_raw_parts(a as *const u8, b as usize) };
+            print_prefixed(&String::from_utf8_lossy(bytes));
+            0
+        }
+        n::SEND => {
+            // SAFETY: as above.
+            let bytes = unsafe { core::slice::from_raw_parts(b as *const u8, c as usize) };
+            match send(current(), pid, String::from_utf8_lossy(bytes).into_owned()) {
+                Ok(()) => 0,
+                Err("no such process") => 1,
+                Err("the process has ended") => 2,
+                Err(_) => 3,
+            }
+        }
+        n::MAIL_COUNT => {
+            let _guard = Guard::new();
+            slot(pid).map_or(0, |s| s.mail.len() as u64)
+        }
+        n::MAIL_TAKE => match next_mail(pid) {
+            Some(mail) => Box::into_raw(Box::new(mail)) as u64,
+            None => 0,
+        },
+        n::EXIT => {
+            let _guard = Guard::new();
+            match slot(pid) {
+                Some(s) if b == 1 => u64::from(core::mem::take(&mut s.exit_requested)),
+                Some(s) => {
+                    s.exit_requested = true;
+                    0
+                }
+                None => 0,
+            }
+        }
+        n::REPORT => {
+            // SAFETY: the process boxed the result and gave up its ownership.
+            let executed = *unsafe { Box::from_raw(b as *mut Executed) };
             let _guard = Guard::new();
             if let Some(s) = slot(pid) {
                 s.result = Some(executed);
             }
+            0
         }
-        crate::thread::park();
+        n::BEGIN => {
+            let _guard = Guard::new();
+            match slot(pid).and_then(|s| s.process.as_mut()) {
+                Some(p) => &mut **p as *mut Process as u64,
+                None => 0,
+            }
+        }
+        n::SOURCE => {
+            let _guard = Guard::new();
+            let source = slot(pid).and_then(|s| s.source.take());
+            Box::into_raw(Box::new(source)) as u64
+        }
+        n::CLOCK => table().environment.map_or(0.0, |e| (e.clock)()).to_bits(),
+        _ => u64::MAX,
     }
 }
 
@@ -441,6 +592,13 @@ fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
     let used_us = (crate::cpu::ticks() - start) * 1000;
     table().current = previous;
     let executed = match slot(pid).and_then(|s| s.result.take()) {
+        _ if exit == crate::thread::Exit::Faulted => Executed {
+            state: State::Crashed,
+            error: Some("the process caused an exception".to_string()),
+            wake_in: None,
+            heap_bytes: 0,
+            paused: false,
+        },
         _ if exit == crate::thread::Exit::Overflowed => Executed {
             state: State::Crashed,
             error: Some("the stack of the process overflowed".to_string()),
@@ -513,15 +671,9 @@ fn crashed(reason: &str) -> Report {
 /// Runs what is due in a process and finds out what it needs next.
 fn execute(process: &mut Process, pid: u32, source: Option<&str>) -> Executed {
     let outcome = work(process, pid, source);
-    let exit = {
-        let _guard = Guard::new();
-        slot(pid).is_some_and(|s| core::mem::take(&mut s.exit_requested))
-    };
+    let exit = ask::take_exit(pid);
     let heap_bytes = process.vm.memory_stats().total.bytes;
-    let mail_waiting = {
-        let _guard = Guard::new();
-        slot(pid).is_some_and(|s| !s.mail.is_empty())
-    };
+    let mail_waiting = ask::mail_count(pid) > 0;
     let has_handler = has_message_handler(&mut process.vm);
     let has_jobs = process.vm.has_jobs();
     let paused = matches!(outcome, Ok(Step::Paused));
@@ -607,12 +759,9 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
         None => {}
     }
     // Messages that arrive during the turn wait for the next one.
-    let count = {
-        let _guard = Guard::new();
-        slot(pid).map_or(0, |s| s.mail.len())
-    };
+    let count = ask::mail_count(pid);
     for _ in 0..count {
-        let Some((from, text)) = next_mail(pid) else {
+        let Some((from, text)) = ask::mail_take(pid) else {
             break;
         };
         match deliver(vm, from, &text) {
@@ -627,7 +776,7 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
         other => other.map_err(failed)?,
     };
     for reason in vm.take_unhandled_rejections() {
-        print_prefixed(&format!("unhandled rejection, {reason}\n"));
+        ask::say(&format!("unhandled rejection, {reason}\n"));
     }
     Ok(Step::Done(wake))
 }
@@ -643,7 +792,7 @@ fn deliver(vm: &mut Vm, from: u32, text: &str) -> Result<(), Error> {
     match vm.call_resumable(handler, process, &[Value::number(f64::from(from)), data]) {
         Ok(_) => Ok(()),
         Err(Error::Uncaught(text)) => {
-            print_prefixed(&format!("Uncaught {text}\n"));
+            ask::say(&format!("Uncaught {text}\n"));
             Ok(())
         }
         Err(e) => Err(e),

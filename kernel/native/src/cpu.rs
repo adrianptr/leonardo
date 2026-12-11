@@ -142,9 +142,13 @@ static mut TSS: Tss = Tss {
     io_map_base: core::mem::size_of::<Tss>() as u16,
 };
 // Null, kernel code, kernel data and the two slots of the task state segment.
-static mut GDT: [u64; 5] = [0; 5];
+// followed by the user data and user code segments.
+static mut GDT: [u64; 7] = [0; 7];
 
 pub(crate) const KERNEL_CODE: u16 = 0x08;
+/// Selectors of ring 3, with the requested privilege level 3 in the low bits.
+pub(crate) const USER_DATA: u16 = 0x28 | 3;
+pub(crate) const USER_CODE: u16 = 0x30 | 3;
 pub(crate) const KERNEL_DATA: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 
@@ -168,8 +172,10 @@ fn load_segments() {
             | (((tss_limit >> 16) & 0xF) << 48)
             | (((tss_base >> 24) & 0xFF) << 56);
         gdt[4] = tss_base >> 32;
+        gdt[5] = 0x00CF_F200_0000_FFFF;
+        gdt[6] = 0x00AF_FA00_0000_FFFF;
         let pointer = TablePointer {
-            limit: (core::mem::size_of::<[u64; 5]>() - 1) as u16,
+            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
             base: gdt.as_ptr() as u64,
         };
         asm!(
@@ -223,11 +229,15 @@ const EMPTY_GATE: Gate = Gate {
 static mut IDT: [Gate; 256] = [EMPTY_GATE; 256];
 
 fn set_gate(vector: usize, handler: usize, ist: u8) {
+    set_gate_with(vector, handler, ist, 0x8E);
+}
+
+fn set_gate_with(vector: usize, handler: usize, ist: u8, attributes: u8) {
     let gate = Gate {
         offset_low: handler as u16,
         selector: KERNEL_CODE,
         ist,
-        attributes: 0x8E,
+        attributes,
         offset_mid: (handler >> 16) as u16,
         offset_high: (handler >> 32) as u32,
         reserved: 0,
@@ -294,6 +304,17 @@ fn report_exception(vector: usize, frame: &InterruptFrame, code: Option<u64>) {
     print_exception(vector, rip, cs, rflags, rsp, code);
 }
 
+/// Sets the stack that the processor switches to when an interrupt or a system
+/// call comes from ring 3.
+pub(crate) fn set_kernel_stack(top: u64) {
+    // SAFETY: the task state segment is static and only written here, with
+    // the processor reading it only when it takes an interrupt from ring 3.
+    unsafe {
+        let tss = core::ptr::addr_of_mut!(TSS);
+        core::ptr::addr_of_mut!((*tss).rsp[0]).write_unaligned(top);
+    }
+}
+
 /// Reports a page fault that the entry code in the thread module found fatal.
 pub(crate) fn report_fault(vector: usize, rip: u64, cs: u64, rflags: u64, rsp: u64, code: u64) {
     print_exception(vector, rip, cs, rflags, rsp, Some(code));
@@ -333,17 +354,14 @@ macro_rules! exception_with_code {
     };
 }
 
-exception!(divide_error, 0);
 exception!(debug, 1);
 exception!(non_maskable, 2);
 exception!(overflow, 4);
 exception!(bound_range, 5);
-exception!(invalid_opcode, 6);
 exception!(device_not_available, 7);
 exception_with_code!(invalid_tss, 10);
 exception_with_code!(segment_not_present, 11);
 exception_with_code!(stack_fault, 12);
-exception_with_code!(general_protection, 13);
 exception!(x87_floating_point, 16);
 exception_with_code!(alignment_check, 17);
 exception!(simd_floating_point, 19);
@@ -486,22 +504,34 @@ fn init_idt() {
     for vector in 0..256 {
         set_gate(vector, unexpected as *const () as usize, 0);
     }
-    set_gate(0, divide_error as *const () as usize, 0);
+    set_gate(
+        0,
+        crate::thread::leonardo_fault_divide as *const () as usize,
+        0,
+    );
     set_gate(1, debug as *const () as usize, 0);
     set_gate(2, non_maskable as *const () as usize, 0);
     set_gate(3, breakpoint as *const () as usize, 0);
     set_gate(4, overflow as *const () as usize, 0);
     set_gate(5, bound_range as *const () as usize, 0);
-    set_gate(6, invalid_opcode as *const () as usize, 0);
+    set_gate(
+        6,
+        crate::thread::leonardo_fault_opcode as *const () as usize,
+        0,
+    );
     set_gate(7, device_not_available as *const () as usize, 0);
     set_gate(8, double_fault as *const () as usize, 1);
     set_gate(10, invalid_tss as *const () as usize, 0);
     set_gate(11, segment_not_present as *const () as usize, 0);
     set_gate(12, stack_fault as *const () as usize, 0);
-    set_gate(13, general_protection as *const () as usize, 0);
+    set_gate(
+        13,
+        crate::thread::leonardo_fault_protection as *const () as usize,
+        0,
+    );
     set_gate(
         14,
-        crate::thread::leonardo_fault_entry as *const () as usize,
+        crate::thread::leonardo_fault_page as *const () as usize,
         2,
     );
     set_gate(16, x87_floating_point as *const () as usize, 0);
@@ -514,10 +544,18 @@ fn init_idt() {
         crate::thread::leonardo_timer_entry as *const () as usize,
         0,
     );
-    set_gate(
+    // Gates that ring 3 may raise on purpose, the switch and the system call.
+    set_gate_with(
         crate::thread::SWITCH_VECTOR,
         crate::thread::leonardo_switch_entry as *const () as usize,
         0,
+        0xEE,
+    );
+    set_gate_with(
+        crate::syscall::VECTOR,
+        crate::thread::leonardo_syscall_entry as *const () as usize,
+        0,
+        0xEF,
     );
     set_gate(
         (IRQ_BASE + 1) as usize,

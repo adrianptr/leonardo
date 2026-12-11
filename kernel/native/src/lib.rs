@@ -24,6 +24,8 @@ pub mod process;
 #[cfg(target_arch = "x86_64")]
 pub mod runtime;
 #[cfg(target_arch = "x86_64")]
+pub mod syscall;
+#[cfg(target_arch = "x86_64")]
 pub mod thread;
 
 #[cfg(not(test))]

@@ -72,7 +72,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in kernel/scheduler.js
 - [x] Preemption by the timer: every process has a kernel thread with its own stack (kernel/native/src/thread.rs), the timer interrupt switches threads at any instruction, also inside native functions, the scheduler in JavaScript chooses who runs and for how many milliseconds. The pausable Mantis machine (Vm::set_preemptible, resume) stays for hosts without threads and for the host tests
 - [ ] Preemption details left: saving SSE and floating point state at a switch once the target has SSE2, per process memory so that killing a process in the middle of a native call leaks nothing
-- [ ] Per process address spaces and syscalls
+- [x] Ring 3 and system calls, first step: process threads run in ring 3 with a kernel stack each (TSS rsp0 switched with the thread), all kernel services for processes go through int 0x80 (kernel/native/src/syscall.rs), exceptions in ring 3 end only that process
+- [ ] Per process address spaces, second step: own page tables per process, kernel memory supervisor only, a heap per process, system calls that copy data and check pointers
 - [ ] Multicore (SMP): local APIC and IOAPIC, start of the other cores from the ACPI tables, per core data and timer, locks that mask interrupts in place of the single core preemption guard, a thread run queue per core, processes assigned to cores by the JavaScript scheduler, TLB handling with the page tables, Atomics and SharedArrayBuffer in Mantis, the ARM equivalent with the GIC and PSCI. Planned after memory management part 2 and the system calls, so the locking rules are designed once
 - [ ] Process isolation and system calls
 

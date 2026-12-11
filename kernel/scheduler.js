@@ -103,6 +103,9 @@ const deep = Scheduler.spawn("deep", `
 // Runs off the end of its stack, the guard page stops it and nothing else.
 const overflow = Scheduler.spawn("overflow", "process.onmessage = () => process.overflowStack();");
 Kernel.process.send(overflow, "go");
+// Tries an instruction that only the kernel may run, ring 3 stops it.
+const intruder = Scheduler.spawn("intruder", "process.onmessage = () => process.breakIn();");
+Kernel.process.send(intruder, "go");
 Scheduler.spawn("native", `
   try { /(a+)+$/.test("a".repeat(17) + "b"); } catch (e) { console.log("native call gave up"); }
   console.log("native call done");

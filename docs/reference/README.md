@@ -6,6 +6,7 @@ Reference for the objects and functions that scripts can use on Leonardo. Start 
 | --- | --- |
 | [kernel.md](kernel.md) | The `Kernel` object, ticks, memory, port I/O, interrupts and events |
 | [process.md](process.md) | `Kernel.process` for the kernel side and the `process` object inside a process |
+| [system-calls.md](system-calls.md) | How process code reaches the kernel, the call numbers and the exceptions of ring 3 |
 | [scheduler.md](scheduler.md) | The JavaScript scheduler and how to start and control processes |
 | [mantis-modules.md](mantis-modules.md) | `Mantis.require`, the `memory` module and the `debug` module |
 | [mantis-language.md](mantis-language.md) | Language features, globals and what is not supported yet |
