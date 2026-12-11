@@ -42,8 +42,11 @@ pub fn install(vm: &mut Vm) {
                 } else {
                     crate::smp::core_ticks(cpu.apic_id)
                 };
-                let object =
-                    vm.host_record(&[("apicId", f64::from(cpu.apic_id)), ("ticks", ticks as f64)]);
+                let object = vm.host_record(&[
+                    ("apicId", f64::from(cpu.apic_id)),
+                    ("ticks", ticks as f64),
+                    ("turns", crate::smp::core_turns(cpu.apic_id) as f64),
+                ]);
                 vm.host_set(object, "enabled", Value::bool(cpu.enabled));
                 items.push(object);
             }
@@ -157,6 +160,30 @@ fn install_process(vm: &mut Vm, kernel: Value) {
             Some(report) => Ok(report_object(vm, pid, &report)),
             None => Err(RuntimeError::Range("no such process")),
         }
+    });
+    // Runs turns of several processes at the same time, one per processor.
+    vm.host_function(table, "runAll", |vm, _, a| {
+        // The jobs come as text, "pid:milliseconds" separated by commas.
+        let text = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        let mut jobs = alloc::vec::Vec::new();
+        for part in text.split(',').filter(|p| !p.is_empty()) {
+            let mut fields = part.split(':');
+            let pid = fields.next().and_then(|f| f.trim().parse::<u32>().ok());
+            let ms = fields.next().and_then(|f| f.trim().parse::<u64>().ok());
+            let Some(pid) = pid else {
+                return Err(RuntimeError::Type("every job needs a pid"));
+            };
+            jobs.push((pid, ms.unwrap_or(4).max(1)));
+        }
+        let answers = process::run_all(&jobs);
+        let mut items = alloc::vec::Vec::new();
+        for (i, answer) in answers.iter().enumerate() {
+            items.push(match answer {
+                Some(report) => report_object(vm, jobs[i].0, report),
+                None => Value::NULL,
+            });
+        }
+        Ok(vm.host_array(items))
     });
     vm.host_function(table, "send", |vm, _, a| {
         let to = number(vm, a, 0)? as u32;

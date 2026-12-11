@@ -22,6 +22,8 @@ pub mod host;
 pub mod memory;
 #[cfg(target_arch = "x86_64")]
 pub mod paging;
+#[cfg(target_arch = "x86_64")]
+pub mod percpu;
 pub mod preempt;
 pub mod process;
 #[cfg(target_arch = "x86_64")]

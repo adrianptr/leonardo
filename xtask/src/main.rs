@@ -178,6 +178,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Other processors started 3") {
         return Err("the other processors did not start".into());
     }
+    if !log.contains("Cores that ran processes 4") {
+        return Err("processes did not run on every processor".into());
+    }
     if !log.contains("Cores ticking 4") {
         return Err("not every processor runs its timer".into());
     }

@@ -139,11 +139,50 @@ pub fn core_ticks(apic_id: u32) -> u64 {
         .map_or(0, |t| t.load(Ordering::Relaxed))
 }
 
-pub(crate) extern "x86-interrupt" fn core_timer(_frame: cpu::InterruptFrame) {
+/// Counts a tick of the timer of this processor and acknowledges it.
+pub(crate) fn count_core_tick() {
     if let Some(ticks) = CORE_TICKS.get(apic::local_id() as usize) {
         ticks.fetch_add(1, Ordering::Relaxed);
     }
     apic::end_of_interrupt();
+}
+
+/// The vector that wakes a processor that waits for a job.
+pub const WAKE_VECTOR: usize = 0x32;
+
+/// Only there to end the wait of a processor, the work is found by looking at its job.
+pub(crate) extern "x86-interrupt" fn wake_interrupt(_frame: cpu::InterruptFrame) {
+    apic::end_of_interrupt();
+}
+
+/// Identity of the local controller of every processor, by index. The first
+/// processor has index 0 and the others follow in the order they started.
+static CORE_APIC: [AtomicU32; crate::percpu::MAX_CORES] =
+    [const { AtomicU32::new(0) }; crate::percpu::MAX_CORES];
+
+/// How many turns of processes the processor with this identity ran.
+pub fn core_turns(apic_id: u32) -> u64 {
+    (0..cores())
+        .find(|&i| {
+            CORE_APIC[i].load(Ordering::Relaxed) == apic_id
+                || (i == 0 && apic_id == apic::local_id())
+        })
+        .map_or(0, |i| {
+            crate::percpu::core_at(i).turns.load(Ordering::Relaxed)
+        })
+}
+
+/// The number of processors that run turns, the first one included.
+pub fn cores() -> usize {
+    1 + started().min(crate::percpu::MAX_CORES - 1)
+}
+
+/// Wakes the processor with this index so that it looks at its job.
+pub fn wake(index: usize) {
+    apic::send_ipi(
+        CORE_APIC[index].load(Ordering::Relaxed),
+        0x4000 | WAKE_VECTOR as u32,
+    );
 }
 
 pub(crate) extern "x86-interrupt" fn flush_interrupt(_frame: cpu::InterruptFrame) {
@@ -171,15 +210,51 @@ pub fn flush_others() {
 }
 
 /// Where a processor lands once it runs 64 bit code on its own stack.
-extern "sysv64" fn core_main(_index: u32, start: *mut CoreStart) -> ! {
+extern "sysv64" fn core_main(index: u32, start: *mut CoreStart) -> ! {
     // SAFETY: the starter leaked the value for this processor alone.
-    unsafe { (*start).segments.install() };
+    let slot = unsafe { (*start).segments.install() };
+    crate::percpu::init(index as usize);
+    crate::percpu::core()
+        .kernel_stack_slot
+        .store(slot, Ordering::Relaxed);
     cpu::load_idt();
     apic::enable_local();
     apic::start_core_timer(TIMER_VECTOR as u8, cpu::TIMER_HZ);
     ALIVE.fetch_add(1, Ordering::SeqCst);
+    wait_for_jobs()
+}
+
+/// The kernel thread of every other processor. It waits for a turn that the
+/// first processor hands over, runs it and says it is done.
+fn wait_for_jobs() -> ! {
+    use crate::percpu::{core, JOB_DONE, JOB_PENDING};
+    let state = core();
     loop {
-        // SAFETY: waiting for an interrupt with them on is always allowed.
+        // SAFETY: masking interrupts is always allowed.
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        if state.job_state.load(Ordering::Acquire) == JOB_PENDING {
+            // SAFETY: as above.
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+            let thread = state.job_thread.load(Ordering::Relaxed);
+            state
+                .pid
+                .store(state.job_pid.load(Ordering::Relaxed), Ordering::Relaxed);
+            let start = cpu::ticks();
+            // SAFETY: the first processor keeps the thread alive until it sees the job done.
+            let exit =
+                crate::thread::run(unsafe { &*thread }, state.job_ms.load(Ordering::Relaxed));
+            state
+                .job_ticks
+                .store(cpu::ticks() - start, Ordering::Relaxed);
+            state.pid.store(0, Ordering::Relaxed);
+            state.job_exit.store(exit as u8, Ordering::Relaxed);
+            state.turns.fetch_add(1, Ordering::Relaxed);
+            state.job_state.store(JOB_DONE, Ordering::Release);
+            continue;
+        }
+        // The instruction after `sti` runs before an interrupt can come in, so
+        // one that arrived meanwhile ends the wait at once.
+        // SAFETY: waiting for an interrupt is always allowed.
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
     }
 }
@@ -256,7 +331,9 @@ pub fn start() -> usize {
         unsafe {
             ((base + DATA + STACK) as *mut u64)
                 .write_volatile((stack + STACK_PAGES * memory::PAGE_SIZE) as u64);
-            ((base + DATA + ID) as *mut u64).write_volatile(u64::from(cpu.apic_id));
+            // The processor learns its index, the first one is 0.
+            ((base + DATA + ID) as *mut u64).write_volatile((count + 1) as u64);
+            CORE_APIC[count + 1].store(cpu.apic_id, Ordering::Relaxed);
             let start = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CoreStart {
                 segments: cpu::CoreSegments::new(),
             }));

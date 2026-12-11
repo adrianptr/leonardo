@@ -32,7 +32,7 @@ Returns an object with `started` (other processors that were brought up, they ru
 
 ### Kernel.cpu.list()
 
-Returns an array with one object per processor, with `apicId`, `enabled` and `ticks` (ticks of its own timer since it started, above 0 when the processor runs).
+Returns an array with one object per processor, with `apicId`, `enabled`, `ticks` (ticks of its own timer since it started, above 0 when the processor runs) and `turns` (turns of processes it ran).
 
 ## Kernel.memory
 

@@ -16,9 +16,10 @@
 //! does `int 0x81` for the switches a thread asks for itself.
 
 use crate::cpu;
+use crate::percpu::core;
 use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// Bytes of stack of a process thread, 512 KiB.
 pub const STACK_BYTES: usize = 512 * 1024;
@@ -37,7 +38,7 @@ pub const SWITCH_VECTOR: usize = 0x81;
 /// The registers of a thread that is not running, as the switch pushes them,
 /// followed by the frame the processor pushed on the interrupt.
 #[repr(C)]
-struct Context {
+pub(crate) struct Context {
     r15: u64,
     r14: u64,
     r13: u64,
@@ -63,8 +64,6 @@ struct Context {
 pub struct Thread {
     /// Where the registers of the thread are saved while it does not run.
     saved: AtomicPtr<Context>,
-    /// While above zero the thread is not switched away from.
-    preempt: AtomicU32,
     /// Where the user stack is in physical memory, for measuring its use.
     stack: usize,
     /// The first byte of the block of the kernel stack, a guard page.
@@ -75,28 +74,8 @@ pub struct Thread {
     space: Option<crate::paging::AddressSpace>,
 }
 
-// SAFETY: the kernel runs on one core, and the fields are atomics.
+// SAFETY: the saved pointer is atomic and the rest is only read while the thread lives.
 unsafe impl Sync for Thread {}
-
-static KERNEL: Thread = Thread {
-    saved: AtomicPtr::new(core::ptr::null_mut()),
-    preempt: AtomicU32::new(0),
-    stack: 0,
-    kernel_guard: 0,
-    kernel_top: 0,
-    space: None,
-};
-
-/// The thread that runs, null for the kernel thread.
-static CURRENT: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
-/// The thread that `run` asked for.
-static NEXT: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
-/// The tick at which the running process thread must give way.
-static DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The timer found the slice over while a guard was held.
-static DUE: AtomicBool = AtomicBool::new(false);
-/// Why the kernel thread got the processor back.
-static REASON: AtomicU8 = AtomicU8::new(0);
 
 /// Why a thread stopped running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,38 +90,26 @@ pub enum Exit {
     Faulted,
 }
 
-fn current() -> &'static Thread {
-    let ptr = CURRENT.load(Ordering::Relaxed);
-    if ptr.is_null() {
-        &KERNEL
-    } else {
-        // SAFETY: the pointer is a live thread that `run` made current.
-        unsafe { &*ptr }
+/// The process thread that runs on this processor, None for its kernel thread.
+impl Exit {
+    /// The value that was stored with `as u8`.
+    pub fn from_code(code: u8) -> Exit {
+        match code {
+            c if c == Exit::Parked as u8 => Exit::Parked,
+            c if c == Exit::Overflowed as u8 => Exit::Overflowed,
+            c if c == Exit::Faulted as u8 => Exit::Faulted,
+            _ => Exit::Preempted,
+        }
     }
+}
+
+fn current_thread() -> Option<&'static Thread> {
+    // SAFETY: the pointer is a live thread that `run` made current.
+    unsafe { core().current.load(Ordering::Relaxed).as_ref() }
 }
 
 fn is_kernel() -> bool {
-    CURRENT.load(Ordering::Relaxed).is_null()
-}
-
-/// Starts a section that must not be switched away from.
-#[inline]
-pub fn enter() {
-    current().preempt.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Ends the section, and switches if the timer wanted to while it lasted.
-#[inline]
-pub fn leave() {
-    let thread = current();
-    if thread.preempt.fetch_sub(1, Ordering::Relaxed) == 1
-        && DUE.load(Ordering::Relaxed)
-        && !is_kernel()
-    {
-        DUE.store(false, Ordering::Relaxed);
-        REASON.store(Exit::Preempted as u8, Ordering::Relaxed);
-        switch();
-    }
+    core().current.load(Ordering::Relaxed).is_null()
 }
 
 fn switch() {
@@ -208,7 +175,6 @@ impl Thread {
         unsafe { (context as *mut Context).write(initial) };
         Some(Box::new(Thread {
             saved: AtomicPtr::new(context as *mut Context),
-            preempt: AtomicU32::new(0),
             stack: base,
             kernel_guard,
             kernel_top,
@@ -252,17 +218,16 @@ impl Drop for Thread {
 /// Runs a thread until it parks or `ms` milliseconds pass. Called by the
 /// kernel thread, which waits meanwhile.
 pub fn run(thread: &Thread, ms: u64) -> Exit {
-    NEXT.store(thread as *const Thread as *mut Thread, Ordering::Relaxed);
-    DUE.store(false, Ordering::Relaxed);
-    DEADLINE.store(cpu::ticks() + ms.max(1), Ordering::Relaxed);
+    let state = core();
+    state
+        .next
+        .store(thread as *const Thread as *mut Thread, Ordering::Relaxed);
+    state
+        .deadline
+        .store(cpu::ticks() + ms.max(1), Ordering::Relaxed);
     switch();
-    DEADLINE.store(u64::MAX, Ordering::Relaxed);
-    match REASON.load(Ordering::Relaxed) {
-        r if r == Exit::Parked as u8 => Exit::Parked,
-        r if r == Exit::Overflowed as u8 => Exit::Overflowed,
-        r if r == Exit::Faulted as u8 => Exit::Faulted,
-        _ => Exit::Preempted,
-    }
+    state.deadline.store(u64::MAX, Ordering::Relaxed);
+    Exit::from_code(state.reason.load(Ordering::Relaxed))
 }
 
 /// True when the code that calls this runs in a process thread.
@@ -318,6 +283,7 @@ global_asm!(
     SWITCH_ENTRY leonardo_timer_entry, leonardo_timer_tick
     SWITCH_ENTRY leonardo_switch_entry, leonardo_switch_tick
     SWITCH_ENTRY leonardo_syscall_entry, leonardo_syscall_tick
+    SWITCH_ENTRY leonardo_core_timer_entry, leonardo_core_timer_tick
 
     // The entries of exceptions. They give the Rust handler the vector, and
     // those that the processor pushes no error code for get a zero, so the
@@ -378,54 +344,70 @@ extern "C" {
     pub fn leonardo_timer_entry();
     pub fn leonardo_switch_entry();
     pub fn leonardo_syscall_entry();
+    pub fn leonardo_core_timer_entry();
     pub fn leonardo_fault_divide();
     pub fn leonardo_fault_opcode();
     pub fn leonardo_fault_protection();
     pub fn leonardo_fault_page();
 }
 
-fn save(thread: &Thread, context: *mut Context) {
-    thread.saved.store(context, Ordering::Relaxed);
+/// Remembers where the registers of the thread that runs now are saved.
+fn save_current(context: *mut Context) {
+    match current_thread() {
+        Some(thread) => thread.saved.store(context, Ordering::Relaxed),
+        None => core().kernel_saved.store(context, Ordering::Relaxed),
+    }
 }
 
-/// Makes the kernel thread the one that runs.
+/// Makes the kernel thread of this processor the one that runs.
 fn to_kernel() -> *mut Context {
-    CURRENT.store(core::ptr::null_mut(), Ordering::Relaxed);
+    let state = core();
+    state
+        .current
+        .store(core::ptr::null_mut(), Ordering::Relaxed);
     crate::paging::activate(crate::paging::kernel_root());
-    KERNEL.saved.load(Ordering::Relaxed)
+    state.kernel_saved.load(Ordering::Relaxed)
 }
 
-/// The timer interrupt. Counts the tick and takes the processor from a
-/// process thread whose slice is over.
+/// Takes the processor from a process thread whose slice is over.
+fn preempt_if_due(context: *mut Context) -> *mut Context {
+    let state = core();
+    if is_kernel() || cpu::ticks() < state.deadline.load(Ordering::Relaxed) {
+        return context;
+    }
+    save_current(context);
+    state.reason.store(Exit::Preempted as u8, Ordering::Relaxed);
+    to_kernel()
+}
+
+/// The timer interrupt of the first processor. Counts the tick and takes the
+/// processor from a process thread whose slice is over.
 // The firmware target makes "C" the Windows convention, the switch code passes
 // its argument the System V way, so the entry points say so.
 #[no_mangle]
 extern "sysv64" fn leonardo_timer_tick(context: *mut Context) -> *mut Context {
     cpu::count_tick();
-    if is_kernel() || cpu::ticks() < DEADLINE.load(Ordering::Relaxed) {
-        return context;
-    }
-    let thread = current();
-    if thread.preempt.load(Ordering::Relaxed) > 0 {
-        DUE.store(true, Ordering::Relaxed);
-        return context;
-    }
-    save(thread, context);
-    REASON.store(Exit::Preempted as u8, Ordering::Relaxed);
-    to_kernel()
+    preempt_if_due(context)
+}
+
+/// The timer interrupt of the other processors.
+#[no_mangle]
+extern "sysv64" fn leonardo_core_timer_tick(context: *mut Context) -> *mut Context {
+    crate::smp::count_core_tick();
+    preempt_if_due(context)
 }
 
 /// The software interrupt that a thread raises to hand the processor over.
 #[no_mangle]
 extern "sysv64" fn leonardo_switch_tick(context: *mut Context) -> *mut Context {
-    let thread = current();
-    save(thread, context);
+    save_current(context);
     if is_kernel() {
-        let next = NEXT.swap(core::ptr::null_mut(), Ordering::Relaxed);
+        let state = core();
+        let next = state.next.swap(core::ptr::null_mut(), Ordering::Relaxed);
         if next.is_null() {
             return context;
         }
-        CURRENT.store(next, Ordering::Relaxed);
+        state.current.store(next, Ordering::Relaxed);
         // SAFETY: `run` got the pointer from a live thread.
         unsafe {
             cpu::set_kernel_stack((*next).kernel_top as u64);
@@ -462,13 +444,15 @@ extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext, vector: u64) 
     unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
     // SAFETY: the entry code just pushed the context.
     let fault = unsafe { &*context };
-    let thread = current();
+    let kernel_guard = current_thread().map_or(0, |t| t.kernel_guard);
     if !is_kernel() && vector == 14 {
         let user = crate::paging::PRIVATE_BASE as u64;
-        let kernel = thread.kernel_guard as u64;
+        let kernel = kernel_guard as u64;
         let on = |start: u64| address >= start && address < start + PAGE as u64;
         if on(user) || on(kernel) {
-            REASON.store(Exit::Overflowed as u8, Ordering::Relaxed);
+            core()
+                .reason
+                .store(Exit::Overflowed as u8, Ordering::Relaxed);
             // The thread is not resumed, it is dropped by its owner.
             return to_kernel();
         }
@@ -482,7 +466,7 @@ extern "sysv64" fn leonardo_fault_tick(context: *mut FaultContext, vector: u64) 
             fault.rsp,
             fault.code,
         );
-        REASON.store(Exit::Faulted as u8, Ordering::Relaxed);
+        core().reason.store(Exit::Faulted as u8, Ordering::Relaxed);
         return to_kernel();
     }
     cpu::report_fault(
@@ -505,8 +489,8 @@ extern "sysv64" fn leonardo_syscall_tick(context: *mut Context) -> *mut Context 
     if c.rax == crate::syscall::PARK {
         // The turn is done, the thread waits here until it is called again.
         c.rax = 0;
-        save(current(), context);
-        REASON.store(Exit::Parked as u8, Ordering::Relaxed);
+        save_current(context);
+        core().reason.store(Exit::Parked as u8, Ordering::Relaxed);
         return to_kernel();
     }
     // A call is never cut in half. Whoever ends the process finds the kernel

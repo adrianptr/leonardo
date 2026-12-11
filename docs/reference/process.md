@@ -42,7 +42,11 @@ Runs one turn for at most `ms` milliseconds (default 4, at least 1). Delivers wa
 
 A process that uses its whole slice is interrupted where it is and reports `ready`. It keeps running at the next turn until it finishes or reaches its `cpuLimit`. The time resolution is one millisecond, the tick of the timer.
 
-While a process runs the kernel thread does not, so a call to `run` returns after at most `ms` plus the time of the section that the process was in when the slice ended. Short sections of kernel code (the allocator, the process table and the console) are never interrupted, the switch waits until they end.
+While a process runs the kernel thread does not, so a call to `run` returns after at most `ms` plus the time of the section that the process was in when the slice ended. Short sections of kernel code (the allocator, the process table and the console) hold the kernel lock with interrupts off on their processor, so the switch waits until they end.
+
+### Kernel.process.runAll(jobs)
+
+Runs turns of several processes at the same time, one on each processor, and returns when all of them are done. `jobs` is a text of `pid:ms` entries separated by commas, for example `"3:4,5:4"`. The first job runs on the processor that calls and the others on the processors that were started, so more jobs than processors run in groups. Returns an array of results shaped like those of `run`, in the order of the jobs, with null for a process that does not exist. All the rules of `run` hold for every turn.
 
 ### Kernel.process.send(pid, value)
 

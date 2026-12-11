@@ -17,7 +17,7 @@ The scheduler is written in JavaScript, in `kernel/scheduler.js`. The kernel onl
 | --- | --- |
 | Scheduler.spawn(name, source, options) | Same as `Kernel.process.spawn` with the `memoryLimit`, `slice` and `cpuLimit` options, plus a `priority` option, default 0 |
 | Scheduler.setPriority(pid, priority) | Changes the priority, higher runs first |
-| Scheduler.round() | Runs one round now. Returns how many processes ran |
+| Scheduler.round() | Runs one round now, as many processes at the same time as there are processors. Returns how many processes ran |
 | Scheduler.stats(pid) | Returns `{ runs, last, priority }` |
 | Scheduler.slice | The length of one slice in milliseconds |
 

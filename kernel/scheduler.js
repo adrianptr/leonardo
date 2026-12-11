@@ -39,14 +39,22 @@ const Scheduler = {
       const y = statsOf(b.pid);
       return y.priority - x.priority || x.last - y.last;
     });
-    for (const p of ready) {
-      const s = statsOf(p.pid);
-      s.runs++;
-      s.last = Kernel.ticks();
-      const result = Kernel.process.run(p.pid, SLICE);
-      if (result.state === "crashed") {
-        console.log("Process", p.pid, p.name, "crashed,", result.error);
+    // One process per processor at the same time, in groups the size of the machine.
+    const info = Kernel.cpu.info();
+    const width = info ? info.started + 1 : 1;
+    for (let i = 0; i < ready.length; i += width) {
+      const group = ready.slice(i, i + width);
+      for (const p of group) {
+        const s = statsOf(p.pid);
+        s.runs++;
+        s.last = Kernel.ticks();
       }
+      const results = Kernel.process.runAll(group.map((p) => p.pid + ":" + SLICE).join(","));
+      results.forEach((result, k) => {
+        if (result && result.state === "crashed") {
+          console.log("Process", group[k].pid, group[k].name, "crashed,", result.error);
+        }
+      });
     }
     return ready.length;
   },
@@ -145,6 +153,7 @@ const wait = setInterval(() => {
     console.log("Deepest stack", Kernel.process.stackUsed(deep), "bytes");
     const ticking = Kernel.cpu.list().filter((c) => c.ticks > 0).length;
     console.log("Cores ticking", ticking);
+    console.log("Cores that ran processes", Kernel.cpu.list().filter((c) => c.turns > 0).length);
     console.log("Scheduler OK");
     console.log("Leonardo ready");
   }

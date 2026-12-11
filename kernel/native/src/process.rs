@@ -144,7 +144,9 @@ struct Slot {
 struct Table {
     slots: Vec<Slot>,
     environment: Option<Environment>,
-    /// The process whose code is running, 0 for the kernel itself.
+    /// The process whose code is running, 0 for the kernel itself. Where there
+    /// are threads each processor knows its own, see `current`.
+    #[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
     current: u32,
 }
 
@@ -178,6 +180,11 @@ fn slot(pid: u32) -> Option<&'static mut Slot> {
 
 /// The process whose code is running, 0 for the kernel.
 pub fn current() -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    return crate::percpu::core()
+        .pid
+        .load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
     table().current
 }
 
@@ -187,7 +194,7 @@ fn print_prefixed(text: &str) {
     let Some(environment) = table.environment else {
         return;
     };
-    let pid = table.current;
+    let pid = current();
     let name = slot(pid).map(|s| s.name.clone()).unwrap_or_default();
     for line in text.split_inclusive('\n') {
         (environment.print)(&format!("[{pid} {name}] {line}"));
@@ -628,7 +635,7 @@ extern "sysv64" fn process_thread(pid: usize) -> ! {
 #[cfg(all(target_arch = "x86_64", not(test)))]
 fn user_bytes(address: u64, length: u64) -> Option<&'static mut [u8]> {
     let (address, length) = (address as usize, length as usize);
-    let thread = slot(table().current)?.thread.as_ref()?;
+    let thread = slot(current())?.thread.as_ref()?;
     if !thread.owns(address, length) {
         return None;
     }
@@ -642,7 +649,7 @@ fn user_bytes(address: u64, length: u64) -> Option<&'static mut [u8]> {
 #[cfg(all(target_arch = "x86_64", not(test)))]
 pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     use crate::syscall as n;
-    let pid = table().current;
+    let pid = current();
     match number {
         n::PRINT => match user_bytes(a, b) {
             Some(bytes) => {
@@ -773,29 +780,32 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     }
 }
 
+/// A turn that is ready to run, or an answer that needs no run.
 #[cfg(all(target_arch = "x86_64", not(test)))]
-fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
-    let previous = table().current;
-    let thread: *const Thread = {
-        let Some(s) = slot(pid) else {
-            return crashed("no such process");
-        };
-        s.result = None;
-        if let Some(source) = source {
-            s.source = Some(source.to_string());
-        }
-        match s.thread.as_deref() {
-            Some(t) => t,
-            None => return crashed("the process has no thread"),
-        }
+enum Prepared {
+    Run(*const Thread),
+    Answer(Report),
+}
+
+/// Gets the process ready for a turn.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn begin_turn(pid: u32, source: Option<&str>) -> Prepared {
+    let Some(s) = slot(pid) else {
+        return Prepared::Answer(crashed("no such process"));
     };
-    table().current = pid;
-    let start = crate::cpu::ticks();
-    // SAFETY: the thread stays alive until the process ends, and nothing ends
-    // it while it runs.
-    let exit = crate::thread::run(unsafe { &*thread }, ms);
-    let used_us = (crate::cpu::ticks() - start) * 1000;
-    table().current = previous;
+    s.result = None;
+    if let Some(source) = source {
+        s.source = Some(source.to_string());
+    }
+    match s.thread.as_deref() {
+        Some(t) => Prepared::Run(t),
+        None => Prepared::Answer(crashed("the process has no thread")),
+    }
+}
+
+/// Reads what a turn found out and applies it.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn finish_turn(pid: u32, exit: crate::thread::Exit, used_us: u64) -> Report {
     let executed = match slot(pid).and_then(|s| s.result.take()) {
         _ if exit == crate::thread::Exit::Faulted => Executed {
             state: State::Crashed,
@@ -824,10 +834,119 @@ fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
     apply(pid, executed, used_us, None)
 }
 
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
+    use core::sync::atomic::Ordering;
+    let thread = match begin_turn(pid, source) {
+        Prepared::Run(thread) => thread,
+        Prepared::Answer(report) => return report,
+    };
+    let state = crate::percpu::core();
+    let previous = state.pid.swap(pid, Ordering::Relaxed);
+    let start = crate::cpu::ticks();
+    // SAFETY: the thread stays alive until the process ends, and nothing ends
+    // it while it runs.
+    let exit = crate::thread::run(unsafe { &*thread }, ms);
+    let used_us = (crate::cpu::ticks() - start) * 1000;
+    state.pid.store(previous, Ordering::Relaxed);
+    finish_turn(pid, exit, used_us)
+}
+
+/// Runs one turn of several processes at the same time, each on a processor
+/// of its own, and waits until all of them are done. The first runs on the
+/// processor that calls, the others on the processors that were started. When
+/// there are more jobs than processors they run in groups. The answers come
+/// in the order of the jobs, None for a process that does not exist.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn run_all(jobs: &[(u32, u64)]) -> alloc::vec::Vec<Option<Report>> {
+    use crate::percpu::{core_at, JOB_DONE, JOB_IDLE, JOB_PENDING};
+    use core::sync::atomic::Ordering;
+    let mut answers: alloc::vec::Vec<Option<Report>> = alloc::vec::Vec::new();
+    let cores = crate::smp::cores();
+    for group in jobs.chunks(cores) {
+        let mut running: alloc::vec::Vec<(usize, u32, Option<*const Thread>)> =
+            alloc::vec::Vec::new();
+        let first = answers.len();
+        for (i, &(pid, ms)) in group.iter().enumerate() {
+            answers.push(None);
+            let Some(s) = slot(pid) else {
+                continue;
+            };
+            if let Some((state, error)) = &s.ended {
+                answers[first + i] = Some(Report {
+                    state: *state,
+                    error: error.clone(),
+                    wake_in: None,
+                });
+                continue;
+            }
+            if s.process.is_none() && s.thread.is_none() {
+                continue;
+            }
+            match begin_turn(pid, None) {
+                Prepared::Answer(report) => answers[first + i] = Some(report),
+                Prepared::Run(thread) => {
+                    if i > 0 {
+                        let state = core_at(i);
+                        state
+                            .job_thread
+                            .store(thread as *mut Thread, Ordering::Relaxed);
+                        state.job_pid.store(pid, Ordering::Relaxed);
+                        state.job_ms.store(ms, Ordering::Relaxed);
+                        state.job_state.store(JOB_PENDING, Ordering::Release);
+                        crate::smp::wake(i);
+                    }
+                    running.push((i, pid, Some(thread)));
+                }
+            }
+        }
+        // The processor that calls runs its own turn while the others run theirs.
+        let mut results: alloc::vec::Vec<(usize, u32, crate::thread::Exit, u64)> =
+            alloc::vec::Vec::new();
+        for &(i, pid, thread) in &running {
+            if i != 0 {
+                continue;
+            }
+            let state = crate::percpu::core();
+            state.pid.store(pid, Ordering::Relaxed);
+            let start = crate::cpu::ticks();
+            // SAFETY: as in `turn`.
+            let exit = crate::thread::run(unsafe { &*thread.unwrap() }, group[0].1);
+            let used = (crate::cpu::ticks() - start) * 1000;
+            state.pid.store(0, Ordering::Relaxed);
+            state.turns.fetch_add(1, Ordering::Relaxed);
+            results.push((i, pid, exit, used));
+        }
+        for &(i, pid, _) in &running {
+            if i == 0 {
+                continue;
+            }
+            let state = core_at(i);
+            while state.job_state.load(Ordering::Acquire) != JOB_DONE {
+                core::hint::spin_loop();
+            }
+            let exit = crate::thread::Exit::from_code(state.job_exit.load(Ordering::Relaxed));
+            let used = state.job_ticks.load(Ordering::Relaxed) * 1000;
+            state.job_state.store(JOB_IDLE, Ordering::Relaxed);
+            results.push((i, pid, exit, used));
+        }
+        for (i, pid, exit, used) in results {
+            answers[first + i] = Some(finish_turn(pid, exit, used));
+        }
+    }
+    answers
+}
+
 /// Bytes of stack that a process has used, for diagnostics.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 pub fn stack_used(pid: u32) -> Option<usize> {
     slot(pid)?.thread.as_ref().map(|t| t.stack_used())
+}
+
+/// Where there are no other processors the turns run one after the other.
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn run_all(jobs: &[(u32, u64)]) -> Vec<Option<Report>> {
+    jobs.iter().map(|&(pid, ms)| run(pid, ms)).collect()
 }
 
 /// Bytes of stack that a process has used, for diagnostics.

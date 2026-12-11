@@ -186,13 +186,18 @@ impl CoreSegments {
     ///
     /// The value must stay where it is for as long as the processor runs, so
     /// it has to be leaked or static, and only this processor may use it.
-    pub(crate) unsafe fn install(&mut self) {
+    /// Loading the segments clears the GS base, so the caller sets up the
+    /// state of the processor afterwards.
+    pub(crate) unsafe fn install(&mut self) -> *mut u64 {
         let double_fault = core::ptr::addr_of!(self.double_fault) as u64 + STACK_SIZE as u64;
         let page_fault = core::ptr::addr_of!(self.page_fault) as u64 + STACK_SIZE as u64;
         // SAFETY: forwarded from the caller contract.
         unsafe {
             install_segments(&mut self.gdt, &mut self.tss, double_fault, page_fault);
         }
+        // The place of the stack pointer for ring 3 in the task state segment,
+        // which the caller records in the state of the processor.
+        core::ptr::addr_of_mut!(self.tss.rsp[0])
     }
 }
 
@@ -260,6 +265,14 @@ fn load_segments() {
             page_fault,
         );
     }
+    // Loading the segments cleared the GS base, so the state of this
+    // processor is set after it. It also tells where the task state segment is.
+    crate::percpu::init(0);
+    crate::percpu::core().kernel_stack_slot.store(
+        // SAFETY: only the address of the field is taken.
+        unsafe { core::ptr::addr_of_mut!(TSS.rsp[0]) },
+        Ordering::Relaxed,
+    );
 }
 
 // Interrupt descriptor table
@@ -367,12 +380,13 @@ fn report_exception(vector: usize, frame: &InterruptFrame, code: Option<u64>) {
 /// Sets the stack that the processor switches to when an interrupt or a system
 /// call comes from ring 3.
 pub(crate) fn set_kernel_stack(top: u64) {
-    // SAFETY: the task state segment is static and only written here, with
-    // the processor reading it only when it takes an interrupt from ring 3.
-    unsafe {
-        let tss = core::ptr::addr_of_mut!(TSS);
-        core::ptr::addr_of_mut!((*tss).rsp[0]).write_unaligned(top);
-    }
+    let slot = crate::percpu::core()
+        .kernel_stack_slot
+        .load(Ordering::Relaxed);
+    // SAFETY: the slot is the stack pointer field of the task state segment of
+    // this processor, written only by it, and the processor reads it only when
+    // it takes an interrupt from ring 3.
+    unsafe { slot.write_unaligned(top) };
 }
 
 /// Reports a page fault that the entry code in the thread module found fatal.
@@ -636,7 +650,12 @@ fn init_idt() {
     );
     set_gate(
         crate::smp::TIMER_VECTOR,
-        crate::smp::core_timer as *const () as usize,
+        crate::thread::leonardo_core_timer_entry as *const () as usize,
+        0,
+    );
+    set_gate(
+        crate::smp::WAKE_VECTOR,
+        crate::smp::wake_interrupt as *const () as usize,
         0,
     );
     set_gate(
