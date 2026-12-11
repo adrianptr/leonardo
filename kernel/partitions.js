@@ -11,6 +11,7 @@ const TYPES = {
   "4c454f4e-4152-444f-0000-000000000002": "swap",
   "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "efi",
   "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7": "data",
+  "0fc63daf-8483-4772-8e79-3d69d8477de4": "linux",
 };
 
 let table = null;

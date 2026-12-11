@@ -128,3 +128,58 @@ for (const p of partitions) {
     console.log("Filesystem failed", e.message || e);
   }
 }
+
+// The ext partition of the test disk was filled by the host, the driver reads it.
+function checkExt(path) {
+  const hello = Vfs.decode(Vfs.readFile(path + "/hello.txt"));
+  if (hello !== "Hello from ext4\n") {
+    throw new Error("hello.txt reads " + hello);
+  }
+  const big = Vfs.readFile(path + "/big.bin");
+  if (big.length !== 300000 || !same(big, pattern(300000, 7))) {
+    throw new Error("big.bin is wrong");
+  }
+  if (Vfs.readFile(path + "/empty.txt").length !== 0) {
+    throw new Error("empty.txt is not empty");
+  }
+  if (Vfs.decode(Vfs.readFile(path + "/docs/link.txt")) !== hello) {
+    throw new Error("the symbolic link does not lead to hello.txt");
+  }
+  const nested = Vfs.readFile(path + "/docs/long name with spaces.txt");
+  if (Vfs.decode(nested) !== "nested\n") {
+    throw new Error("the nested file is wrong");
+  }
+  const many = Vfs.list(path + "/many");
+  if (many.length !== 600) {
+    throw new Error("the big folder lists " + many.length + " entries");
+  }
+  if (Vfs.decode(Vfs.readFile(path + "/many/f599.txt")) !== "599\n") {
+    throw new Error("a file of the big folder is wrong");
+  }
+  let refused = false;
+  try {
+    Vfs.writeFile(path + "/new.txt", "x");
+  } catch (e) {
+    refused = true;
+  }
+  if (!refused) {
+    throw new Error("the read only volume accepted a write");
+  }
+}
+
+for (const p of partitions) {
+  if (p.kind !== "linux") {
+    continue;
+  }
+  try {
+    const volume = Vfs.mount("/linux", p);
+    console.log("Mounted", p.name, "as", volume.info.type, "on /linux, label", volume.info.label);
+    if (Storage.read(p.parent, 0, 1)[0] === 0x4c) {
+      checkExt("/linux");
+      Vfs.unmount("/linux");
+      console.log("Filesystem ext ok");
+    }
+  } catch (e) {
+    console.log("Filesystem failed", e.message || e);
+  }
+}

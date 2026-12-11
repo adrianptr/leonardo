@@ -27,10 +27,14 @@ The volume with the longest matching mount path serves a request. Moving files b
 - Folders grow when they run out of entries, and the free cluster count of the information sector is kept up to date.
 - Time stamps come from the system clock.
 
+## ext2, ext3 and ext4
+
+`kernel/ext.js` reads volumes of the ext family, any block size, extents or block maps, 32 and 64 bit descriptors, large folders and symbolic links (followed in paths, `readlink` on the volume gives the target). Writing is refused. The journal is not replayed and checksums are not verified, so a volume that was not shut down cleanly can show older data. Volumes with compression, inline data, encryption, case folding or meta block groups are not mounted.
+
 ## Testing
 
-The smoke test builds a 128 MiB disk with `mkfs.fat` on the data partition, the system mounts it on `/data`, creates, reads, renames and removes files and folders and then the host checks the volume with `fsck.fat` when it is installed.
+The smoke test builds a 128 MiB disk. The data partition gets `mkfs.fat`, the system mounts it on `/data`, creates, reads, renames and removes files and folders and then the host checks the volume with `fsck.fat` when it is installed. The Linux partition is made by `mke2fs -d` from a folder with a large file, a folder of 600 files and a symbolic link, and the system reads it back from `/linux`.
 
 ## Next
 
-exFAT, ext4 and NTFS follow in that order, see the roadmap.
+ext4 writing, exFAT and NTFS follow, see the roadmap.

@@ -97,6 +97,41 @@ fn make_test_disk(path: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&made.stderr)
         ));
     }
+    make_ext_partition(path)
+}
+
+/// Fills a folder on the host and turns it into the ext4 partition of the test disk.
+fn make_ext_partition(disk: &Path) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("cannot build the ext4 partition: {e}");
+    let source = root().join("target/ext4-root");
+    let _ = fs::remove_dir_all(&source);
+    fs::create_dir_all(source.join("docs")).map_err(error)?;
+    fs::create_dir_all(source.join("many")).map_err(error)?;
+    fs::write(source.join("hello.txt"), "Hello from ext4\n").map_err(error)?;
+    fs::write(source.join("empty.txt"), "").map_err(error)?;
+    fs::write(source.join("docs/long name with spaces.txt"), "nested\n").map_err(error)?;
+    let big: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();
+    fs::write(source.join("big.bin"), big).map_err(error)?;
+    std::os::unix::fs::symlink("../hello.txt", source.join("docs/link.txt")).map_err(error)?;
+    for i in 0..600 {
+        fs::write(source.join(format!("many/f{i}.txt")), format!("{i}\n")).map_err(error)?;
+    }
+    let made = Command::new(find_tool("mke2fs"))
+        .args(["-q", "-F", "-t", "ext4", "-L", "LEOEXT"])
+        .arg("-d")
+        .arg(&source)
+        .arg("-E")
+        .arg(format!("offset={}", EXT_FIRST * 512))
+        .arg(disk)
+        .arg((EXT_SECTORS / 2).to_string())
+        .output()
+        .map_err(|e| format!("mke2fs is needed to build the test disk: {e}"))?;
+    if !made.status.success() {
+        return Err(format!(
+            "mke2fs failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ));
+    }
     Ok(())
 }
 
@@ -163,10 +198,15 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
         0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
         0xc7,
     ];
+    let linux_type = [
+        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
+        0xe4,
+    ];
     let parts = [
         (guid(1), 2048u64, 34815u64, "system"),
         (guid(2), 34816, 51199, "swap"),
         (data_type, DATA_FIRST, DATA_FIRST + DATA_SECTORS - 1, "data"),
+        (linux_type, EXT_FIRST, EXT_FIRST + EXT_SECTORS - 1, "linux"),
     ];
     let mut entries = vec![0u8; 128 * 128];
     for (i, (kind, first, last, name)) in parts.iter().enumerate() {
@@ -239,6 +279,9 @@ fn run(esp: &Path, flags: &[String]) -> Result<(), String> {
 const TEST_DISK_SECTORS: u64 = 262_144;
 const DATA_FIRST: u64 = 51200;
 const DATA_SECTORS: u64 = 81920;
+/// The ext4 partition, filled by the host, 32 MiB.
+const EXT_FIRST: u64 = 133_120;
+const EXT_SECTORS: u64 = 65_536;
 
 const READY_MESSAGE: &str = "Leonardo ready";
 
@@ -341,6 +384,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Mounted vda3 as fat32 on /data, label LEODATA") {
         return Err("the FAT32 volume was not mounted".into());
+    }
+    if !log.contains("Mounted vda4 as ext4 on /linux, label LEOEXT") {
+        return Err("the ext4 volume was not mounted".into());
+    }
+    if !log.contains("Filesystem ext ok") {
+        return Err("the ext driver failed to read the host made volume".into());
     }
     if !log.contains("Filesystem fat32 ok") {
         return Err("the FAT32 driver failed its test".into());
