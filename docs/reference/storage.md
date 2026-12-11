@@ -29,6 +29,10 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 
 Up to 8 sectors move in one request, and the driver waits for the answer by polling. Interrupts and a request queue come with the file system.
 
+## Partitions
+
+`Partitions.scan(disk)` reads the primary GUID partition table, checks both checksums and returns the partitions as devices with `name`, `first`, `sectors`, `type`, `kind` (system, swap, efi or unknown), `guid` and `label`. A partition works with `Storage.read` and `Storage.write` and its sectors start at 0. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js` runs the probe and the scan at boot and keeps the result in `Storage.partitions`.
+
 ## Testing
 
-`cargo xtask smoke` attaches a 1 MiB disk whose first sector starts with `LEONARDO-TEST`. Only a disk with that marker is written to at boot, the driver writes two sectors and reads them back.
+`cargo xtask smoke` attaches a 1 MiB disk whose first sector starts with `LEONARDO-TEST`. Only a disk with that marker is written to at boot, the driver writes two sectors of the first partition, reads them back and checks the offset on the whole disk. The test disk has a system and a swap partition made by the task runner.

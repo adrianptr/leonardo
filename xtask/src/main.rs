@@ -74,7 +74,57 @@ fn build() -> Result<PathBuf, String> {
 fn make_test_disk(path: &Path) -> Result<(), String> {
     let mut data = vec![0u8; 1 << 20];
     data[..13].copy_from_slice(b"LEONARDO-TEST");
+    write_partition_table(&mut data);
     fs::write(path, data).map_err(|e| format!("cannot write the test disk: {e}"))
+}
+
+/// Writes a primary GUID partition table with a system and a swap partition.
+fn write_partition_table(disk: &mut [u8]) {
+    const SECTOR: usize = 512;
+    let sectors = (disk.len() / SECTOR) as u64;
+    // GUIDs as stored, the first three fields are little endian.
+    let guid = |last: u8| -> [u8; 16] {
+        let mut g = [0u8; 16];
+        g[..4].copy_from_slice(&0x4c45_4f4eu32.to_le_bytes());
+        g[4..6].copy_from_slice(&0x4152u16.to_le_bytes());
+        g[6..8].copy_from_slice(&0x444fu16.to_le_bytes());
+        g[15] = last;
+        g
+    };
+    let parts = [
+        (guid(1), 34u64, 1023u64, "system"),
+        (guid(2), 1024, 2013, "swap"),
+    ];
+    let mut entries = vec![0u8; 128 * 128];
+    for (i, (kind, first, last, name)) in parts.iter().enumerate() {
+        let at = i * 128;
+        entries[at..at + 16].copy_from_slice(kind);
+        let mut unique = *kind;
+        unique[14] = 0x55;
+        entries[at + 16..at + 32].copy_from_slice(&unique);
+        entries[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
+        entries[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+        for (k, c) in name.encode_utf16().enumerate() {
+            entries[at + 56 + k * 2..at + 58 + k * 2].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut header = [0u8; 92];
+    header[..8].copy_from_slice(b"EFI PART");
+    header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    header[12..16].copy_from_slice(&92u32.to_le_bytes());
+    header[24..32].copy_from_slice(&1u64.to_le_bytes());
+    header[32..40].copy_from_slice(&(sectors - 1).to_le_bytes());
+    header[40..48].copy_from_slice(&34u64.to_le_bytes());
+    header[48..56].copy_from_slice(&(sectors - 34).to_le_bytes());
+    header[56..72].copy_from_slice(&guid(9));
+    header[72..80].copy_from_slice(&2u64.to_le_bytes());
+    header[80..84].copy_from_slice(&128u32.to_le_bytes());
+    header[84..88].copy_from_slice(&128u32.to_le_bytes());
+    header[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
+    let header_crc = crc32(&header);
+    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    disk[SECTOR..SECTOR + 92].copy_from_slice(&header);
+    disk[2 * SECTOR..2 * SECTOR + entries.len()].copy_from_slice(&entries);
 }
 
 /// The QEMU command that boots the image, without any serial or display choice.
@@ -203,6 +253,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
         {
             return Err("the kernel reported an exception of its own".into());
         }
+    }
+    if !log.contains("Partition vda1 system system") || !log.contains("Partition vda2 swap swap") {
+        return Err("the partition table of the test disk was not read".into());
+    }
+    if !log.contains("Partition offset ok") {
+        return Err("a partition did not write at its own offset".into());
     }
     if !log.contains("Storage read ok") || !log.contains("Storage write ok") {
         return Err("the storage driver could not read and write the test disk".into());

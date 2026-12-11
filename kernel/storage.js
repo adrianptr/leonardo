@@ -174,11 +174,12 @@ const Storage = {
     return devices.length;
   },
 
-  // Reads count sectors from a disk and returns them as a Uint8Array.
+  // Reads count sectors from a disk or a partition and returns them as a Uint8Array.
   read(disk, sector, count = 1) {
     check(disk, sector, count);
-    request(disk, 0, sector, count);
-    return Kernel.device.copyOut(disk.memory + DATA, count * SECTOR);
+    const raw = disk.parent || disk;
+    request(raw, 0, (disk.first || 0) + sector, count);
+    return Kernel.device.copyOut(raw.memory + DATA, count * SECTOR);
   },
 
   // Writes whole sectors, data must be a multiple of 512 bytes.
@@ -188,39 +189,10 @@ const Storage = {
     }
     const count = data.length / SECTOR;
     check(disk, sector, count);
-    Kernel.device.copyIn(disk.memory + DATA, data);
-    request(disk, 1, sector, count);
+    const raw = disk.parent || disk;
+    Kernel.device.copyIn(raw.memory + DATA, data);
+    request(raw, 1, (disk.first || 0) + sector, count);
   },
 };
 
 globalThis.Storage = Storage;
-
-// Report what was found. A disk that starts with the test marker is the one
-// the smoke test attaches, only that one is written to.
-const found = Storage.probe();
-console.log("Storage disks", found);
-for (const disk of Storage.devices) {
-  console.log("Storage", disk.name, disk.sectors, "sectors of", disk.sectorSize, "bytes");
-  const first = Storage.read(disk, 0, 1);
-  const marker = "LEONARDO-TEST";
-  let same = true;
-  for (let i = 0; i < marker.length; i++) {
-    if (first[i] !== marker.charCodeAt(i)) {
-      same = false;
-    }
-  }
-  if (same) {
-    console.log("Storage read ok");
-    const data = new Uint8Array(1024);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (i * 7 + 3) & 0xff;
-    }
-    Storage.write(disk, 2, data);
-    const back = Storage.read(disk, 2, 2);
-    let equal = back.length === data.length;
-    for (let i = 0; i < data.length && equal; i++) {
-      equal = back[i] === data[i];
-    }
-    console.log(equal ? "Storage write ok" : "Storage write mismatch");
-  }
-}

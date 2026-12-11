@@ -83,7 +83,8 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 
 - [x] Keyboard and mouse (PS/2 drivers in JavaScript, layouts us and it, key and pointer events through Input)
 - [x] Storage, first step: Kernel.device (checked register and DMA access, Uint8Array copies), PCI scan in JavaScript (kernel/pci.js) and a virtio-blk driver in JavaScript (kernel/storage.js), tested with a disk attached by the smoke test
-- [ ] Storage, the rest: interrupts and a request queue, partitions (GPT), a file system, a swap area (the file system also needs it, so memory of idle processes can move to disk when physical memory runs low, the page tables and the per process address spaces already allow pages to be taken away and brought back), NVMe and AHCI for real hardware, the ARM and mobile controllers
+- [x] Storage, second step: GUID partition tables (kernel/partitions.js, checksums verified, partitions work as devices with Storage.read and Storage.write, Leonardo system and swap types)
+- [ ] Storage, the rest: interrupts and a request queue, the backup partition table, a file system, a swap area (the file system also needs it, so memory of idle processes can move to disk when physical memory runs low, the page tables and the per process address spaces already allow pages to be taken away and brought back), NVMe and AHCI for real hardware, the ARM and mobile controllers
 - [x] Framebuffer text console (GOP framebuffer, 8 by 16 bitmap font, scrolling) used for kernel output after the firmware services end
 - [ ] Framebuffer display (drawing primitives, modes, double buffering, a driver written in JavaScript on top of the native console)
 - [ ] Network
