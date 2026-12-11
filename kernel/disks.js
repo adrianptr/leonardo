@@ -2,7 +2,9 @@
 // reports what was found. Other code can listen to the scan, the checks in
 // tests/filesystems.js do.
 
+import "./ahci.js";
 import "./filesystems.js";
+import "./nvme.js";
 import { PartitionTable } from "./partitions.js";
 import { storage } from "./storage.js";
 import { vfs } from "./vfs.js";

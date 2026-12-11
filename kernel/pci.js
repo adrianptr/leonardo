@@ -100,6 +100,45 @@ export class PciDevice {
     return used;
   }
 
+  // The size of the area a memory base address register covers, 0 when it is empty.
+  // It is found by writing ones to the register, the area is switched off meanwhile.
+  barSize(index) {
+    const at = 0x10 + index * 4;
+    const command = this.read16(4);
+    const old = this.read32(at);
+    this.write16(4, command & ~0x3);
+    this.write32(at, 0xffffffff);
+    const mask = this.read32(at);
+    this.write32(at, old);
+    this.write16(4, command);
+    if (mask === 0 || mask === 0xffffffff || (old & 1) !== 0) {
+      return 0;
+    }
+    return ((~(mask & 0xfffffff0) >>> 0) + 1) >>> 0;
+  }
+
+  // Sets up one message signaled interrupt, the older kind with a single
+  // address and data word. Vector is the number of Kernel.msi. Returns false
+  // when the device or the machine does not offer it.
+  enableMsi(vector) {
+    const address = Kernel.msi.address();
+    const cap = this.capabilities().find((c) => c.id === 0x05);
+    if (address === null || !cap) {
+      return false;
+    }
+    const control = this.read16(cap.offset + 2);
+    this.write32(cap.offset + 4, address);
+    if (control & 0x80) {
+      this.write32(cap.offset + 8, 0);
+      this.write16(cap.offset + 12, Kernel.msi.data(vector));
+    } else {
+      this.write16(cap.offset + 8, Kernel.msi.data(vector));
+    }
+    // Enable it with a single message.
+    this.write16(cap.offset + 2, (control | 1) & ~0x70);
+    return true;
+  }
+
   // The address a base address register points at, or 0 when the firmware
   // left it empty. Input and output ranges are not supported.
   bar(index) {

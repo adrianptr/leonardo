@@ -78,6 +78,14 @@ fn work_dir() -> PathBuf {
     dir
 }
 
+/// Makes a 2 MiB disk with the marker and nothing else, the NVMe and AHCI
+/// drivers are tested on it.
+fn make_spare_disk(path: &Path) -> Result<(), String> {
+    let mut data = vec![0u8; 2 << 20];
+    data[..13].copy_from_slice(b"LEONARDO-TEST");
+    fs::write(path, data).map_err(|e| format!("cannot write a spare test disk: {e}"))
+}
+
 /// Makes the small disk the storage driver is tested with. Its first sector
 /// holds a marker, the driver writes to a disk only when it finds it.
 fn make_test_disk(path: &Path) -> Result<(), String> {
@@ -365,6 +373,10 @@ fn qemu_command(esp: &Path) -> Result<Command, String> {
     fs::copy(OVMF_VARS, &vars).map_err(|e| format!("OVMF vars not found: {e}"))?;
     let disk = work_dir().join("disk.img");
     make_test_disk(&disk)?;
+    let nvme = work_dir().join("nvme.img");
+    let sata = work_dir().join("sata.img");
+    make_spare_disk(&nvme)?;
+    make_spare_disk(&sata)?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-m", "256M", "-smp", "4"])
         .arg("-drive")
@@ -379,6 +391,18 @@ fn qemu_command(esp: &Path) -> Result<Command, String> {
             disk.display()
         ))
         .args(["-device", "virtio-blk-pci,drive=disk0,disable-legacy=on"])
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id=nvme0,format=raw,file={}",
+            nvme.display()
+        ))
+        .args(["-device", "nvme,drive=nvme0,serial=leonardo0"])
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id=sata0,format=raw,file={}",
+            sata.display()
+        ))
+        .args(["-device", "ide-hd,drive=sata0,bus=ide.1"])
         .arg("-no-reboot");
     // Hardware virtualization is much faster, but it changes the timing the
     // scheduler checks rely on, so it is opt in: LEONARDO_KVM=1.
@@ -547,6 +571,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Storage interrupts msix") {
         return Err("the disk did not answer with interrupts".into());
+    }
+    if !log.contains("Storage nvme ok") {
+        return Err("the NVMe driver could not read and write its disk".into());
+    }
+    if !log.contains("Storage ahci ok") {
+        return Err("the AHCI driver could not read and write its disk".into());
     }
     if !log.contains("Block cache hits") {
         return Err("the block cache did not report".into());

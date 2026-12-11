@@ -83,12 +83,23 @@ const WAITS = 100;
 // A disk of virtual machines and many servers, reached through the PCI bus.
 // Requests are synchronous for now, the driver polls the used ring until the
 // device answers.
-export class VirtioDisk extends BlockDevice {
-  // The next free vector of Kernel.msi, every disk with interrupts takes one.
-  static nextVector = 0;
+// The vectors of Kernel.msi, every disk with interrupts takes one.
+class VectorPool {
+  constructor() {
+    this.next = 0;
+  }
 
+  take() {
+    this.next++;
+  }
+}
+
+export const vectors = new VectorPool();
+
+export class VirtioDisk extends BlockDevice {
   constructor(name, pci) {
     super(name, 0);
+    this.kind = "virtio";
     this.pci = pci;
     this.availIndex = 0;
     this.usedIndex = 0;
@@ -96,6 +107,16 @@ export class VirtioDisk extends BlockDevice {
 
   static matches(pci) {
     return pci.vendor === VENDOR && pci.id === DEVICE_MODERN;
+  }
+
+  static name(index) {
+    return "vd" + String.fromCharCode(97 + index);
+  }
+
+  // The disks of a device, here one when it starts.
+  static probe(pci, index) {
+    const disk = new VirtioDisk(VirtioDisk.name(index), pci);
+    return disk.initialize() ? [disk] : [];
   }
 
   static write64(address, value) {
@@ -140,7 +161,7 @@ export class VirtioDisk extends BlockDevice {
     }
     this.pci.enable();
     // The answers of the disk raise an interrupt when the machine allows it.
-    this.vector = VirtioDisk.nextVector;
+    this.vector = vectors.next;
     this.interrupts = this.pci.enableMsix(1, this.vector) === 1;
     const common = regs.common;
     const w8 = (o, v) => Kernel.device.write8(common + o, v);
@@ -180,7 +201,7 @@ export class VirtioDisk extends BlockDevice {
       this.interrupts = Kernel.device.read16(common + 26) === 0;
     }
     if (this.interrupts) {
-      VirtioDisk.nextVector++;
+      vectors.take();
     }
     w16(28, 1);
     this.notifyAt = regs.notify + Kernel.device.read16(common + 30) * regs.multiplier;
@@ -336,20 +357,35 @@ export class BlockCache extends BlockDevice {
   }
 }
 
-// The list of disks of the machine.
+// The list of disks of the machine. Drivers register themselves with the
+// class that finds their devices, a class has static matches(pci), name(index)
+// and probe(pci, index), see VirtioDisk.
 export class StorageManager {
   constructor() {
+    this.drivers = [];
     this.devices = [];
     this.partitions = [];
+  }
+
+  register(driver) {
+    if (!this.drivers.includes(driver)) {
+      this.drivers.push(driver);
+    }
   }
 
   // Looks for disks on the PCI bus and returns how many were found.
   probe() {
     this.devices.length = 0;
-    for (const pci of pci.scan()) {
-      if (VirtioDisk.matches(pci)) {
-        const disk = new VirtioDisk("vd" + String.fromCharCode(97 + this.devices.length), pci);
-        if (disk.initialize()) {
+    const counts = new Map();
+    for (const device of pci.scan()) {
+      for (const driver of this.drivers) {
+        if (!driver.matches(device)) {
+          continue;
+        }
+        const first = counts.get(driver) || 0;
+        const disks = driver.probe(device, first);
+        counts.set(driver, first + disks.length);
+        for (const disk of disks) {
           this.devices.push(new BlockCache(disk));
         }
       }
@@ -358,5 +394,5 @@ export class StorageManager {
   }
 }
 
-
 export const storage = new StorageManager();
+storage.register(VirtioDisk);

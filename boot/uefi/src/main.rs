@@ -16,7 +16,7 @@ use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
 /// The modules of the kernel, every one by the name its imports use.
-const MODULES: [(&str, &str); 27] = [
+const MODULES: [(&str, &str); 30] = [
     ("main.js", include_str!("../../../kernel/main.js")),
     ("boot.js", include_str!("../../../kernel/boot.js")),
     (
@@ -65,6 +65,12 @@ const MODULES: [(&str, &str); 27] = [
         "tests/process-files.js",
         include_str!("../../../kernel/tests/process-files.js"),
     ),
+    (
+        "tests/storage-devices.js",
+        include_str!("../../../kernel/tests/storage-devices.js"),
+    ),
+    ("ahci.js", include_str!("../../../kernel/ahci.js")),
+    ("nvme.js", include_str!("../../../kernel/nvme.js")),
     (
         "tests/swap.js",
         include_str!("../../../kernel/tests/swap.js"),

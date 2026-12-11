@@ -137,7 +137,7 @@ class FileSystemTests {
 }
 
 // Checks the disks the scan found and exercises the volumes it mounts.
-class DiskTests {
+export class DiskTests {
   static DEMO_PATH = "/data";
 
   static isTestDisk(disk) {
@@ -183,7 +183,8 @@ class DiskTests {
   }
 
   static disk(disk, list) {
-    if (DiskTests.isTestDisk(disk)) {
+    // Spare test disks have a marker too but no partitions, they belong to tests/storage-devices.js.
+    if (list.length > 0 && DiskTests.isTestDisk(disk)) {
       DiskTests.checkDevices(disk, list);
     }
   }
@@ -194,7 +195,7 @@ scan.onVolume.push(DiskTests.volume);
 
 // The disk should have used interrupts for its answers, the count shows it.
 scan.onDone.push(() => {
-  const disk = storage.devices[0];
+  const disk = storage.devices.find((d) => d.device.kind === "virtio");
   if (disk && DiskTests.isTestDisk(disk)) {
     const raw = disk.device;
     console.log("Storage interrupts", raw.interrupts ? "msix " + Kernel.msi.count(raw.vector) : "polling");

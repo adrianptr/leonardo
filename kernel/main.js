@@ -7,6 +7,7 @@ import it from "../system/layouts/it.js";
 import us from "../system/layouts/us.js";
 import { scan } from "./disks.js";
 import "./tests/filesystems.js";
+import "./tests/storage-devices.js";
 import "./tests/scheduler.js";
 import "./tests/process-files.js";
 import "./tests/process-modules.js";
