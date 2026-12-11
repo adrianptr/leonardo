@@ -275,6 +275,43 @@ fn install_process(vm: &mut Vm, kernel: Value) {
         let pid = number(vm, a, 0)? as u32;
         Ok(process::stack_used(pid).map_or(Value::NULL, |n| Value::number(n as f64)))
     });
+    // Swapping, the contents of a process go to the swap area in pieces of one page.
+    // swapKinds gives a byte per page, 0 zero, 1 untouched stack, 2 data.
+    vm.host_function(table, "swapKinds", |vm, _, a| {
+        let pid = number(vm, a, 0)? as u32;
+        Ok(match process::swap_kinds(pid) {
+            Some(kinds) => vm.host_uint8_array(&kinds).unwrap_or(Value::NULL),
+            None => Value::NULL,
+        })
+    });
+    vm.host_function(table, "swapPage", |vm, _, a| {
+        let (pid, index) = (number(vm, a, 0)? as u32, number(vm, a, 1)? as usize);
+        Ok(match process::swap_page(pid, index) {
+            Some(bytes) => vm.host_uint8_array(&bytes).unwrap_or(Value::NULL),
+            None => Value::NULL,
+        })
+    });
+    vm.host_function(table, "swapOut", |vm, _, a| {
+        Ok(Value::bool(process::swap_out(number(vm, a, 0)? as u32)))
+    });
+    vm.host_function(table, "swapIn", |vm, _, a| {
+        let pid = number(vm, a, 0)? as u32;
+        let kinds = a.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let Some(kinds) = vm.host_bytes_mut(kinds) else {
+            return Err(RuntimeError::Type("the kinds must be a Uint8Array"));
+        };
+        let kinds = kinds.to_vec();
+        Ok(Value::bool(process::swap_in(pid, &kinds)))
+    });
+    vm.host_function(table, "swapWrite", |vm, _, a| {
+        let (pid, index) = (number(vm, a, 0)? as u32, number(vm, a, 1)? as usize);
+        let data = a.get(2).copied().unwrap_or(Value::UNDEFINED);
+        let Some(bytes) = vm.host_bytes_mut(data) else {
+            return Err(RuntimeError::Type("the page must be a Uint8Array"));
+        };
+        let bytes = bytes.to_vec();
+        Ok(Value::bool(process::swap_write(pid, index, &bytes)))
+    });
     vm.host_function(table, "kill", |vm, _, a| {
         let pid = number(vm, a, 0)? as u32;
         Ok(Value::bool(process::kill(pid)))
@@ -288,6 +325,8 @@ fn install_process(vm: &mut Vm, kernel: Value) {
                 ("heapBytes", info.heap_bytes as f64),
                 ("cpu", info.cpu as f64),
             ]);
+            vm.host_set(object, "swapped", Value::bool(info.swapped));
+            vm.host_set(object, "pages", Value::number(info.resident_pages as f64));
             let name = vm.host_string(&info.name);
             vm.host_set(object, "name", name);
             let state = vm.host_string(info.state.name());

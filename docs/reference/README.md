@@ -10,6 +10,7 @@ Reference for the objects and functions that scripts can use on Leonardo. Start 
 | [filesystem.md](filesystem.md) | The virtual file system and the FAT32, exFAT, ext and NTFS drivers |
 | [process.md](process.md) | `Kernel.process` for the kernel side and the `process` object inside a process |
 | [system-calls.md](system-calls.md) | How process code reaches the kernel, the call numbers and the exceptions of ring 3 |
+| [swap.md](swap.md) | Swapping idle processes out to the swap partition |
 | [scheduler.md](scheduler.md) | The JavaScript scheduler and how to start and control processes |
 | [mantis-modules.md](mantis-modules.md) | `Mantis.require`, the `memory` module and the `debug` module |
 | [mantis-language.md](mantis-language.md) | Language features, globals and what is not supported yet |

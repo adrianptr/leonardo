@@ -6,6 +6,7 @@ import { interrupts } from "./interrupts.js";
 import { Path } from "./vfs.js";
 import { ModuleLoader } from "./modules.js";
 import { files, installServices } from "./services.js";
+import { swap } from "./swap.js";
 
 installServices(interrupts);
 
@@ -51,7 +52,11 @@ export class ProcessScheduler {
 
   // One round, highest priority first and the least recently run first among equals.
   round() {
-    const ready = Kernel.process.list().filter((p) => p.state === "ready");
+    const ready = Kernel.process
+      .list()
+      .filter((p) => p.state === "ready")
+      // A process that is out on the swap area comes back first, or waits for memory.
+      .filter((p) => !p.swapped || swap.in(p.pid));
     ready.sort((a, b) => {
       const x = this.#statsOf(a.pid);
       const y = this.#statsOf(b.pid);
@@ -84,7 +89,23 @@ export class ProcessScheduler {
 
 export const scheduler = new ProcessScheduler(SLICE);
 
-// Starts the rounds, one every few milliseconds.
+// Memory is reclaimed from idle processes when less than this part of it is
+// free, until this part is free again.
+const LOW_WATER = 0.1;
+const HIGH_WATER = 0.2;
+const BALANCE = 100;
+
+// Starts the rounds, one every few milliseconds, and the balance of memory.
 export function startScheduler() {
   setInterval(() => scheduler.round(), TICK);
+  setInterval(() => {
+    if (!swap.available) {
+      return;
+    }
+    swap.sweep();
+    const memory = Kernel.memory.stats();
+    if (memory.freePages < memory.totalPages * LOW_WATER) {
+      swap.reclaim(Math.floor(memory.totalPages * HIGH_WATER));
+    }
+  }, BALANCE);
 }

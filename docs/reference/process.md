@@ -60,6 +60,10 @@ Takes the messages that processes sent to process 0, the kernel, oldest first, a
 
 Sets a script that runs in every process spawned from now on, before the source of the process. The file service uses it to give processes the `fs` object.
 
+### Swapping, Kernel.process.swapKinds, swapPage, swapOut, swapIn and swapWrite
+
+The mechanism behind swapping, see [swap.md](swap.md). `swapKinds(pid)` gives a Uint8Array with a byte per page of the memory of the process, 0 for a page of zeros, 1 for untouched stack and 2 for data, or null when the process cannot be swapped. `swapPage(pid, index)` copies out one page, `swapOut(pid)` gives the memory back to the machine, `swapIn(pid, kinds)` takes memory again at the same addresses and returns false when the machine has none, `swapWrite(pid, index, bytes)` fills one page. A swapped process does not run, a turn asked for it answers `ready` with the error "the process is swapped out" and changes nothing.
+
 ### Kernel.process.kill(pid)
 
 Ends a process, also when it is interrupted in the middle of a built in function. Returns true when it was ended, false when it did not exist or had already ended. Its stack and heap are returned to the machine. What the interrupted native code held on its own stack, a few small blocks, is lost until memory management for processes is finished.
@@ -81,6 +85,8 @@ Returns an array with one entry per process, including the ones that ended.
 | heapBytes | Heap size after its last turn |
 | cpu | Milliseconds of processor time used so far |
 | wake | Milliseconds until the next timer, when set |
+| swapped | True while the memory of the process is out on the swap area |
+| pages | Pages of memory the process holds now, 0 while swapped |
 
 ## Inside a process, the process object
 

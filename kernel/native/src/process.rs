@@ -101,6 +101,10 @@ pub struct Info {
     pub heap_bytes: usize,
     /// Milliseconds of processor time used so far.
     pub cpu: u64,
+    /// The memory of the process is out on the swap area.
+    pub swapped: bool,
+    /// Pages of memory the process holds now.
+    pub resident_pages: usize,
 }
 
 /// What the process itself found out at the end of a turn.
@@ -465,6 +469,105 @@ const MAX_MESSAGE: usize = 8 << 20;
 
 /// Marks where the prelude ends and the source of the process begins.
 const SOURCE_MARK: &str = "\n//@@leonardo-source@@\n";
+
+/// What every page of the memory of a process holds, 0 for zero, 1 for the
+/// paint of the stack and 2 for anything else. None when the process cannot be
+/// swapped out, it ended, has no thread or is out already.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn swap_kinds(pid: u32) -> Option<Vec<u8>> {
+    let _guard = Guard::new();
+    let s = slot(pid)?;
+    if s.ended.is_some() {
+        return None;
+    }
+    s.thread.as_ref()?.page_kinds()
+}
+
+/// The bytes of one page of a process that is still in memory.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn swap_page(pid: u32, index: usize) -> Option<Vec<u8>> {
+    let _guard = Guard::new();
+    slot(pid)?
+        .thread
+        .as_ref()?
+        .read_page(index)
+        .map(<[u8]>::to_vec)
+}
+
+/// Gives the memory of a process back to the machine. The caller has the contents.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn swap_out(pid: u32) -> bool {
+    let _guard = Guard::new();
+    match slot(pid).and_then(|s| s.thread.as_mut()) {
+        Some(thread) if !thread.is_swapped() => {
+            thread.swap_out();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Takes memory again for a swapped process, the pages of kind 2 follow with `swap_write`.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn swap_in(pid: u32, kinds: &[u8]) -> bool {
+    let _guard = Guard::new();
+    slot(pid)
+        .and_then(|s| s.thread.as_mut())
+        .is_some_and(|t| t.swap_in(kinds))
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn swap_write(pid: u32, index: usize, data: &[u8]) -> bool {
+    let _guard = Guard::new();
+    slot(pid)
+        .and_then(|s| s.thread.as_mut())
+        .is_some_and(|t| t.write_page(index, data))
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn swapped(s: &Slot) -> bool {
+    s.thread.as_ref().is_some_and(|t| t.is_swapped())
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn resident_pages(s: &Slot) -> usize {
+    s.thread.as_ref().map_or(0, |t| t.resident_pages())
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn swap_kinds(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn swap_page(_pid: u32, _index: usize) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn swap_out(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn swap_in(_pid: u32, _kinds: &[u8]) -> bool {
+    false
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn swap_write(_pid: u32, _index: usize, _data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn swapped(_s: &Slot) -> bool {
+    false
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn resident_pages(_s: &Slot) -> usize {
+    0
+}
 
 /// Starts the source of a process that is a set of modules, the entry name follows.
 const MODULES_MARK: &str = "//@@leonardo-modules@@ ";
@@ -872,6 +975,11 @@ fn begin_turn(pid: u32, source: Option<&str>) -> Prepared {
         s.source = Some(source.to_string());
     }
     match s.thread.as_deref() {
+        Some(t) if t.is_swapped() => Prepared::Answer(Report {
+            state: State::Ready,
+            error: Some("the process is swapped out".to_string()),
+            wake_in: None,
+        }),
         Some(t) => Prepared::Run(t),
         None => Prepared::Answer(crashed("the process has no thread")),
     }
@@ -1248,6 +1356,8 @@ pub fn list() -> Vec<Info> {
                 wake_in: s.wake_at.map(|at| (at - now).max(0.0)),
                 heap_bytes: s.heap_bytes,
                 cpu: s.cpu_us / 1000,
+                swapped: swapped(s),
+                resident_pages: resident_pages(s),
             })
         })
         .collect()

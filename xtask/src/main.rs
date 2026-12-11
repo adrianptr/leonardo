@@ -551,6 +551,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Block cache hits") {
         return Err("the block cache did not report".into());
     }
+    if !log.contains("Swap out ok") || !log.contains("Swap in ok") {
+        return Err("a process did not go out to the swap area and back".into());
+    }
+    if !log.contains("Swap process answered 188890 20000 7") {
+        return Err("a swapped process lost its data".into());
+    }
     if !log.contains("Process files ok") {
         return Err("a process could not use its files".into());
     }

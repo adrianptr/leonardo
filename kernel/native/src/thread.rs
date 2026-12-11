@@ -192,8 +192,55 @@ impl Thread {
         self.space.as_mut()?.grow_heap(bytes)
     }
 
+    /// What every page of the memory of the process holds, see `AddressSpace::page_kinds`.
+    pub fn page_kinds(&self) -> Option<alloc::vec::Vec<u8>> {
+        let space = self.space.as_ref()?;
+        (!space.is_swapped()).then(|| space.page_kinds(PAINT))
+    }
+
+    pub fn read_page(&self, index: usize) -> Option<&[u8]> {
+        self.space.as_ref()?.read_page(index)
+    }
+
+    /// Gives the memory of the process back to the machine, the caller kept the contents.
+    pub fn swap_out(&mut self) {
+        if let Some(space) = self.space.as_mut() {
+            space.discard();
+            self.stack = 0;
+        }
+    }
+
+    /// Takes memory again for a swapped process, see `AddressSpace::restore`.
+    pub fn swap_in(&mut self, kinds: &[u8]) -> bool {
+        let Some(space) = self.space.as_mut() else {
+            return false;
+        };
+        if !space.restore(kinds, PAINT) {
+            return false;
+        }
+        self.stack = space.first_block();
+        true
+    }
+
+    pub fn write_page(&mut self, index: usize, data: &[u8]) -> bool {
+        self.space
+            .as_mut()
+            .is_some_and(|s| s.write_page(index, data))
+    }
+
+    pub fn is_swapped(&self) -> bool {
+        self.space.as_ref().is_some_and(|s| s.is_swapped())
+    }
+
+    pub fn resident_pages(&self) -> usize {
+        self.space.as_ref().map_or(0, |s| s.resident_pages())
+    }
+
     /// Bytes of the stack that the thread has used so far.
     pub fn stack_used(&self) -> usize {
+        if self.stack == 0 {
+            return 0;
+        }
         let words = self.stack as *const u64;
         let mut untouched = 0;
         // SAFETY: the stack belongs to the thread until it is dropped.

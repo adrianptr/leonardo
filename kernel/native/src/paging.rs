@@ -377,8 +377,12 @@ pub fn kernel_root() -> usize {
 pub struct AddressSpace {
     root: usize,
     tables: alloc::vec::Vec<usize>,
-    /// Blocks of memory the process owns, as physical address and pages.
-    blocks: alloc::vec::Vec<(usize, usize)>,
+    /// Blocks of memory the process owns, as physical address, pages and the
+    /// address they are mapped at. The physical address is 0 while the block
+    /// is swapped out.
+    blocks: alloc::vec::Vec<(usize, usize, usize)>,
+    /// The memory is out on the swap area.
+    swapped: bool,
     /// Pages the heap has after its first one.
     heap_pages: usize,
     /// The most pages the heap may have.
@@ -405,6 +409,7 @@ impl AddressSpace {
             root,
             tables: alloc::vec![root],
             blocks: alloc::vec::Vec::new(),
+            swapped: false,
             heap_pages: 0,
             heap_limit: 0,
             stack: (0, 0),
@@ -423,7 +428,7 @@ impl AddressSpace {
         let physical = memory::alloc_pages(pages)?;
         // SAFETY: the pages are ours.
         unsafe { core::ptr::write_bytes(physical as *mut u8, 0, pages * PAGE_SIZE) };
-        self.blocks.push((physical, pages));
+        self.blocks.push((physical, pages, address));
         for i in 0..pages {
             if !self.map_page(address + i * PAGE_SIZE, physical + i * PAGE_SIZE) {
                 return None;
@@ -501,12 +506,168 @@ impl AddressSpace {
     pub fn pages(&self) -> usize {
         self.blocks.iter().map(|b| b.1).sum()
     }
+
+    /// Pages that sit in memory now, none while the process is swapped out.
+    pub fn resident_pages(&self) -> usize {
+        self.blocks.iter().filter(|b| b.0 != 0).map(|b| b.1).sum()
+    }
+
+    pub fn is_swapped(&self) -> bool {
+        self.swapped
+    }
+
+    /// The block and the offset in it of a page of the whole memory, counted
+    /// block after block.
+    fn locate(&self, index: usize) -> Option<(usize, usize)> {
+        let mut left = index;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if left < block.1 {
+                return Some((i, left));
+            }
+            left -= block.1;
+        }
+        None
+    }
+
+    /// What every page holds, 0 when all zero, 1 when it is all `paint` and 2
+    /// when it has anything else, in the order of `read_page`.
+    pub fn page_kinds(&self, paint: u64) -> alloc::vec::Vec<u8> {
+        let mut kinds = alloc::vec::Vec::new();
+        for &(physical, pages, _) in &self.blocks {
+            for i in 0..pages {
+                let words = (physical + i * PAGE_SIZE) as *const u64;
+                let (mut zero, mut painted) = (true, true);
+                for w in 0..PAGE_SIZE / 8 {
+                    // SAFETY: the block is ours and is not swapped out.
+                    let value = unsafe { words.add(w).read() };
+                    zero &= value == 0;
+                    painted &= value == paint;
+                    if !zero && !painted {
+                        break;
+                    }
+                }
+                kinds.push(if zero {
+                    0
+                } else if painted {
+                    1
+                } else {
+                    2
+                });
+            }
+        }
+        kinds
+    }
+
+    /// The bytes of one page, while the memory is not swapped out.
+    pub fn read_page(&self, index: usize) -> Option<&[u8]> {
+        if self.swapped {
+            return None;
+        }
+        let (block, offset) = self.locate(index)?;
+        let physical = self.blocks[block].0 + offset * PAGE_SIZE;
+        // SAFETY: the page is part of a block that is ours and resident.
+        Some(unsafe { core::slice::from_raw_parts(physical as *const u8, PAGE_SIZE) })
+    }
+
+    fn unmap_page(&mut self, address: usize) {
+        let mut table = self.root;
+        for shift in [39, 30, 21] {
+            // SAFETY: the table is one of ours and the index is masked to 9 bits.
+            let value = unsafe { entry(table, (address >> shift) & 511).read() };
+            if value & PRESENT == 0 {
+                return;
+            }
+            table = (value & ADDRESS) as usize;
+        }
+        // SAFETY: the last level table is one of ours.
+        unsafe { entry(table, (address >> 12) & 511).write(0) };
+    }
+
+    /// Gives the pages of the process back to the machine and unmaps them. The
+    /// tables stay, so `restore` can put the memory back at the same addresses.
+    pub fn discard(&mut self) {
+        if self.swapped {
+            return;
+        }
+        for i in 0..self.blocks.len() {
+            let (physical, pages, address) = self.blocks[i];
+            for p in 0..pages {
+                self.unmap_page(address + p * PAGE_SIZE);
+            }
+            memory::free_pages(physical, pages);
+            self.blocks[i].0 = 0;
+        }
+        self.swapped = true;
+    }
+
+    /// Takes pages again for a swapped memory, maps them where they were and
+    /// fills the pages that were all `paint`. Pages of kind 2 are zero until
+    /// `write_page` fills them. False when the machine has no memory for it,
+    /// nothing changes then.
+    pub fn restore(&mut self, kinds: &[u8], paint: u64) -> bool {
+        if !self.swapped || kinds.len() != self.pages() {
+            return false;
+        }
+        let mut taken: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+        for block in &self.blocks {
+            match memory::alloc_pages(block.1) {
+                Some(physical) => taken.push((physical, block.1)),
+                None => {
+                    for (physical, pages) in taken {
+                        memory::free_pages(physical, pages);
+                    }
+                    return false;
+                }
+            }
+        }
+        let mut index = 0;
+        for (i, &(physical, pages)) in taken.iter().enumerate() {
+            let address = self.blocks[i].2;
+            for p in 0..pages {
+                let at = physical + p * PAGE_SIZE;
+                // SAFETY: the pages are ours.
+                unsafe {
+                    let words = at as *mut u64;
+                    let fill = if kinds[index] == 1 { paint } else { 0 };
+                    for w in 0..PAGE_SIZE / 8 {
+                        words.add(w).write(fill);
+                    }
+                }
+                self.map_page(address + p * PAGE_SIZE, at);
+                index += 1;
+            }
+            self.blocks[i].0 = physical;
+        }
+        self.swapped = false;
+        true
+    }
+
+    /// Fills a page of a memory that was just restored.
+    pub fn write_page(&mut self, index: usize, data: &[u8]) -> bool {
+        if self.swapped || data.len() != PAGE_SIZE {
+            return false;
+        }
+        let Some((block, offset)) = self.locate(index) else {
+            return false;
+        };
+        let physical = self.blocks[block].0 + offset * PAGE_SIZE;
+        // SAFETY: the page is part of a block that is ours and resident.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), physical as *mut u8, PAGE_SIZE) };
+        true
+    }
+
+    /// Where the first block is, which is the stack.
+    pub fn first_block(&self) -> usize {
+        self.blocks.first().map_or(0, |b| b.0)
+    }
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        for &(physical, pages) in &self.blocks {
-            memory::free_pages(physical, pages);
+        for &(physical, pages, _) in &self.blocks {
+            if physical != 0 {
+                memory::free_pages(physical, pages);
+            }
         }
         // The first table is the root, the others come after.
         for &table in &self.tables {
