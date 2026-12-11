@@ -128,7 +128,47 @@ pub fn install(vm: &mut Vm) {
         cpu::disable_irq(irq_number(vm, a)?);
         Ok(Value::UNDEFINED)
     });
+    install_msi(vm, kernel);
     install_process(vm, kernel);
+}
+
+/// Message signaled interrupts. A device writes a data word to an address and
+/// the processor raises the vector that the word names, all raised on the
+/// processor that runs the kernel JavaScript.
+fn install_msi(vm: &mut Vm, kernel: Value) {
+    let msi = vm.host_child(kernel, "msi");
+    // The address a device writes to, or null when the interrupt controllers of the board do not run.
+    vm.host_function(msi, "address", |_, _, _| {
+        Ok(if crate::apic::active() {
+            Value::number((0xFEE0_0000u32 | (crate::apic::local_id() << 12)) as f64)
+        } else {
+            Value::NULL
+        })
+    });
+    // The data word for one of the 16 vectors.
+    vm.host_function(msi, "data", |vm, _, a| {
+        let index = number(vm, a, 0)? as usize;
+        if index >= cpu::MSI_VECTORS {
+            return Err(RuntimeError::Range("msi vector is out of range"));
+        }
+        Ok(Value::number((cpu::MSI_BASE + index) as f64))
+    });
+    vm.host_function(msi, "count", |vm, _, a| {
+        Ok(Value::number(
+            cpu::msi_count(number(vm, a, 0)? as usize) as f64
+        ))
+    });
+    // Sleeps until the count of a vector moves past `seen` or `ms` milliseconds
+    // pass, then returns the count.
+    vm.host_function(msi, "wait", |vm, _, a| {
+        let index = number(vm, a, 0)? as usize;
+        let seen = number(vm, a, 1)? as u64;
+        let deadline = cpu::uptime_ms() + number(vm, a, 2)?;
+        while cpu::msi_count(index) == seen && cpu::uptime_ms() < deadline {
+            cpu::wait_msi(index, seen);
+        }
+        Ok(Value::number(cpu::msi_count(index) as f64))
+    });
 }
 
 fn report_object(vm: &mut Vm, pid: u32, report: &process::Report) -> Value {

@@ -73,6 +73,19 @@ Hardware interrupt lines of the legacy controller, numbered 0 to 15, otherwise a
 | enable(irq) | Lets the line interrupt the processor |
 | disable(irq) | Masks the line |
 
+## Kernel.msi
+
+Message signaled interrupts, for devices on the PCI bus. A device writes a data word to an address and the processor raises the vector that the word names, on the processor that runs the kernel JavaScript. There are 16 vectors, numbered 0 to 15, and they need the interrupt controllers of the board (otherwise `address()` gives null).
+
+| Function | Does |
+| --- | --- |
+| address() | The address a device writes to, or null |
+| data(index) | The data word of one vector |
+| count(index) | How many times the vector was raised |
+| wait(index, seen, ms) | Sleeps the processor until the count passes `seen` or `ms` milliseconds go by, returns the count |
+
+`PciDevice.enableMsix(count, first)` fills the table of a device, entry i raises vector first plus i.
+
 ## Events
 
 When an interrupt happens the native handler only queues an event. The main loop then calls `Kernel.dispatch(vector, data)` if the system defined it.

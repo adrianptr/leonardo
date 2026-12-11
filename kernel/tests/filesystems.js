@@ -3,6 +3,7 @@
 
 import { Bytes, Utf8 } from "../bytes.js";
 import { scan } from "../disks.js";
+import { storage } from "../storage.js";
 import { vfs } from "../vfs.js";
 
 const MARKER = "LEONARDO-TEST";
@@ -190,3 +191,11 @@ class DiskTests {
 
 scan.onDisk.push(DiskTests.disk);
 scan.onVolume.push(DiskTests.volume);
+
+// The disk should have used interrupts for its answers, the count shows it.
+scan.onDone.push(() => {
+  const disk = storage.devices[0];
+  if (disk && DiskTests.isTestDisk(disk)) {
+    console.log("Storage interrupts", disk.interrupts ? "msix " + Kernel.msi.count(disk.vector) : "polling");
+  }
+});

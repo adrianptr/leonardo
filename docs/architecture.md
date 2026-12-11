@@ -74,7 +74,7 @@ Every layer of ring 0 talks only to the one below it. Processes in ring 3 reach 
 
 ### How a driver works
 
-A driver is a JavaScript class that extends a common interface and touches the hardware only through `Kernel.device`, which checks every access against the regions registered for that device. The driver waits for the disk by polling today.
+A driver is a JavaScript class that extends a common interface and touches the hardware only through `Kernel.device`, which checks every access against the regions registered for that device. The disk answers with a message signaled interrupt and the driver sleeps until it arrives, the caller still waits for the result.
 
 ![A file read through the drivers](diagrams/drivers.svg)
 

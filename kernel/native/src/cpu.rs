@@ -568,6 +568,39 @@ extern "x86-interrupt" fn device_interrupt<const IRQ: u8>(_frame: InterruptFrame
     end_of_interrupt(IRQ);
 }
 
+/// First of the interrupt vectors that devices raise with message signaled
+/// interrupts, and how many there are.
+pub const MSI_BASE: usize = 0x50;
+pub const MSI_VECTORS: usize = 16;
+
+static MSI_COUNTS: [AtomicU64; MSI_VECTORS] = [const { AtomicU64::new(0) }; MSI_VECTORS];
+
+extern "x86-interrupt" fn msi_interrupt<const INDEX: usize>(_frame: InterruptFrame) {
+    MSI_COUNTS[INDEX].fetch_add(1, Ordering::Release);
+    crate::apic::end_of_interrupt();
+}
+
+/// How many times a message signaled interrupt arrived.
+pub fn msi_count(index: usize) -> u64 {
+    MSI_COUNTS
+        .get(index)
+        .map_or(0, |count| count.load(Ordering::Acquire))
+}
+
+/// Sleeps the processor until an interrupt arrives, unless the count of an
+/// interrupt already moved past `seen`. Any interrupt ends the sleep, so the
+/// caller checks again.
+pub fn wait_msi(index: usize, seen: u64) {
+    disable_interrupts();
+    if msi_count(index) == seen {
+        // SAFETY: `sti` takes effect after the next instruction, so no interrupt
+        // can slip in between it and `hlt`.
+        unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+    } else {
+        enable_interrupts();
+    }
+}
+
 /// Silences the local APIC timer that the firmware may have left running.
 fn mask_firmware_timer() {
     const IA32_APIC_BASE: u32 = 0x1B;
@@ -588,6 +621,12 @@ fn mask_firmware_timer() {
             register.write_volatile(register.read_volatile() | 0x10000);
         }
     }
+}
+
+macro_rules! msi_gates {
+    ($($index:literal),*) => {
+        $( set_gate(MSI_BASE + $index, msi_interrupt::<$index> as *const () as usize, 0); )*
+    };
 }
 
 macro_rules! irq_gates {
@@ -679,6 +718,7 @@ fn init_idt() {
         0,
     );
     irq_gates!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15);
+    msi_gates!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     load_idt();
 }
 

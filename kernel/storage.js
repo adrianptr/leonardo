@@ -76,11 +76,17 @@ const HEADER = 0x400;
 const STATUS = 0x410;
 const DATA = 0x1000;
 const MAX_SECTORS = 8;
+// How long one sleep for an answer of the disk may last, in milliseconds.
+const WAIT_MS = 50;
+const WAITS = 100;
 
 // A disk of virtual machines and many servers, reached through the PCI bus.
 // Requests are synchronous for now, the driver polls the used ring until the
 // device answers.
 export class VirtioDisk extends BlockDevice {
+  // The next free vector of Kernel.msi, every disk with interrupts takes one.
+  static nextVector = 0;
+
   constructor(name, pci) {
     super(name, 0);
     this.pci = pci;
@@ -133,6 +139,9 @@ export class VirtioDisk extends BlockDevice {
       return false;
     }
     this.pci.enable();
+    // The answers of the disk raise an interrupt when the machine allows it.
+    this.vector = VirtioDisk.nextVector;
+    this.interrupts = this.pci.enableMsix(1, this.vector) === 1;
     const common = regs.common;
     const w8 = (o, v) => Kernel.device.write8(common + o, v);
     const w16 = (o, v) => Kernel.device.write16(common + o, v);
@@ -164,6 +173,15 @@ export class VirtioDisk extends BlockDevice {
     VirtioDisk.write64(common + 32, this.memory);
     VirtioDisk.write64(common + 40, this.memory + AVAIL);
     VirtioDisk.write64(common + 48, this.memory + USED);
+    if (this.interrupts) {
+      // No vector for changes of the configuration, vector 0 of the table for the queue.
+      w16(16, 0xffff);
+      w16(26, 0);
+      this.interrupts = Kernel.device.read16(common + 26) === 0;
+    }
+    if (this.interrupts) {
+      VirtioDisk.nextVector++;
+    }
     w16(28, 1);
     this.notifyAt = regs.notify + Kernel.device.read16(common + 30) * regs.multiplier;
     w8(20, 15);
@@ -198,8 +216,11 @@ export class VirtioDisk extends BlockDevice {
     w16(m + AVAIL + 4 + (this.availIndex % this.size) * 2, 0);
     this.availIndex = (this.availIndex + 1) & 0xffff;
     w16(m + AVAIL + 2, this.availIndex);
+    // The count is read before the notification so an answer cannot be missed.
+    let seen = this.interrupts ? Kernel.msi.count(this.vector) : 0;
     w16(this.notifyAt, 0);
-    for (let spin = 0; spin < 2000000; spin++) {
+    const limit = this.interrupts ? WAITS : 2000000;
+    for (let spin = 0; spin < limit; spin++) {
       if (Kernel.device.read16(m + USED + 2) !== this.usedIndex) {
         this.usedIndex = (this.usedIndex + 1) & 0xffff;
         const status = Kernel.device.read8(m + STATUS);
@@ -207,6 +228,10 @@ export class VirtioDisk extends BlockDevice {
           throw new Error("storage request failed with status " + status);
         }
         return;
+      }
+      if (this.interrupts) {
+        // Sleeps until the disk answers, or up to 50 ms in case an answer got lost.
+        seen = Kernel.msi.wait(this.vector, seen, WAIT_MS);
       }
     }
     throw new Error("storage request timed out");

@@ -27,7 +27,7 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 - `device.read(sector, count)` returns a Uint8Array.
 - `device.write(sector, data)` writes a whole number of sectors.
 
-A driver extends the class and implements `readSectors` and `writeSectors`. `VirtioDisk` is the first one. Longer requests are split into pieces of 8 sectors and the driver waits for the answer by polling, interrupts come later. `storage.probe()` finds the disks and fills `storage.devices`.
+A driver extends the class and implements `readSectors` and `writeSectors`. `VirtioDisk` is the first one. Longer requests are split into pieces of 8 sectors and the driver sleeps until the disk raises its interrupt (MSI-X, entry 0 of the table of the device, `Kernel.msi`) and goes back to polling when the machine has no such interrupts. The caller still waits for the answer, a request that lets other work run in the meantime needs an asynchronous file system and is left for later. `storage.probe()` finds the disks and fills `storage.devices`.
 
 ## Partitions
 

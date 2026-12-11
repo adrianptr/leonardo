@@ -70,6 +70,36 @@ export class PciDevice {
     return list;
   }
 
+  // Sets up message signaled interrupts with the table of the device. Entry i
+  // of the table raises vector first + i of Kernel.msi. Returns how many entries
+  // were set up, 0 when the device or the machine does not offer them.
+  enableMsix(count, first) {
+    const address = Kernel.msi.address();
+    const cap = this.capabilities().find((c) => c.id === 0x11);
+    if (address === null || !cap) {
+      return 0;
+    }
+    const control = this.read16(cap.offset + 2);
+    const size = (control & 0x7ff) + 1;
+    const table = this.read32(cap.offset + 4);
+    const base = this.bar(table & 7) + ((table & 0xfffffff8) >>> 0);
+    if (!Kernel.device.mapRegisters(base, size * 16)) {
+      return 0;
+    }
+    const used = Math.min(size, count);
+    for (let i = 0; i < size; i++) {
+      const at = base + i * 16;
+      Kernel.device.write32(at, address);
+      Kernel.device.write32(at + 4, 0);
+      Kernel.device.write32(at + 8, i < used ? Kernel.msi.data(first + i) : 0);
+      // Bit 0 of the control word masks the entry.
+      Kernel.device.write32(at + 12, i < used ? 0 : 1);
+    }
+    // Enable the table and leave the function unmasked.
+    this.write16(cap.offset + 2, (control | 0x8000) & ~0x4000);
+    return used;
+  }
+
   // The address a base address register points at, or 0 when the firmware
   // left it empty. Input and output ranges are not supported.
   bar(index) {
@@ -77,7 +107,7 @@ export class PciDevice {
     if (low & 1) {
       return 0;
     }
-    let address = low & 0xfffffff0;
+    let address = (low & 0xfffffff0) >>> 0;
     if (((low >>> 1) & 3) === 2) {
       address += this.read32(0x14 + index * 4) * 4294967296;
     }

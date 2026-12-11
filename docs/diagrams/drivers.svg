@@ -78,10 +78,10 @@
       <text class="accent-text" x="464" y="276">The result goes back</text>
       <text class="accent-text" x="464" y="292">the same way</text>
       <rect class="box-soft" x="488" y="320" width="216" height="104" rx="8"/>
-      <text class="title" x="504" y="344">The wait is polling today</text>
-      <text class="text" x="504" y="368">The driver checks the ring</text>
-      <text class="text" x="504" y="388">of answers in a loop.</text>
-      <text class="text" x="504" y="408">Interrupts come later.</text>
+      <text class="title" x="504" y="344">The wait is an interrupt</text>
+      <text class="text" x="504" y="368">The disk raises MSI-X and the</text>
+      <text class="text" x="504" y="388">driver sleeps until it comes.</text>
+      <text class="text" x="504" y="408">The caller still waits.</text>
       <rect class="box" x="488" y="24" width="216" height="232" rx="8"/>
       <text class="title" x="504" y="48">The classes</text>
       <text class="accent-text" x="504" y="76">BlockDevice</text>
