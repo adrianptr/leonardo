@@ -20,31 +20,13 @@ const SUPPORTED_INCOMPAT =
   0x2000 | // checksum seed
   0x4000; // large directories
 
-function u16(b, o) {
-  return b[o] | (b[o + 1] << 8);
-}
-
-function u32(b, o) {
-  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-}
-
-function u64(b, o) {
-  return u32(b, o + 4) * 4294967296 + u32(b, o);
-}
-
-function text(bytes, from, to) {
-  let out = "";
-  for (let i = from; i < to && bytes[i] !== 0; i++) {
-    out += String.fromCharCode(bytes[i]);
-  }
-  return out;
-}
-
 const TYPES = { 0x4000: "directory", 0x8000: "file", 0xa000: "symlink" };
 
-class Ext {
+const { u16, u32 } = Bytes;
+
+class Ext extends Volume {
   constructor(device, sb) {
-    this.device = device;
+    super(device);
     this.blockSize = 1024 << u32(sb, 24);
     this.sectorsPerBlock = this.blockSize / SECTOR;
     this.blocksPerGroup = u32(sb, 32);
@@ -60,7 +42,7 @@ class Ext {
     this.groupCache = new Map();
     this.info = {
       type: "ext" + (this.incompat & 0x40 ? "4" : "2"),
-      label: text(sb, 120, 136),
+      label: Bytes.ascii(sb, 120, 136),
       readOnly: true,
       blocks,
       needsRecovery: (this.incompat & 0x4) !== 0,
@@ -74,7 +56,7 @@ class Ext {
       if (this.cache.size >= 256) {
         this.cache.clear();
       }
-      data = Storage.read(this.device, number * this.sectorsPerBlock, this.sectorsPerBlock);
+      data = this.device.read(number * this.sectorsPerBlock, this.sectorsPerBlock);
       this.cache.set(number, data);
     }
     return data;
@@ -203,7 +185,7 @@ class Ext {
         continue;
       }
       const length = Math.min(e.length, total - e.first);
-      const data = Storage.read(this.device, e.start * this.sectorsPerBlock, length * this.sectorsPerBlock);
+      const data = this.device.read(e.start * this.sectorsPerBlock, length * this.sectorsPerBlock);
       const at = e.first * this.blockSize;
       out.set(data.slice(0, Math.min(data.length, node.size - at)), at);
     }
@@ -232,7 +214,7 @@ class Ext {
   }
 
   decode(bytes) {
-    return Vfs.decode(bytes);
+    return Utf8.decode(bytes);
   }
 
   link(node) {
@@ -315,34 +297,18 @@ class Ext {
     }
     return this.link(node);
   }
-
-  write() {
-    throw new Error("the ext driver is read only");
-  }
-
-  mkdir() {
-    throw new Error("the ext driver is read only");
-  }
-
-  remove() {
-    throw new Error("the ext driver is read only");
-  }
-
-  rename() {
-    throw new Error("the ext driver is read only");
-  }
-
-  flush() {}
 }
 
-Vfs.register({
-  name: "ext",
+class ExtDriver extends FileSystemDriver {
+  constructor() {
+    super("ext");
+  }
 
   mount(device) {
     if (device.sectors < 4) {
       return null;
     }
-    const sb = Storage.read(device, 2, 2);
+    const sb = device.read(2, 2);
     if (u16(sb, 56) !== MAGIC) {
       return null;
     }
@@ -354,5 +320,7 @@ Vfs.register({
       return null;
     }
     return new Ext(device, sb);
-  },
-});
+  }
+}
+
+Vfs.register(new ExtDriver());

@@ -7,34 +7,9 @@ const ENTRY = 32;
 const LAST = 0xfffffff8;
 const BAD_CHARS = '\\/:*?"<>|';
 
-function u16(b, o) {
-  return b[o] | (b[o + 1] << 8);
-}
-
-function u32(b, o) {
-  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-}
-
-function u64(b, o) {
-  return u32(b, o + 4) * 4294967296 + u32(b, o);
-}
-
-function put16(b, o, v) {
-  b[o] = v & 0xff;
-  b[o + 1] = (v >>> 8) & 0xff;
-}
-
-function put32(b, o, v) {
-  put16(b, o, v & 0xffff);
-  put16(b, o + 2, (v >>> 16) & 0xffff);
-}
-
-function put64(b, o, v) {
-  put32(b, o, v >>> 0);
-  put32(b, o + 4, Math.floor(v / 4294967296));
-}
-
 // Time stamps are a date in the high half and a time in the low half.
+
+const { u16, u32, u64, put16, put32, put64 } = Bytes;
 function stamp(date) {
   const year = Math.max(date.getFullYear(), 1980);
   const d = ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
@@ -62,9 +37,9 @@ function checkName(name) {
   }
 }
 
-class ExFat {
+class ExFat extends Volume {
   constructor(device, boot) {
-    this.device = device;
+    super(device);
     this.fatOffset = u32(boot, 80);
     this.heapOffset = u32(boot, 88);
     this.clusters = u32(boot, 92);
@@ -77,7 +52,7 @@ class ExFat {
     this.bitmapCache = new Map();
     this.bitmapDirty = new Set();
     this.hint = 0;
-    this.info = { type: "exfat", label: "", sectors: u64(boot, 72) };
+    this.info = { type: "exfat", label: "", readOnly: false, sectors: u64(boot, 72) };
   }
 
   // Looks in the root folder for the bitmap, the upcase table and the label.
@@ -154,7 +129,7 @@ class ExFat {
       if (this.cache.size > 256 && this.dirty.size === 0) {
         this.cache.clear();
       }
-      sector = Storage.read(this.device, this.fatOffset + index, 1);
+      sector = this.device.read(this.fatOffset + index, 1);
       this.cache.set(index, sector);
     }
     return sector;
@@ -178,7 +153,7 @@ class ExFat {
         this.bitmapCache.clear();
       }
       const first = this.clusterSector(this.bitmapCluster) + index;
-      sector = Storage.read(this.device, first, 1);
+      sector = this.device.read(first, 1);
       this.bitmapCache.set(index, sector);
     }
     return sector;
@@ -202,11 +177,11 @@ class ExFat {
 
   commit() {
     for (const index of this.dirty) {
-      Storage.write(this.device, this.fatOffset + index, this.cache.get(index));
+      this.device.write(this.fatOffset + index, this.cache.get(index));
     }
     this.dirty.clear();
     for (const index of this.bitmapDirty) {
-      Storage.write(this.device, this.clusterSector(this.bitmapCluster) + index, this.bitmapCache.get(index));
+      this.device.write(this.clusterSector(this.bitmapCluster) + index, this.bitmapCache.get(index));
     }
     this.bitmapDirty.clear();
   }
@@ -264,7 +239,7 @@ class ExFat {
     const out = new Uint8Array(chain.length * this.clusterBytes);
     let at = 0;
     for (const run of this.runs(chain)) {
-      out.set(Storage.read(this.device, this.clusterSector(run.first), run.count * this.sectorsPerCluster), at);
+      out.set(this.device.read(this.clusterSector(run.first), run.count * this.sectorsPerCluster), at);
       at += run.count * this.clusterBytes;
     }
     return out;
@@ -277,7 +252,7 @@ class ExFat {
     let at = 0;
     for (const run of this.runs(chain)) {
       const bytes = run.count * this.clusterBytes;
-      Storage.write(this.device, this.clusterSector(run.first), padded.slice(at, at + bytes));
+      this.device.write(this.clusterSector(run.first), padded.slice(at, at + bytes));
       at += bytes;
     }
   }
@@ -291,9 +266,9 @@ class ExFat {
       const sector = this.clusterSector(cluster) + Math.floor((pos % this.clusterBytes) / SECTOR);
       const from = pos % SECTOR;
       const n = Math.min(SECTOR - from, end - pos);
-      const data = Storage.read(this.device, sector, 1);
+      const data = this.device.read(sector, 1);
       data.set(bytes.slice(pos - offset, pos - offset + n), from);
-      Storage.write(this.device, sector, data);
+      this.device.write(sector, data);
       pos += n;
     }
   }
@@ -633,11 +608,13 @@ class ExFat {
   }
 }
 
-Vfs.register({
-  name: "exfat",
+class ExFatDriver extends FileSystemDriver {
+  constructor() {
+    super("exfat");
+  }
 
   mount(device) {
-    const boot = Storage.read(device, 0, 1);
+    const boot = device.read(0, 1);
     if (boot[510] !== 0x55 || boot[511] !== 0xaa || String.fromCharCode(...boot.slice(3, 11)) !== "EXFAT   ") {
       return null;
     }
@@ -646,5 +623,7 @@ Vfs.register({
     }
     const volume = new ExFat(device, boot);
     return volume.setUp() ? volume : null;
-  },
-});
+  }
+}
+
+Vfs.register(new ExFatDriver());

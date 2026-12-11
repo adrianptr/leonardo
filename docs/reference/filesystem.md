@@ -1,6 +1,6 @@
 # File systems
 
-Volumes are reached through the virtual file system in `kernel/vfs.js`. A file system driver registers itself with `Vfs.register` and offers `mount(device)`, which returns a volume or null when the device is not in its format. Paths always start with a slash and use slashes between names.
+Volumes are reached through the virtual file system in `kernel/vfs.js`. A file system driver extends `FileSystemDriver`, registers an instance with `Vfs.register` and implements `mount(device)`, which returns a volume or null when the device is not in its format. A volume extends `Volume`, which refuses every change by default, so a read only format only needs `stat`, `list` and `read`. UTF-8 conversion is in the `Utf8` class. Paths always start with a slash and use slashes between names.
 
 ## Vfs
 
@@ -14,7 +14,6 @@ Volumes are reached through the virtual file system in `kernel/vfs.js`. A file s
 | `Vfs.writeFile(path, data)` | Creates or replaces a file, data is a Uint8Array or a text stored as UTF-8 |
 | `Vfs.mkdir(path)`, `Vfs.remove(path)`, `Vfs.rename(from, to)` | Folder and name changes, a folder must be empty to be removed |
 | `Vfs.exists(path)` | True when something is there |
-| `Vfs.encode(text)`, `Vfs.decode(bytes)` | UTF-8 conversion |
 
 The volume with the longest matching mount path serves a request. Moving files between volumes is not supported yet.
 

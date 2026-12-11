@@ -1,10 +1,10 @@
 # Input
 
-`kernel/input.js` is the PS/2 keyboard and mouse driver, written in JavaScript. It is loaded after `kernel/boot.js` and registers its handlers with `onInterrupt`.
+`kernel/input.js` is the PS/2 keyboard and mouse driver, written in JavaScript. It is loaded after `kernel/boot.js` and registers its handlers with `Interrupts.on(irq, handler)`. The code is organized in classes, `Ps2Controller`, `Keyboard`, `Mouse`, `KeyboardLayout` and `InputManager`, and `Input` is the manager.
 
 ## Keyboard
 
-The driver decodes scancode set 1, including the 0xE0 prefix, and tracks shift, ctrl, alt and caps lock. Layouts are tables of overrides on top of the US layout. `Input.setLayout("it")` selects the Italian one.
+The driver decodes scancode set 1, including the 0xE0 prefix, and tracks shift, ctrl, alt and caps lock. Layouts are tables of overrides on top of the US layout. `Input.setLayout("it")` selects the Italian one and `Input.layout.name` tells which is active.
 
 ## Mouse
 

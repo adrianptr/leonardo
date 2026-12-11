@@ -2,189 +2,189 @@
 // are mounted on paths and every other part of the system goes through the
 // functions here, so it never needs to know which format a volume has.
 //
-// A driver has a name and a mount(device) function that returns a volume or
-// null when the device is not in its format. A volume offers
-//   stat(parts), list(parts), read(parts), write(parts, data), mkdir(parts),
-//   remove(parts), rename(from, to) and info
-// where parts is the path as a list of names.
+// A driver extends FileSystemDriver and turns a block device into a Volume,
+// or returns null when the device is not in its format. A volume extends
+// Volume. Paths inside a volume are lists of names.
 
-const drivers = [];
-const mounts = [];
+// The interface every mounted volume offers. A read only format implements
+// stat, list and read, the changes are refused here unless it overrides them.
+class Volume {
+  constructor(device) {
+    this.device = device;
+    this.info = { type: "unknown", label: "", readOnly: true };
+  }
 
-// Turns a path into a list of names, resolving "." and "..".
-function split(path) {
-  if (typeof path !== "string" || path[0] !== "/") {
-    throw new TypeError("a path must be a text that starts with a slash");
+  // Returns { name, type, size, modified } or null when nothing is there.
+  stat() {
+    throw new Error("this volume cannot be looked at");
   }
-  const parts = [];
-  for (const name of path.split("/")) {
-    if (name === "" || name === ".") {
-      continue;
-    }
-    if (name === "..") {
-      parts.pop();
-    } else {
-      parts.push(name);
-    }
+
+  list() {
+    throw new Error("this volume cannot list folders");
   }
-  return parts;
+
+  read() {
+    throw new Error("this volume cannot be read");
+  }
+
+  write() {
+    throw new Error("the " + this.info.type + " driver is read only");
+  }
+
+  mkdir() {
+    throw new Error("the " + this.info.type + " driver is read only");
+  }
+
+  remove() {
+    throw new Error("the " + this.info.type + " driver is read only");
+  }
+
+  rename() {
+    throw new Error("the " + this.info.type + " driver is read only");
+  }
+
+  // Writes whatever is still waiting in memory.
+  flush() {}
 }
 
-function join(parts) {
-  return "/" + parts.join("/");
+class FileSystemDriver {
+  constructor(name) {
+    this.name = name;
+  }
+
+  // Returns a Volume for the device, or null when it is not in this format.
+  mount() {
+    return null;
+  }
 }
 
-// Finds the volume with the longest mount path that is a prefix of the path.
-function resolve(path) {
-  const parts = split(path);
-  let best = null;
-  for (const mount of mounts) {
-    const prefix = mount.parts;
-    if (prefix.length > parts.length || (best && prefix.length <= best.parts.length)) {
-      continue;
+// Paths are texts that start with a slash.
+class Path {
+  // Turns a path into a list of names, resolving "." and "..".
+  static split(path) {
+    if (typeof path !== "string" || path[0] !== "/") {
+      throw new TypeError("a path must be a text that starts with a slash");
     }
-    let same = true;
-    for (let i = 0; i < prefix.length; i++) {
-      if (prefix[i] !== parts[i]) {
-        same = false;
-        break;
+    const parts = [];
+    for (const name of path.split("/")) {
+      if (name === "" || name === ".") {
+        continue;
+      }
+      if (name === "..") {
+        parts.pop();
+      } else {
+        parts.push(name);
       }
     }
-    if (same) {
-      best = mount;
-    }
+    return parts;
   }
-  if (!best) {
-    throw new Error("nothing is mounted for " + path);
+
+  static join(parts) {
+    return "/" + parts.join("/");
   }
-  return { volume: best.volume, rest: parts.slice(best.parts.length) };
 }
 
-const Vfs = {
-  mounts,
-  drivers,
+class VirtualFileSystem {
+  constructor() {
+    this.mounts = [];
+    this.drivers = [];
+  }
 
   register(driver) {
-    drivers.push(driver);
-  },
+    this.drivers.push(driver);
+  }
+
+  // Finds the volume with the longest mount path that is a prefix of the path.
+  #resolve(path) {
+    const parts = Path.split(path);
+    let best = null;
+    for (const mount of this.mounts) {
+      const prefix = mount.parts;
+      if (prefix.length > parts.length || (best && prefix.length <= best.parts.length)) {
+        continue;
+      }
+      if (prefix.every((name, i) => name === parts[i])) {
+        best = mount;
+      }
+    }
+    if (!best) {
+      throw new Error("nothing is mounted for " + path);
+    }
+    return { volume: best.volume, rest: parts.slice(best.parts.length) };
+  }
 
   // Mounts the volume found on a device, returns it.
   mount(path, device) {
-    const parts = split(path);
-    for (const mount of mounts) {
-      if (join(mount.parts) === join(parts)) {
-        throw new Error(path + " is already a mount point");
-      }
+    const parts = Path.split(path);
+    if (this.mounts.some((m) => m.path === Path.join(parts))) {
+      throw new Error(path + " is already a mount point");
     }
-    for (const driver of drivers) {
+    for (const driver of this.drivers) {
       const volume = driver.mount(device);
       if (volume) {
-        mounts.push({ parts, path: join(parts), volume, device, driver: driver.name });
+        this.mounts.push({ parts, path: Path.join(parts), volume, device, driver: driver.name });
         return volume;
       }
     }
     throw new Error("no file system driver knows the format of " + device.name);
-  },
+  }
 
   unmount(path) {
-    const at = join(split(path));
-    const index = mounts.findIndex((m) => m.path === at);
+    const at = Path.join(Path.split(path));
+    const index = this.mounts.findIndex((m) => m.path === at);
     if (index < 0) {
       throw new Error(path + " is not a mount point");
     }
-    mounts[index].volume.flush();
-    mounts.splice(index, 1);
-  },
+    this.mounts[index].volume.flush();
+    this.mounts.splice(index, 1);
+  }
 
-  // Returns { name, type, size } or null when nothing is there.
   stat(path) {
-    const { volume, rest } = resolve(path);
+    const { volume, rest } = this.#resolve(path);
     return volume.stat(rest);
-  },
+  }
 
   list(path) {
-    const { volume, rest } = resolve(path);
+    const { volume, rest } = this.#resolve(path);
     return volume.list(rest);
-  },
+  }
 
   readFile(path) {
-    const { volume, rest } = resolve(path);
+    const { volume, rest } = this.#resolve(path);
     return volume.read(rest);
-  },
+  }
 
   // Data is a Uint8Array or a text, text is stored as UTF-8.
   writeFile(path, data) {
-    const { volume, rest } = resolve(path);
-    volume.write(rest, typeof data === "string" ? Vfs.encode(data) : data);
-  },
+    const { volume, rest } = this.#resolve(path);
+    volume.write(rest, typeof data === "string" ? Utf8.encode(data) : data);
+  }
 
   mkdir(path) {
-    const { volume, rest } = resolve(path);
+    const { volume, rest } = this.#resolve(path);
     volume.mkdir(rest);
-  },
+  }
 
   remove(path) {
-    const { volume, rest } = resolve(path);
+    const { volume, rest } = this.#resolve(path);
     volume.remove(rest);
-  },
+  }
 
   rename(from, to) {
-    const a = resolve(from);
-    const b = resolve(to);
+    const a = this.#resolve(from);
+    const b = this.#resolve(to);
     if (a.volume !== b.volume) {
       throw new Error("cannot move files between volumes yet");
     }
     a.volume.rename(a.rest, b.rest);
-  },
+  }
 
   exists(path) {
-    return Vfs.stat(path) !== null;
-  },
+    return this.stat(path) !== null;
+  }
+}
 
-  encode(text) {
-    const bytes = [];
-    for (const ch of text) {
-      let c = ch.codePointAt(0);
-      if (c < 0x80) {
-        bytes.push(c);
-      } else if (c < 0x800) {
-        bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-      } else if (c < 0x10000) {
-        bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      } else {
-        bytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      }
-    }
-    return new Uint8Array(bytes);
-  },
-
-  decode(bytes) {
-    let text = "";
-    for (let i = 0; i < bytes.length; ) {
-      const b = bytes[i];
-      let c;
-      let n;
-      if (b < 0x80) {
-        c = b;
-        n = 1;
-      } else if (b >= 0xf0) {
-        c = ((b & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
-        n = 4;
-      } else if (b >= 0xe0) {
-        c = ((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
-        n = 3;
-      } else if (b >= 0xc0) {
-        c = ((b & 31) << 6) | (bytes[i + 1] & 63);
-        n = 2;
-      } else {
-        c = 0xfffd;
-        n = 1;
-      }
-      text += String.fromCodePoint(c);
-      i += n;
-    }
-    return text;
-  },
-};
-
-globalThis.Vfs = Vfs;
+globalThis.Volume = Volume;
+globalThis.FileSystemDriver = FileSystemDriver;
+globalThis.Path = Path;
+globalThis.Vfs = new VirtualFileSystem();

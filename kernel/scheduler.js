@@ -7,36 +7,38 @@
 const SLICE = 4;
 const TICK = 5;
 
-const stats = new Map();
+class ProcessScheduler {
+  #stats = new Map();
 
-function statsOf(pid) {
-  let s = stats.get(pid);
-  if (!s) {
-    s = { runs: 0, last: 0, priority: 0 };
-    stats.set(pid, s);
+  constructor(slice) {
+    this.slice = slice;
   }
-  return s;
-}
 
-const Scheduler = {
-  slice: SLICE,
+  #statsOf(pid) {
+    let s = this.#stats.get(pid);
+    if (!s) {
+      s = { runs: 0, last: 0, priority: 0 };
+      this.#stats.set(pid, s);
+    }
+    return s;
+  }
 
   spawn(name, source, options = {}) {
     const pid = Kernel.process.spawn(name, source, options);
-    statsOf(pid).priority = options.priority || 0;
+    this.#statsOf(pid).priority = options.priority || 0;
     return pid;
-  },
+  }
 
   setPriority(pid, priority) {
-    statsOf(pid).priority = priority;
-  },
+    this.#statsOf(pid).priority = priority;
+  }
 
   // One round, highest priority first and the least recently run first among equals.
   round() {
     const ready = Kernel.process.list().filter((p) => p.state === "ready");
     ready.sort((a, b) => {
-      const x = statsOf(a.pid);
-      const y = statsOf(b.pid);
+      const x = this.#statsOf(a.pid);
+      const y = this.#statsOf(b.pid);
       return y.priority - x.priority || x.last - y.last;
     });
     // One process per processor at the same time, in groups the size of the machine.
@@ -45,11 +47,11 @@ const Scheduler = {
     for (let i = 0; i < ready.length; i += width) {
       const group = ready.slice(i, i + width);
       for (const p of group) {
-        const s = statsOf(p.pid);
+        const s = this.#statsOf(p.pid);
         s.runs++;
         s.last = Kernel.ticks();
       }
-      const results = Kernel.process.runAll(group.map((p) => p.pid + ":" + SLICE).join(","));
+      const results = Kernel.process.runAll(group.map((p) => p.pid + ":" + this.slice).join(","));
       results.forEach((result, k) => {
         if (result && result.state === "crashed") {
           console.log("Process", group[k].pid, group[k].name, "crashed,", result.error);
@@ -57,13 +59,14 @@ const Scheduler = {
       });
     }
     return ready.length;
-  },
+  }
 
   stats(pid) {
-    return statsOf(pid);
-  },
-};
+    return this.#statsOf(pid);
+  }
+}
 
+const Scheduler = new ProcessScheduler(SLICE);
 globalThis.Scheduler = Scheduler;
 
 setInterval(() => Scheduler.round(), TICK);

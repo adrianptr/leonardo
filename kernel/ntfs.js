@@ -7,31 +7,9 @@ const SECTOR = 512;
 const ROOT = 5;
 const MAX_RECORD = 64 * 1024;
 
-function u16(b, o) {
-  return b[o] | (b[o + 1] << 8);
-}
-
-function u32(b, o) {
-  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-}
-
-function u48(b, o) {
-  return u32(b, o) + u16(b, o + 4) * 4294967296;
-}
-
-function u64(b, o) {
-  return u32(b, o) + u32(b, o + 4) * 4294967296;
-}
-
-function utf16(b, from, length) {
-  let text = "";
-  for (let i = 0; i < length; i++) {
-    text += String.fromCharCode(u16(b, from + i * 2));
-  }
-  return text;
-}
-
 // Records and index blocks keep the last two bytes of every sector in a table.
+
+const { u16, u32, u48, u64, utf16 } = Bytes;
 function fixups(buf) {
   const at = u16(buf, 4);
   const count = u16(buf, 6);
@@ -89,9 +67,9 @@ function fileTime(value) {
   return value === 0 ? null : new Date(value / 10000 - 11644473600000);
 }
 
-class Ntfs {
+class Ntfs extends Volume {
   constructor(device, boot) {
-    this.device = device;
+    super(device);
     const spc = boot[13];
     this.clusterBytes = SECTOR * (spc > 0x80 ? Math.pow(2, 256 - spc) : spc);
     this.sectorsPerCluster = this.clusterBytes / SECTOR;
@@ -109,7 +87,7 @@ class Ntfs {
   readBytes(offset, length) {
     const first = Math.floor(offset / SECTOR);
     const last = Math.ceil((offset + length) / SECTOR);
-    const data = Storage.read(this.device, first, last - first);
+    const data = this.device.read(first, last - first);
     const from = offset - first * SECTOR;
     return data.slice(from, from + length);
   }
@@ -124,7 +102,7 @@ class Ntfs {
       }
       const length = Math.min(run.length * this.clusterBytes, size - at);
       const sectors = Math.ceil(length / SECTOR);
-      const data = Storage.read(this.device, run.lcn * this.sectorsPerCluster, sectors);
+      const data = this.device.read(run.lcn * this.sectorsPerCluster, sectors);
       out.set(data.slice(0, length), at);
     }
     return out;
@@ -372,31 +350,15 @@ class Ntfs {
     const data = this.stream(this.attributes(e.number), 0x80, "");
     return data === null ? new Uint8Array(0) : data;
   }
-
-  write() {
-    throw new Error("the NTFS driver is read only");
-  }
-
-  mkdir() {
-    throw new Error("the NTFS driver is read only");
-  }
-
-  remove() {
-    throw new Error("the NTFS driver is read only");
-  }
-
-  rename() {
-    throw new Error("the NTFS driver is read only");
-  }
-
-  flush() {}
 }
 
-Vfs.register({
-  name: "ntfs",
+class NtfsDriver extends FileSystemDriver {
+  constructor() {
+    super("ntfs");
+  }
 
   mount(device) {
-    const boot = Storage.read(device, 0, 1);
+    const boot = device.read(0, 1);
     if (boot[510] !== 0x55 || boot[511] !== 0xaa || String.fromCharCode(...boot.slice(3, 11)) !== "NTFS    ") {
       return null;
     }
@@ -408,5 +370,7 @@ Vfs.register({
       return null;
     }
     return volume.setUp() ? volume : null;
-  },
-});
+  }
+}
+
+Vfs.register(new NtfsDriver());

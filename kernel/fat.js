@@ -7,26 +7,7 @@ const ENTRY = 32;
 const SHORT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$~!#%&'()@^`{}-";
 const BAD_CHARS = '\\/:*?"<>|';
 
-function u16(b, o) {
-  return b[o] | (b[o + 1] << 8);
-}
-
-function u32(b, o) {
-  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-}
-
-function put16(b, o, v) {
-  b[o] = v & 0xff;
-  b[o + 1] = (v >>> 8) & 0xff;
-}
-
-function put32(b, o, v) {
-  b[o] = v & 0xff;
-  b[o + 1] = (v >>> 8) & 0xff;
-  b[o + 2] = (v >>> 16) & 0xff;
-  b[o + 3] = (v >>> 24) & 0xff;
-}
-
+const { u16, u32, put16, put32 } = Bytes;
 function checksum(short) {
   let sum = 0;
   for (let i = 0; i < 11; i++) {
@@ -93,9 +74,9 @@ function shortBytes(base, ext) {
   return out;
 }
 
-class Fat {
+class Fat extends Volume {
   constructor(device, boot) {
-    this.device = device;
+    super(device);
     this.sectorsPerCluster = boot[13];
     this.clusterBytes = this.sectorsPerCluster * SECTOR;
     this.reserved = u16(boot, 14);
@@ -114,7 +95,7 @@ class Fat {
     this.infoSector = u16(boot, 48);
     this.free = null;
     this.freeChanged = false;
-    this.info = { type: "fat32", label: "", sectors: total };
+    this.info = { type: "fat32", label: "", readOnly: false, sectors: total };
   }
 
   // The File Allocation Table, kept in memory by sector.
@@ -124,7 +105,7 @@ class Fat {
       if (this.cache.size > 256 && this.dirty.size === 0) {
         this.cache.clear();
       }
-      sector = Storage.read(this.device, this.reserved + index, 1);
+      sector = this.device.read(this.reserved + index, 1);
       this.cache.set(index, sector);
     }
     return sector;
@@ -148,7 +129,7 @@ class Fat {
     for (const index of this.dirty) {
       const sector = this.cache.get(index);
       for (let k = 0; k < this.fats; k++) {
-        Storage.write(this.device, this.reserved + k * this.fatSize + index, sector);
+        this.device.write(this.reserved + k * this.fatSize + index, sector);
       }
     }
     this.dirty.clear();
@@ -164,7 +145,7 @@ class Fat {
     if (this.infoSector === 0 || this.infoSector >= this.reserved) {
       return;
     }
-    const sector = Storage.read(this.device, this.infoSector, 1);
+    const sector = this.device.read(this.infoSector, 1);
     if (u32(sector, 0) === 0x41615252 && u32(sector, 484) === 0x61417272) {
       const free = u32(sector, 488);
       this.free = free === 0xffffffff ? null : free;
@@ -175,10 +156,10 @@ class Fat {
     if (this.free === null || !this.freeChanged) {
       return;
     }
-    const sector = Storage.read(this.device, this.infoSector, 1);
+    const sector = this.device.read(this.infoSector, 1);
     put32(sector, 488, this.free);
     put32(sector, 492, this.hint);
-    Storage.write(this.device, this.infoSector, sector);
+    this.device.write(this.infoSector, sector);
     this.freeChanged = false;
   }
 
@@ -218,7 +199,7 @@ class Fat {
     let at = 0;
     for (const run of this.runs(chain)) {
       const bytes = run.count * this.clusterBytes;
-      out.set(Storage.read(this.device, this.clusterSector(run.first), run.count * this.sectorsPerCluster), at);
+      out.set(this.device.read(this.clusterSector(run.first), run.count * this.sectorsPerCluster), at);
       at += bytes;
     }
     return out;
@@ -231,7 +212,7 @@ class Fat {
     let at = 0;
     for (const run of this.runs(chain)) {
       const bytes = run.count * this.clusterBytes;
-      Storage.write(this.device, this.clusterSector(run.first), padded.slice(at, at + bytes));
+      this.device.write(this.clusterSector(run.first), padded.slice(at, at + bytes));
       at += bytes;
     }
   }
@@ -247,9 +228,9 @@ class Fat {
       const sector = this.clusterSector(cluster) + Math.floor(within / SECTOR);
       const from = pos % SECTOR;
       const n = Math.min(SECTOR - from, end - pos);
-      const data = Storage.read(this.device, sector, 1);
+      const data = this.device.read(sector, 1);
       data.set(bytes.slice(pos - offset, pos - offset + n), from);
-      Storage.write(this.device, sector, data);
+      this.device.write(sector, data);
       pos += n;
     }
   }
@@ -683,11 +664,13 @@ class Fat {
   }
 }
 
-const driver = {
-  name: "fat32",
+class FatDriver extends FileSystemDriver {
+  constructor() {
+    super("fat32");
+  }
 
   mount(device) {
-    const boot = Storage.read(device, 0, 1);
+    const boot = device.read(0, 1);
     if (boot[510] !== 0x55 || boot[511] !== 0xaa || u16(boot, 11) !== SECTOR) {
       return null;
     }
@@ -701,7 +684,7 @@ const driver = {
     volume.loadFree();
     volume.info.label = volume.readDir(volume.rootCluster).label || "";
     return volume;
-  },
-};
+  }
+}
 
-Vfs.register(driver);
+Vfs.register(new FatDriver());
