@@ -81,7 +81,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 
 ## Phase 3 - Drivers
 
-- [ ] Keyboard and mouse
+- [x] Keyboard and mouse (PS/2 drivers in JavaScript, layouts us and it, key and pointer events through Input)
 - [ ] Storage (the file system also needs a swap area, so memory of idle processes can move to disk when physical memory runs low. Plan it with the file system, the page tables and the per process address spaces already allow pages to be taken away and brought back)
 - [x] Framebuffer text console (GOP framebuffer, 8 by 16 bitmap font, scrolling) used for kernel output after the firmware services end
 - [ ] Framebuffer display (drawing primitives, modes, double buffering, a driver written in JavaScript on top of the native console)

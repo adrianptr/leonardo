@@ -138,6 +138,25 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
         if result.is_ok() && !typed {
             result = Err("the keyboard driver did not report the typed keys".into());
         }
+        // Move the mouse and press a button, the mouse driver must report both.
+        if result.is_ok() {
+            result = send_monitor(
+                &socket,
+                &["mouse_move 30 20", "mouse_button 1", "mouse_button 0"],
+            );
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if fs::read_to_string(&log).is_ok_and(|text| text.contains("mouse button 0 at")) {
+                    break;
+                }
+            }
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if result.is_ok()
+                && !(text.contains("mouse moved to") && text.contains("mouse button 0 at"))
+            {
+                result = Err("the mouse driver did not report the movement and the click".into());
+            }
+        }
     }
     if ready && !screenshot && result.is_ok() {
         result = check_scheduler(&fs::read_to_string(&log).unwrap_or_default());
@@ -234,6 +253,17 @@ fn clean_serial(text: &str) -> String {
         .filter(|l| !l.starts_with("BdsDxe"))
         .map(|l| format!("{l}\n"))
         .collect()
+}
+
+/// Sends commands to the QEMU monitor, one after the other.
+fn send_monitor(socket: &Path, commands: &[&str]) -> Result<(), String> {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    for command in commands {
+        writeln!(stream, "{command}").map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// Types keys on the emulated keyboard through the QEMU monitor.

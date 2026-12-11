@@ -550,6 +550,16 @@ extern "x86-interrupt" fn keyboard_interrupt(_frame: InterruptFrame) {
     end_of_interrupt(1);
 }
 
+extern "x86-interrupt" fn mouse_interrupt(_frame: InterruptFrame) {
+    // The controller keeps the interrupt line up until the byte is read.
+    let byte = inb(0x60);
+    events::push(Event {
+        vector: IRQ_BASE + 12,
+        data: byte,
+    });
+    end_of_interrupt(12);
+}
+
 extern "x86-interrupt" fn device_interrupt<const IRQ: u8>(_frame: InterruptFrame) {
     events::push(Event {
         vector: IRQ_BASE + IRQ,
@@ -663,7 +673,12 @@ fn init_idt() {
         crate::smp::flush_interrupt as *const () as usize,
         0,
     );
-    irq_gates!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    set_gate(
+        (IRQ_BASE + 12) as usize,
+        mouse_interrupt as *const () as usize,
+        0,
+    );
+    irq_gates!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15);
     load_idt();
 }
 

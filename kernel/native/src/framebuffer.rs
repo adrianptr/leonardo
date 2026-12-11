@@ -163,3 +163,13 @@ impl Console {
         }
     }
 }
+
+/// The size of the screen in pixels, None when there is no framebuffer.
+pub fn size() -> Option<(usize, usize)> {
+    // SAFETY: the kernel prints from one thread of control, see `Cell`.
+    unsafe {
+        (*CONSOLE.0.get())
+            .as_ref()
+            .map(|c| (c.fb.width, c.fb.height))
+    }
+}

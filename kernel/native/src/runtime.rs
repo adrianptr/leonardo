@@ -97,6 +97,15 @@ pub fn install(vm: &mut Vm) {
         cpu::outl(port(vm, a, 0)?, number(vm, a, 1)? as u32);
         Ok(Value::UNDEFINED)
     });
+    let display = vm.host_child(kernel, "display");
+    vm.host_function(display, "info", |vm, _, _| {
+        Ok(match crate::framebuffer::size() {
+            Some((width, height)) => {
+                vm.host_record(&[("width", width as f64), ("height", height as f64)])
+            }
+            None => Value::NULL,
+        })
+    });
     let irq = vm.host_child(kernel, "irq");
     vm.host_function(irq, "enable", |vm, _, a| {
         cpu::enable_irq(irq_number(vm, a)?);

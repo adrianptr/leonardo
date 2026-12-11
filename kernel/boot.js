@@ -28,19 +28,8 @@ function onInterrupt(irq, handler) {
   Kernel.irq.enable(irq);
 }
 
-// A small keyboard driver for the PS/2 controller, scancode set 1.
-const keymap = "\0\x1b1234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-const typed = [];
-onInterrupt(1, (scancode) => {
-  if (scancode & 0x80) {
-    return;
-  }
-  const key = keymap[scancode];
-  if (key && key !== "\0") {
-    typed.push(key);
-    console.log("key", JSON.stringify(key));
-  }
-});
+// Drivers register their interrupt handlers through this function.
+globalThis.onInterrupt = onInterrupt;
 
 // Interrupts and the exception table work.
 const before = Kernel.breakpointsHandled();

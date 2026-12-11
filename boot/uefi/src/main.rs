@@ -15,8 +15,9 @@ use leonardo_kernel_native::framebuffer::{Framebuffer, PixelFormat};
 use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
-const SCRIPTS: [(&str, &str); 2] = [
+const SCRIPTS: [(&str, &str); 3] = [
     ("boot.js", include_str!("../../../kernel/boot.js")),
+    ("input.js", include_str!("../../../kernel/input.js")),
     ("scheduler.js", include_str!("../../../kernel/scheduler.js")),
 ];
 
