@@ -257,6 +257,85 @@ export class VirtioDisk extends BlockDevice {
   }
 }
 
+// A cache of sectors in front of a device. It writes through, so the device
+// always holds the truth and the cache can be dropped at any time. A read that
+// misses also fetches a few sectors after it, and the oldest sectors are
+// dropped when the cache is full. Long reads go straight to the device
+// because a file that is read once would only push out the useful sectors.
+export class BlockCache extends BlockDevice {
+  static LIMIT = 2048;
+  static READAHEAD = 8;
+  static STREAM = 64;
+
+  constructor(device) {
+    super(device.name, device.sectors);
+    this.device = device;
+    this.entries = new Map();
+    this.hits = 0;
+    this.misses = 0;
+  }
+
+  // Keeps a sector, the most recently used ones are last in the map.
+  #keep(sector, bytes) {
+    this.entries.delete(sector);
+    this.entries.set(sector, bytes);
+    if (this.entries.size > BlockCache.LIMIT) {
+      this.entries.delete(this.entries.keys().next().value);
+    }
+  }
+
+  readSectors(sector, count) {
+    if (count > BlockCache.STREAM) {
+      this.misses += count;
+      return this.device.read(sector, count);
+    }
+    const out = new Uint8Array(count * SECTOR);
+    let at = 0;
+    while (at < count) {
+      const wanted = sector + at;
+      const known = this.entries.get(wanted);
+      if (known) {
+        out.set(known, at * SECTOR);
+        this.#keep(wanted, known);
+        this.hits++;
+        at++;
+        continue;
+      }
+      // The run of missing sectors, and a little more when the run is short.
+      let run = 1;
+      while (at + run < count && !this.entries.has(wanted + run)) {
+        run++;
+      }
+      const fetch = Math.min(Math.max(run, BlockCache.READAHEAD), this.sectors - wanted);
+      const data = this.device.read(wanted, fetch);
+      for (let i = 0; i < fetch; i++) {
+        this.#keep(wanted + i, data.slice(i * SECTOR, (i + 1) * SECTOR));
+      }
+      out.set(data.subarray(0, run * SECTOR), at * SECTOR);
+      this.misses += run;
+      at += run;
+    }
+    return out;
+  }
+
+  writeSectors(sector, data) {
+    this.device.write(sector, data);
+    const count = data.length / SECTOR;
+    for (let i = 0; i < count; i++) {
+      if (count > BlockCache.STREAM) {
+        this.entries.delete(sector + i);
+      } else {
+        this.#keep(sector + i, data.slice(i * SECTOR, (i + 1) * SECTOR));
+      }
+    }
+  }
+
+  // Forgets everything it holds.
+  drop() {
+    this.entries.clear();
+  }
+}
+
 // The list of disks of the machine.
 export class StorageManager {
   constructor() {
@@ -271,7 +350,7 @@ export class StorageManager {
       if (VirtioDisk.matches(pci)) {
         const disk = new VirtioDisk("vd" + String.fromCharCode(97 + this.devices.length), pci);
         if (disk.initialize()) {
-          this.devices.push(disk);
+          this.devices.push(new BlockCache(disk));
         }
       }
     }

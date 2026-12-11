@@ -29,6 +29,10 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 
 A driver extends the class and implements `readSectors` and `writeSectors`. `VirtioDisk` is the first one. Longer requests are split into pieces of 8 sectors and the driver sleeps until the disk raises its interrupt (MSI-X, entry 0 of the table of the device, `Kernel.msi`) and goes back to polling when the machine has no such interrupts. The caller still waits for the answer, a request that lets other work run in the meantime needs an asynchronous file system and is left for later. `storage.probe()` finds the disks and fills `storage.devices`.
 
+## Block cache
+
+`BlockCache` wraps a device and `storage.devices` holds the cached disks, the raw driver is `cache.device`. It keeps up to 2048 sectors (1 MiB), writes through so the disk always holds the truth, fetches 8 sectors on a miss and forgets the oldest sectors first. Reads of more than 64 sectors skip the cache because a file read once would only push out useful sectors. `cache.hits` and `cache.misses` count sectors, `cache.drop()` forgets everything. The file system drivers keep their own caches of what they decoded.
+
 ## Partitions
 
 `PartitionTable.read(disk)` reads the primary GUID partition table, checks both checksums and returns `Partition` objects. A `Partition` is a `BlockDevice` that works on a window of its `parent` and also has `first`, `type`, `kind` (system, swap, efi, data, linux or unknown), `guid` and `label`. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js (the scan, its checks live in kernel/tests/filesystems.js)` runs the probe, the scan and the mounts at boot and keeps the partitions in `storage.partitions`.

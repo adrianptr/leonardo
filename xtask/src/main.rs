@@ -548,6 +548,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     if !log.contains("Storage interrupts msix") {
         return Err("the disk did not answer with interrupts".into());
     }
+    if !log.contains("Block cache hits") {
+        return Err("the block cache did not report".into());
+    }
     if !log.contains("Process files ok") {
         return Err("a process could not use its files".into());
     }

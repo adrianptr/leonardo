@@ -196,6 +196,8 @@ scan.onVolume.push(DiskTests.volume);
 scan.onDone.push(() => {
   const disk = storage.devices[0];
   if (disk && DiskTests.isTestDisk(disk)) {
-    console.log("Storage interrupts", disk.interrupts ? "msix " + Kernel.msi.count(disk.vector) : "polling");
+    const raw = disk.device;
+    console.log("Storage interrupts", raw.interrupts ? "msix " + Kernel.msi.count(raw.vector) : "polling");
+    console.log("Block cache hits", disk.hits, "misses", disk.misses);
   }
 });
