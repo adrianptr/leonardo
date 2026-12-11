@@ -478,7 +478,6 @@ impl Vm {
                 Constant::Name(s) => Value::string(self.heap.intern(s)),
             })
             .collect();
-        self.pinned.extend(consts.iter().copied());
         let functions = chunk.functions.iter().map(|f| self.load(f)).collect();
         Rc::new(Proto {
             code: chunk.code.clone(),
@@ -841,6 +840,39 @@ impl Vm {
                             reg!(r + 1) = Value::UNDEFINED;
                         }
                     }
+                }
+                Op::IterThrow(r, io, exc) => {
+                    let (src, state, thrown) = (reg!(r), reg!(r + 1), reg!(exc));
+                    let method = if state.as_object().is_some() {
+                        let key = self.heap.intern("throw");
+                        self.get_value(src, Key::Name(key))?
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    if matches!(self.callable(method), Callable::No) {
+                        if state.as_object().is_some() {
+                            reg!(r + 1) = Value::UNDEFINED;
+                            let _ = self.close_iterator(src);
+                        }
+                        return Err(RuntimeError::Type(
+                            "the iterator does not provide a throw method",
+                        ));
+                    }
+                    let result = self.call_value(method, src, &[thrown])?;
+                    if result.as_object().is_none() {
+                        return Err(RuntimeError::Type("iterator result is not an object"));
+                    }
+                    let done = self.get_value(result, Key::Name(self.realm.done))?;
+                    let done = self.to_boolean(done);
+                    reg!(r + 2) = self.get_value(result, Key::Name(self.realm.value))?;
+                    reg!(io) = Value::bool(done);
+                    if done {
+                        reg!(r + 1) = Value::UNDEFINED;
+                    }
+                }
+                Op::AsyncIterNext(r, io) => {
+                    let (it, next, sent) = (reg!(r), reg!(r + 1), reg!(io));
+                    reg!(io) = self.call_value(next, it, &[sent])?;
                 }
                 Op::JumpUnlessReturning(t) => {
                     if core::mem::take(&mut self.returning) {
@@ -1619,6 +1651,11 @@ impl Vm {
                     .iter()
                     .filter_map(|f| f.closure.map(Value::object)),
             );
+            // Running code keeps its constants, scripts that are no longer
+            // running let theirs go.
+            for frame in &self.frames {
+                roots.extend(frame.proto.consts.iter().copied());
+            }
             let r = &self.realm;
             for h in [
                 r.object_prototype,
@@ -1851,6 +1888,15 @@ impl Vm {
                 None => {}
             }
             if o == start {
+                if let (ObjectKind::Native(f), Key::Name(n)) = (&self.heap.object(o).kind, key) {
+                    if n == self.realm.name {
+                        let name = f.name;
+                        return Ok(self.heap.alloc_string(name));
+                    }
+                    if n == self.realm.length {
+                        return Ok(Value::number(0.0));
+                    }
+                }
                 if let (ObjectKind::Function(f), Key::Name(n)) = (&self.heap.object(o).kind, key) {
                     if n == self.realm.name {
                         let name = f.proto.name.clone().unwrap_or_default();
@@ -5943,6 +5989,72 @@ mod tests {
             .unwrap();
         NOW.fetch_add(5, Ordering::Relaxed);
         assert_eq!(vm.run_timers().unwrap(), None);
+    }
+
+    #[test]
+    fn constants_of_finished_scripts_are_collected() {
+        let mut vm = Vm::new();
+        vm.eval("1").unwrap();
+        vm.collect_now();
+        let before = vm.memory_stats().strings.count;
+        for i in 0..300 {
+            vm.eval(&alloc::format!(
+                "'constant number {i} that is long enough'.length"
+            ))
+            .unwrap();
+        }
+        vm.collect_now();
+        let after = vm.memory_stats().strings.count;
+        assert!(after < before + 20, "{before} -> {after}");
+        // Functions keep what they need.
+        vm.eval("globalThis.keep = function () { return 'kept constant'; };")
+            .unwrap();
+        vm.collect_now();
+        let kept = vm.eval("keep()").unwrap();
+        assert_eq!(vm.describe(kept), "kept constant");
+    }
+
+    #[test]
+    fn throw_is_forwarded_by_yield_star() {
+        assert_eq!(
+            run("function* inner() { try { yield 1; yield 2; } catch (e) { yield 'caught ' + e; } return 'end'; } function* outer() { const r = yield* inner(); yield 'r=' + r; } const g = outer(); const out = [g.next().value, g.throw('boom').value, g.next().value, g.next().done]; out + ''"),
+            "1,caught boom,r=end,true"
+        );
+        assert_eq!(
+            run("function* outer() { try { yield* [1, 2]; } catch (e) { yield 'outer ' + e.constructor.name; } } const g = outer(); g.next(); g.throw(new Error('x')).value"),
+            "outer TypeError"
+        );
+        assert_eq!(
+            run("let closed = false; const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { closed = true; return {}; } }; function* g() { yield* it; } const x = g(); x.next(); let m; try { x.throw(new Error('z')); } catch (e) { m = e.constructor.name; } m + closed"),
+            "TypeErrortrue"
+        );
+    }
+
+    #[test]
+    fn yield_star_in_async_generators() {
+        assert_eq!(
+            run_async("async function* inner() { yield 1; yield await Promise.resolve(2); return 'done'; } async function* outer() { const r = yield* inner(); yield r; yield* [7, Promise.resolve(8)]; } (async () => { for await (const v of outer()) out.push(v); })();"),
+            "1,2,done,7,8"
+        );
+        assert_eq!(
+            run_async("async function* inner() { const a = yield 'q1'; out.push('got ' + a); const b = yield 'q2'; out.push('got ' + b); } async function* outer() { yield* inner(); } (async () => { const g = outer(); await g.next(); await g.next('A'); await g.next('B'); })();"),
+            "got A,got B"
+        );
+    }
+
+    #[test]
+    fn top_level_await() {
+        assert_eq!(
+            run_async("const v = await Promise.resolve(4); out.push(v); const w = await new Promise(r => queueMicrotask(() => r(6))); out.push(w); for await (const x of [1, 2]) out.push(x);"),
+            "4,6,1,2"
+        );
+        assert_eq!(run("let await = 3; await + 1"), "4");
+        assert_eq!(
+            run_async(
+                "try { await Promise.reject(new Error('no')); } catch (e) { out.push(e.message); }"
+            ),
+            "no"
+        );
     }
 
     #[test]

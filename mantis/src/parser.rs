@@ -38,12 +38,28 @@ type PResult<T> = Result<T, ParseError>;
 
 /// Parses a script into a [`Program`].
 pub fn parse(source: &str) -> PResult<Program> {
+    match parse_script(source, false) {
+        Ok(program) => Ok(program),
+        Err(first) => {
+            // A script that uses await outside of functions is run as the body
+            // of an async function, so it can wait for promises.
+            if source.contains("await") {
+                if let Ok(program) = parse_script(source, true) {
+                    return Ok(wrap_in_async_function(program));
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
+fn parse_script(source: &str, top_level_await: bool) -> PResult<Program> {
     let mut parser = Parser {
         tokens: tokenize(source)?,
         pos: 0,
         no_in: false,
         depth: 0,
-        in_async: false,
+        in_async: top_level_await,
         pending_async: false,
     };
     let mut body = Vec::new();
@@ -51,6 +67,28 @@ pub fn parse(source: &str) -> PResult<Program> {
         body.push(parser.statement()?);
     }
     Ok(Program { body })
+}
+
+/// `(async () => { body })()`, so that the script gives back a promise.
+fn wrap_in_async_function(program: Program) -> Program {
+    let function = Function {
+        name: None,
+        params: Vec::new(),
+        rest: None,
+        body: program.body,
+        is_arrow: true,
+        is_generator: false,
+        is_async: true,
+    };
+    let call = Expr::Call {
+        callee: Box::new(Expr::Function(Box::new(function))),
+        args: Vec::new(),
+        optional: false,
+        pos: Pos::default(),
+    };
+    Program {
+        body: alloc::vec![Stmt::Expr(call)],
+    }
 }
 
 struct Parser {

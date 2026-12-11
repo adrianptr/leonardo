@@ -91,6 +91,13 @@ pub enum Op {
     /// `IterSend(it, io)` for `yield*`: passes the value in `io` to the iterator's `next`,
     /// loads the item (or the final value) into `it + 2` and stores whether it is done in `io`.
     IterSend(Reg, Reg),
+    /// `IterThrow(it, io, exc)` for `yield*` when `throw` was called on the generator:
+    /// passes the exception in `exc` to the iterator's `throw` method and handles the
+    /// result like `IterSend`. An iterator without `throw` is closed and a TypeError follows.
+    IterThrow(Reg, Reg, Reg),
+    /// `AsyncIterNext(it, io)` for `yield*` in async generators: calls `next` with the
+    /// value in `io` and leaves the result, a promise for a plain object, in `io`.
+    AsyncIterNext(Reg, Reg),
     /// Like `GeneratorStart` for an async generator.
     AsyncGeneratorStart(Reg),
     /// `AsyncYield(value, dst)`: a real `yield` of an async generator, as opposed to `await`.

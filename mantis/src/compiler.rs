@@ -1936,9 +1936,36 @@ impl Compiler {
                     return fail("yield outside of a generator");
                 }
                 if *delegate && self.f().is_async {
-                    return fail("yield* in async generators is not supported");
-                }
-                if *delegate {
+                    // Delegating to an async iterator: await every result, hand the
+                    // values on and pass what the consumer sends to the next call.
+                    let it = self.alloc()?;
+                    self.alloc()?;
+                    self.alloc()?;
+                    self.alloc()?;
+                    match value {
+                        Some(v) => self.expr_to(v, it)?,
+                        None => {
+                            self.emit(Op::LoadUndefined(it));
+                        }
+                    }
+                    self.emit(Op::AsyncIterStart(it));
+                    let io = self.alloc()?;
+                    self.emit(Op::LoadUndefined(io));
+                    let start = self.here();
+                    self.emit(Op::AsyncIterNext(it, io));
+                    self.emit(Op::Yield(io, io));
+                    self.emit(Op::AsyncIterResult(it, io));
+                    let exit = self.emit(Op::JumpIfTrue(io, 0));
+                    // A plain iterator hands out values that still have to be awaited.
+                    let skip = self.emit(Op::JumpIfTrue(it + 3, 0));
+                    self.emit(Op::Yield(it + 2, it + 2));
+                    self.patch_here(skip);
+                    self.emit(Op::AsyncYield(it + 2, io));
+                    self.after_yield(io, Some(it))?;
+                    self.emit(Op::Jump(start));
+                    self.patch_here(exit);
+                    self.emit(Op::Move(dst, it + 2));
+                } else if *delegate {
                     let it = self.alloc()?;
                     self.alloc()?;
                     self.alloc()?;
@@ -1951,13 +1978,25 @@ impl Compiler {
                     self.emit(Op::IterStart(it));
                     // The register `io` carries the sent value in and the done flag out.
                     let io = self.alloc()?;
+                    let exc = self.alloc()?;
                     self.emit(Op::LoadUndefined(io));
                     let start = self.here();
                     self.emit(Op::IterSend(it, io));
                     let exit = self.emit(Op::JumpIfTrue(io, 0));
+                    let yield_pc = self.here();
                     self.emit(Op::Yield(it + 2, io));
                     self.after_yield(io, Some(it))?;
                     self.emit(Op::Jump(start));
+                    // `throw` on the generator goes to the inner iterator.
+                    let target = self.here();
+                    self.emit(Op::IterThrow(it, io, exc));
+                    self.emit(Op::Jump(start + 1));
+                    self.f().handlers.push(Handler {
+                        start: yield_pc,
+                        end: yield_pc + 1,
+                        target,
+                        reg: exc,
+                    });
                     self.patch_here(exit);
                     self.emit(Op::Move(dst, it + 2));
                 } else {

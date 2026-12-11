@@ -934,6 +934,8 @@ impl Heap {
                                 work.extend(items.iter().filter_map(|v| v.heap_handle()));
                             }
                             ObjectKind::Function(f) => {
+                                // The constants of a function live as long as it does.
+                                work.extend(f.proto.consts.iter().filter_map(|v| v.heap_handle()));
                                 work.extend(f.upvalues.iter().copied());
                                 work.extend(f.this.and_then(|v| v.heap_handle()));
                                 work.extend(f.home);

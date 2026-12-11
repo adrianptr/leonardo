@@ -38,18 +38,20 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Closing iterators on early exit (for of and array destructuring), destructuring in catch clauses
 - [x] Well known symbols toPrimitive, toStringTag and hasInstance (Object.prototype.toString reports tags)
 - [x] ArrayBuffer, typed arrays (Int8 to Float64, Uint8Clamped), DataView, console output for them
-- [ ] Still open here: the symbols match, replace, split, search, species and unscopables, releasing pinned constants of finished chunks, closing an iterator when a destructuring default throws
+- [x] Symbols match, matchAll, replace, search, split (string methods hand over to objects that define them), species, unscopables and isConcatSpreadable, Reflect, Object.getOwnPropertySymbols, name of native functions, constants of finished scripts are released by the collector
+- [ ] Still open here: closing an iterator when a destructuring default throws, species is defined but only promise subclasses use the kind of the receiver, unscopables has no effect
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
-- [ ] Generator details left: throw is not forwarded to the inner iterator of yield*
+- [x] throw is forwarded to the inner iterator of yield* (an iterator without throw is closed and a TypeError follows)
 - [x] Promises (constructor, then, catch, finally, resolve, reject, all, allSettled, race), queueMicrotask, async functions and await. The host runs the job queue with run_jobs
 - [x] Promise gaps closed: Promise.any, unhandled rejection reporting to the host (Vm::take_unhandled_rejections), async generators with a request queue, for await over async and plain iterables, Symbol.asyncIterator
-- [ ] Promise details left: top level await, subclassing Promise, yield* inside async generators, awaiting the return value of an async generator, closing an async iterator waits for its return promise
+- [x] Top level await (a script that uses it runs as an async function and evaluates to a promise), subclassing Promise, yield* inside async generators
+- [ ] Promise details left: throw is not forwarded by yield* in async generators, awaiting the return value of an async generator, closing an async iterator waits for its return promise
 - [x] Standard library: Math, Number, Boolean, String, Array, Object statics, JSON, Map, Set, WeakMap, WeakSet, Date, RegExp
 - [x] Standard library gaps closed: real iterators for arrays, strings and matchAll, wrapper objects, Symbol.for, keyFor and description, Promise.any
 - [ ] Library details left for later: time zones in Date, JSON for wrapper objects, indexed access on String objects
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
-- [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
+- [ ] Missing semantics noted so far: top level let, const, var and functions of a script stay local to it like in a module so scripts use globalThis to share names (by design), index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts, still absent Proxy, BigInt, WeakRef, FinalizationRegistry, structuredClone, Intl and the Atomics and SharedArrayBuffer family
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry
 - [ ] Correctly rounded decimal parsing for extreme literals (1e308, 5e-324) and many digit literals
 - [ ] Performance work (speed pass 1 done: fib(30) about 0.3 s and 10M iteration loop about 0.3 s on a loaded machine; remaining ideas are hoisting constants, skipping completion moves, chunk verification and inline caches): specialized instructions, inline caches, hidden classes, benchmarks
