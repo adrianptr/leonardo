@@ -2,7 +2,9 @@
 // The kernel only provides the mechanism, Kernel.process, and every policy
 // choice lives here so it can change without touching native code.
 
-const SLICE = 20000;
+// A process runs for at most this many milliseconds each time, then the
+// timer takes the processor from it wherever it is, even inside a native call.
+const SLICE = 4;
 const TICK = 5;
 
 const stats = new Map();
@@ -78,13 +80,38 @@ const ping = Scheduler.spawn("ping", `
   };
 `);
 Kernel.process.send(ping, { n: 0, peer: pong });
-// Both of these are paused at the end of every slice and go on at the next one.
+// Both of these are interrupted at the end of every slice and go on at the next one.
 const worker = Scheduler.spawn("worker", `
   let total = 0;
-  for (let i = 0; i < 200000; i++) total += i;
+  for (let i = 0; i < 400000; i++) total += i;
   console.log("worker total", total);
 `);
-const spinner = Scheduler.spawn("spinner", "while (true) {}", { cpuLimit: 300000 });
+const spinner = Scheduler.spawn("spinner", "while (true) {}", { cpuLimit: 40 });
+// One long call that never goes back to the script, and a process that keeps
+// its heart beating meanwhile. The beats show that the timer interrupts it.
+const deep = Scheduler.spawn("deep", `
+  function f(n) { return n === 0 ? 0 : [1].map(() => f(n - 1))[0] + 1; }
+  let depth = 0;
+  try { depth = f(10000); } catch (e) { depth = String(e.message); }
+  const nested = JSON.parse("[".repeat(190) + "]".repeat(190));
+  JSON.stringify(nested);
+  const re = new RegExp("(".repeat(150) + "a" + ")".repeat(150));
+  re.test("a");
+  console.log("deep done", depth);
+  process.onmessage = () => {};
+`);
+Scheduler.spawn("native", `
+  try { /(a+)+$/.test("a".repeat(17) + "b"); } catch (e) { console.log("native call gave up"); }
+  console.log("native call done");
+`);
+Scheduler.spawn("heartbeat", `
+  let beats = 0;
+  const id = setInterval(() => {
+    beats++;
+    console.log("beat", beats);
+    if (beats === 6) { clearInterval(id); }
+  }, 10);
+`);
 Scheduler.spawn("sleeper", `setTimeout(() => console.log("sleeper woke up"), 60);`);
 
 const wait = setInterval(() => {
@@ -94,7 +121,8 @@ const wait = setInterval(() => {
     const spun = Kernel.process.list().find((p) => p.pid === spinner);
     const done = Kernel.process.list().find((p) => p.pid === worker);
     console.log("Runaway process", spun.state === "crashed" ? "stopped" : "still " + spun.state);
-    console.log("Worker used", done.cpu, "instructions in", Scheduler.stats(worker).runs, "turns");
+    console.log("Worker used", done.cpu, "ms in", Scheduler.stats(worker).runs, "turns");
+    console.log("Deepest stack", Kernel.process.stackUsed(deep), "bytes");
     console.log("Scheduler OK");
     console.log("Leonardo ready");
   }

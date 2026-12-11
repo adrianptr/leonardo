@@ -20,6 +20,8 @@ pub fn clear_console() {
 
 /// Prints text on the console, or on the serial port and the screen when there is no console.
 pub fn print(text: &str) {
+    // A line is written whole, the other thread may print right after it.
+    let _guard = crate::preempt::Guard::new();
     let console = CONSOLE.load(Ordering::Relaxed);
     if console == 0 {
         serial_print(text);

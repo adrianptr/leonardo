@@ -143,8 +143,8 @@ static mut TSS: Tss = Tss {
 // Null, kernel code, kernel data and the two slots of the task state segment.
 static mut GDT: [u64; 5] = [0; 5];
 
-const KERNEL_CODE: u16 = 0x08;
-const KERNEL_DATA: u16 = 0x10;
+pub(crate) const KERNEL_CODE: u16 = 0x08;
+pub(crate) const KERNEL_DATA: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 
 fn load_segments() {
@@ -365,7 +365,7 @@ const PIC1_DATA: u16 = 0x21;
 const PIC2_COMMAND: u16 = 0xA0;
 const PIC2_DATA: u16 = 0xA1;
 
-fn end_of_interrupt(irq: u8) {
+pub(crate) fn end_of_interrupt(irq: u8) {
     if irq >= 8 {
         outb(PIC2_COMMAND, 0x20);
     }
@@ -413,9 +413,16 @@ fn init_timer() {
     outb(0x40, (PIT_DIVISOR >> 8) as u8);
 }
 
-extern "x86-interrupt" fn timer_interrupt(_frame: InterruptFrame) {
+/// Counts a timer tick and acknowledges the interrupt. The timer entry of the
+/// thread switch calls this, see `thread`.
+pub(crate) fn count_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     end_of_interrupt(0);
+}
+
+/// Timer ticks since the timer started.
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
 }
 
 extern "x86-interrupt" fn keyboard_interrupt(_frame: InterruptFrame) {
@@ -487,7 +494,16 @@ fn init_idt() {
     set_gate(18, machine_check as *const () as usize, 0);
     set_gate(19, simd_floating_point as *const () as usize, 0);
     set_gate(20, virtualization as *const () as usize, 0);
-    set_gate(IRQ_BASE as usize, timer_interrupt as *const () as usize, 0);
+    set_gate(
+        IRQ_BASE as usize,
+        crate::thread::leonardo_timer_entry as *const () as usize,
+        0,
+    );
+    set_gate(
+        crate::thread::SWITCH_VECTOR,
+        crate::thread::leonardo_switch_entry as *const () as usize,
+        0,
+    );
     set_gate(
         (IRQ_BASE + 1) as usize,
         keyboard_interrupt as *const () as usize,

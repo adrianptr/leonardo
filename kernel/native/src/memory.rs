@@ -242,11 +242,13 @@ pub unsafe fn init_uefi(map: *const u8, size: usize, stride: usize) {
 /// Takes contiguous pages from the machine. Returns the physical address,
 /// which is also the virtual one while the kernel runs identity mapped.
 pub fn alloc_pages(count: usize) -> Option<usize> {
+    let _guard = crate::preempt::Guard::new();
     global()?.alloc(count)
 }
 
 /// Gives pages back to the machine.
 pub fn free_pages(address: usize, count: usize) {
+    let _guard = crate::preempt::Guard::new();
     if let Some(pages) = global() {
         pages.free(address, count);
     }

@@ -139,6 +139,9 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
             result = Err("the keyboard driver did not report the typed keys".into());
         }
     }
+    if ready && !screenshot && result.is_ok() {
+        result = check_scheduler(&fs::read_to_string(&log).unwrap_or_default());
+    }
     if ready && screenshot {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         result = take_screenshot(&socket);
@@ -151,6 +154,28 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
         return Err("the system did not report that it is ready".into());
     }
     result
+}
+
+/// Checks what the scheduler demo must have shown. A process that sits in one
+/// long native call must not stop the others, so the beats of the heartbeat
+/// process have to appear before the long call is done.
+fn check_scheduler(log: &str) -> Result<(), String> {
+    if log.contains("EXCEPTION") {
+        return Err("the kernel reported an exception".into());
+    }
+    if !log.contains("Scheduler OK") {
+        return Err("the scheduler demo did not finish".into());
+    }
+    let done = log
+        .find("native call done")
+        .ok_or("the long native call never finished")?;
+    let beats = log[..done].matches("] beat ").count();
+    if beats < 3 {
+        return Err(format!(
+            "only {beats} beats came before the long native call ended, the timer did not preempt it"
+        ));
+    }
+    Ok(())
 }
 
 /// Drops the firmware escape sequences and its own messages from the serial log.

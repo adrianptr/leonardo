@@ -2,7 +2,9 @@
 
 A process is an isolated Mantis machine with its own heap, timers and mailbox. It never touches hardware and shares nothing with other processes. Messages are copied as JSON text.
 
-A process is preemptible. When it uses up the instructions of a turn it is paused in the middle of its script and goes on from the same place at its next turn, with its variables and calls intact.
+Every process runs in a kernel thread of its own, with its own stack. The timer takes the processor from it when its time slice is over, at any instruction and even in the middle of a built in function such as a regular expression or a sort, and the process goes on from the same place at its next turn. One long call in one process never stops the others.
+
+The kernel thread, which runs the scheduler, waits while a process runs and gets the processor back when the process parks, because its turn is done, or when the slice ends.
 
 The native side lives in `kernel/native/src/process.rs`. The policy about who runs and when belongs to the scheduler, see [scheduler.md](scheduler.md).
 
@@ -10,11 +12,11 @@ The native side lives in `kernel/native/src/process.rs`. The policy about who ru
 
 | State | Meaning |
 | --- | --- |
-| ready | Has work now, a paused script, messages, promise jobs or a timer that is due |
+| ready | Has work now, an interrupted script, messages, promise jobs or a timer that is due |
 | waiting | Only waits for a timer |
 | idle | Has a message handler and nothing to do until mail arrives |
 | exited | Ended on its own or with `process.exit` or `Kernel.process.kill` |
-| crashed | Threw an error, reached its cpu limit or a native call ran for too long |
+| crashed | Threw an error, reached its cpu limit or overflowed its stack |
 
 A process whose script finishes with no timers, no jobs and no message handler exits.
 
@@ -31,16 +33,16 @@ Options, all optional.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | memoryLimit | 16 MiB | Heap limit in bytes |
-| fuel | 20000 | Instruction budget of the first run, a script that needs more is paused |
-| cpuLimit | none | Total instructions the process may use, it is ended when it reaches the limit |
+| slice | 4 | Milliseconds the first run of the script may take, a script that needs more goes on at the next turn |
+| cpuLimit | none | Milliseconds of processor time the process may use in all, it is ended when it reaches the limit |
 
-### Kernel.process.run(pid, fuel)
+### Kernel.process.run(pid, ms)
 
-Runs one turn. Delivers waiting messages, runs promise jobs and due timers, within `fuel` instructions (default 20000). Returns `{ pid, state, error, wake }`. `error` is set when the process ended badly and `wake` is the milliseconds until the next timer when there is one. Throws a `RangeError` for an unknown process.
+Runs one turn for at most `ms` milliseconds (default 4, at least 1). Delivers waiting messages, runs promise jobs and due timers. Returns `{ pid, state, error, wake }`. `error` is set when the process ended badly and `wake` is the milliseconds until the next timer when there is one. Throws a `RangeError` for an unknown process.
 
-A process that spends all its fuel in one turn is paused and reports `ready`. It keeps running at the next turn until it finishes or reaches its `cpuLimit`.
+A process that uses its whole slice is interrupted where it is and reports `ready`. It keeps running at the next turn until it finishes or reaches its `cpuLimit`. The time resolution is one millisecond, the tick of the timer.
 
-Only code that no built in function is in the middle of can be paused. A callback given to a built in such as `array.map` may borrow up to 8 more slices, and a process that still has not returned is ended as crashed.
+While a process runs the kernel thread does not, so a call to `run` returns after at most `ms` plus the time of the section that the process was in when the slice ended. Short sections of kernel code (the allocator, the process table and the console) are never interrupted, the switch waits until they end.
 
 ### Kernel.process.send(pid, value)
 
@@ -48,7 +50,11 @@ Puts a message in the mailbox. The sender shows up as process 0. The value must 
 
 ### Kernel.process.kill(pid)
 
-Ends a process. Returns true when it was ended, false when it did not exist or had already ended.
+Ends a process, also when it is interrupted in the middle of a built in function. Returns true when it was ended, false when it did not exist or had already ended. Its stack and heap are returned to the machine. What the interrupted native code held on its own stack, a few small blocks, is lost until memory management for processes is finished.
+
+### Kernel.process.stackUsed(pid)
+
+Returns how many bytes of its stack a process has used at most, or null when it has no thread. Each stack is 512 KiB. The deepest case that the demo builds, 100 nested built in calls with a deep JSON document and regular expression, uses about 120 KiB.
 
 ### Kernel.process.list()
 
@@ -61,7 +67,7 @@ Returns an array with one entry per process, including the ones that ended.
 | state | One of the states above |
 | mail | Messages waiting |
 | heapBytes | Heap size after its last turn |
-| cpu | Instructions used so far |
+| cpu | Milliseconds of processor time used so far |
 | wake | Milliseconds until the next timer, when set |
 
 ## Inside a process, the process object

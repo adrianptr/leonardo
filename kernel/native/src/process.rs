@@ -3,16 +3,20 @@
 //! This is the mechanism only. A process is a machine with its own heap, its
 //! own timers and a mailbox, and it never sees the hardware. The policy, who
 //! runs next and for how long, belongs to the scheduler written in
-//! JavaScript, which calls `run` with an instruction budget for every turn.
+//! JavaScript, which calls `run` with a time slice in milliseconds.
 //!
 //! A turn delivers the waiting messages to `process.onmessage`, runs the
-//! promise jobs and the timers that are due. A process that spends its slice
-//! is paused in the middle of its script and goes on at its next turn, so a
-//! busy process cannot hold the machine. A total instruction limit, set by the
-//! spawner, ends a process that never stops.
+//! promise jobs and the timers that are due. On the bare machine every process
+//! has a thread of its own, so the timer takes the processor away from it when
+//! the slice is over, even in the middle of a native function, and the process
+//! goes on from the same place at its next turn. Where there are no threads,
+//! as in the host tests, the machine of the process pauses by instruction
+//! count instead. A total limit of processor time, set by the spawner, ends a
+//! process that never stops.
 //!
 //! Messages are copied as JSON text, so processes share nothing.
 
+use crate::preempt::Guard;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -22,13 +26,22 @@ use core::cell::UnsafeCell;
 use mantis::value::Value;
 use mantis::vm::{Error, RuntimeError, Vm};
 
+#[cfg(all(target_arch = "x86_64", not(test)))]
+use crate::thread::Thread;
+/// Where there are no threads a process has none, this stands in for the type.
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub struct Thread;
+
 /// The most messages waiting for one process.
 const MAX_MAIL: usize = 1024;
 /// Heap limit of a new process unless the spawner says otherwise, 16 MiB.
 pub const DEFAULT_MEMORY: usize = 16 << 20;
-/// Instruction budget for the first run of a script unless the spawner says otherwise.
-/// A script that needs more is paused and goes on at the next turn.
-pub const DEFAULT_START_FUEL: u64 = 20_000;
+/// Milliseconds the first run of a script may take unless the spawner says
+/// otherwise. A script that needs more goes on at the next turn.
+pub const DEFAULT_START_MS: u64 = 4;
+/// Without threads a millisecond is this many instructions of the machine.
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+const FUEL_PER_MS: u64 = 20_000;
 
 /// What the machine provides to the processes it hosts.
 #[derive(Clone, Copy)]
@@ -41,7 +54,8 @@ pub struct Environment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Has work to do now: messages, promise jobs or a timer that is due.
+    /// Has work to do now: a script that was interrupted, messages, promise
+    /// jobs or a timer that is due.
     Ready,
     /// Only waits for a timer.
     Waiting,
@@ -84,22 +98,42 @@ pub struct Info {
     pub mail: usize,
     pub wake_in: Option<f64>,
     pub heap_bytes: usize,
+    /// Milliseconds of processor time used so far.
     pub cpu: u64,
+}
+
+/// What the process itself found out at the end of a turn.
+struct Executed {
+    state: State,
+    error: Option<String>,
+    wake_in: Option<f64>,
+    heap_bytes: usize,
+    /// The script was interrupted and has work left.
+    paused: bool,
 }
 
 struct Slot {
     process: Option<Box<Process>>,
+    thread: Option<Box<Thread>>,
+    /// The script that the first turn runs.
+    #[cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
+    source: Option<String>,
+    /// What the thread found out, waiting for the kernel thread to read it.
+    #[cfg_attr(not(all(target_arch = "x86_64", not(test))), allow(dead_code))]
+    result: Option<Executed>,
+    /// The process asked to end with `process.exit`.
+    exit_requested: bool,
     /// Set while the process is dead, with the way it ended.
     ended: Option<(State, Option<String>)>,
     mail: VecDeque<(u32, String)>,
     /// When the next timer is due, on the monotonic clock.
     wake_at: Option<f64>,
-    /// The script was paused in the middle and has work left.
+    /// The script was interrupted in the middle and has work left.
     paused: bool,
-    /// Instructions the process has used so far.
-    cpu: u64,
-    /// The process is ended when it has used this many.
-    cpu_limit: Option<u64>,
+    /// Microseconds of processor time used so far.
+    cpu_us: u64,
+    /// The process is ended when it has used this much.
+    cpu_limit_us: Option<u64>,
     heap_bytes: usize,
     name: String,
 }
@@ -109,23 +143,22 @@ struct Table {
     environment: Option<Environment>,
     /// The process whose code is running, 0 for the kernel itself.
     current: u32,
-    exit_requested: bool,
 }
 
 struct Global(UnsafeCell<Table>);
 
-// SAFETY: the kernel runs on one core and interrupt handlers never touch processes.
+// SAFETY: the kernel runs on one core, and a process thread only touches the
+// table inside a preemption guard, so the kernel thread never sees it half changed.
 unsafe impl Sync for Global {}
 
 static TABLE: Global = Global(UnsafeCell::new(Table {
     slots: Vec::new(),
     environment: None,
     current: 0,
-    exit_requested: false,
 }));
 
 fn table() -> &'static mut Table {
-    // SAFETY: single threaded access, and no reference outlives a call.
+    // SAFETY: see the Sync impl, and no reference outlives a call.
     unsafe { &mut *TABLE.0.get() }
 }
 
@@ -146,6 +179,7 @@ pub fn current() -> u32 {
 }
 
 fn print_prefixed(text: &str) {
+    let _guard = Guard::new();
     let table = table();
     let Some(environment) = table.environment else {
         return;
@@ -157,15 +191,16 @@ fn print_prefixed(text: &str) {
     }
 }
 
-/// Starts a process from source text. The script runs at once, up to `fuel`
-/// instructions, and goes on at the next turn when it is not finished.
-/// Returns the process number.
+/// Starts a process from source text. The script runs at once for up to
+/// `start_ms` milliseconds, and goes on at the next turn when it is not
+/// finished. `cpu_limit_ms` ends the process when it has used that much
+/// processor time. Returns the process number.
 pub fn spawn(
     name: &str,
     source: &str,
     memory: usize,
-    fuel: u64,
-    cpu_limit: Option<u64>,
+    start_ms: u64,
+    cpu_limit_ms: Option<u64>,
 ) -> Result<u32, String> {
     let environment = table().environment.ok_or("processes are not set up")?;
     let mut vm = Box::new(Vm::new());
@@ -178,18 +213,23 @@ pub fn spawn(
     vm.set_script_name(name);
     let pid = table().slots.len() as u32 + 1;
     install_process_object(&mut vm, pid, name);
+    let thread = make_thread(pid)?;
     table().slots.push(Slot {
         process: Some(Box::new(Process { vm })),
+        thread,
+        source: None,
+        result: None,
+        exit_requested: false,
         ended: None,
         mail: VecDeque::new(),
         wake_at: None,
         paused: false,
-        cpu: 0,
-        cpu_limit,
+        cpu_us: 0,
+        cpu_limit_us: cpu_limit_ms.map(|ms| ms.saturating_mul(1000)),
         heap_bytes: 0,
         name: name.to_string(),
     });
-    let report = turn(pid, fuel, Some(source));
+    let report = turn(pid, start_ms, Some(source));
     match report.state {
         State::Crashed => Err(report.error.unwrap_or_else(|| "the script failed".into())),
         _ => Ok(pid),
@@ -211,13 +251,17 @@ fn install_process_object(vm: &mut Vm, pid: u32, name: &str) {
         Ok(Value::UNDEFINED)
     });
     vm.host_function(process, "exit", |_, _, _| {
-        table().exit_requested = true;
+        let _guard = Guard::new();
+        if let Some(s) = slot(current()) {
+            s.exit_requested = true;
+        }
         Err(RuntimeError::Terminated)
     });
 }
 
 /// Puts a message in the mailbox of a process.
 pub fn send(from: u32, to: u32, text: String) -> Result<(), &'static str> {
+    let _guard = Guard::new();
     let Some(target) = slot(to) else {
         return Err("no such process");
     };
@@ -236,11 +280,8 @@ pub fn kill(pid: u32) -> bool {
     let Some(s) = slot(pid) else {
         return false;
     };
-    if s.ended.is_some() {
-        return false;
-    }
-    if s.process.is_none() {
-        // It is running right now, so it cannot be dropped from here.
+    if s.ended.is_some() || (s.process.is_none() && s.thread.is_none()) {
+        // Gone already, or running right now in an inline turn.
         return false;
     }
     end(pid, State::Exited, Some("killed".to_string()));
@@ -250,6 +291,7 @@ pub fn kill(pid: u32) -> bool {
 fn end(pid: u32, state: State, error: Option<String>) {
     if let Some(s) = slot(pid) {
         s.process = None;
+        s.thread = None;
         s.mail.clear();
         s.wake_at = None;
         s.paused = false;
@@ -258,8 +300,8 @@ fn end(pid: u32, state: State, error: Option<String>) {
     }
 }
 
-/// Runs one turn of a process with an instruction budget.
-pub fn run(pid: u32, fuel: u64) -> Option<Report> {
+/// Runs one turn of a process for at most `ms` milliseconds.
+pub fn run(pid: u32, ms: u64) -> Option<Report> {
     let s = slot(pid)?;
     if let Some((state, error)) = &s.ended {
         return Some(Report {
@@ -268,49 +310,214 @@ pub fn run(pid: u32, fuel: u64) -> Option<Report> {
             wake_in: None,
         });
     }
-    s.process.as_ref()?;
-    Some(turn(pid, fuel, None))
+    if s.process.is_none() && s.thread.is_none() {
+        return None;
+    }
+    Some(turn(pid, ms, None))
 }
 
-fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
+/// Applies what a turn found out to the table and tells the caller.
+fn apply(pid: u32, executed: Executed, used_us: u64, put_back: Option<Box<Process>>) -> Report {
+    let Executed {
+        mut state,
+        mut error,
+        wake_in,
+        heap_bytes,
+        paused,
+    } = executed;
+    let Some(s) = slot(pid) else {
+        return Report {
+            state,
+            error,
+            wake_in,
+        };
+    };
+    s.cpu_us = s.cpu_us.saturating_add(used_us);
+    if !matches!(state, State::Exited | State::Crashed)
+        && s.cpu_limit_us.is_some_and(|l| s.cpu_us >= l)
+    {
+        state = State::Crashed;
+        error = Some("the cpu limit was reached".to_string());
+    }
+    if matches!(state, State::Exited | State::Crashed) {
+        end(pid, state, error.clone());
+        return Report {
+            state,
+            error,
+            wake_in: None,
+        };
+    }
+    s.wake_at = wake_in.map(|w| now() + w);
+    s.paused = paused;
+    s.heap_bytes = heap_bytes;
+    if put_back.is_some() {
+        s.process = put_back;
+    }
+    Report {
+        state,
+        error,
+        wake_in,
+    }
+}
+
+// Where there are threads
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn make_thread(pid: u32) -> Result<Option<Box<Thread>>, String> {
+    Thread::new(process_thread, pid as usize)
+        .map(Some)
+        .ok_or_else(|| "there is no memory for another thread".to_string())
+}
+
+/// The body of every process thread. Runs a turn, tells the kernel thread what
+/// it found out, parks, and does it again when the kernel thread calls for it.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+extern "sysv64" fn process_thread(pid: usize) -> ! {
+    let pid = pid as u32;
+    loop {
+        let (process, source) = {
+            let _guard = Guard::new();
+            let s = slot(pid).expect("the slot of a running process");
+            let process: *mut Process = match s.process.as_mut() {
+                Some(p) => &mut **p,
+                None => core::ptr::null_mut(),
+            };
+            (process, s.source.take())
+        };
+        // SAFETY: the process stays in its slot while its thread exists, and
+        // only this thread uses it.
+        let executed = execute(unsafe { &mut *process }, pid, source.as_deref());
+        {
+            let _guard = Guard::new();
+            if let Some(s) = slot(pid) {
+                s.result = Some(executed);
+            }
+        }
+        crate::thread::park();
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
+    let previous = table().current;
+    let thread: *const Thread = {
+        let Some(s) = slot(pid) else {
+            return crashed("no such process");
+        };
+        s.result = None;
+        if let Some(source) = source {
+            s.source = Some(source.to_string());
+        }
+        match s.thread.as_deref() {
+            Some(t) => t,
+            None => return crashed("the process has no thread"),
+        }
+    };
+    table().current = pid;
+    let start = crate::cpu::ticks();
+    // SAFETY: the thread stays alive until the process ends, and nothing ends
+    // it while it runs.
+    let _ = crate::thread::run(unsafe { &*thread }, ms);
+    let used_us = (crate::cpu::ticks() - start) * 1000;
+    table().current = previous;
+    // SAFETY: as above.
+    let intact = unsafe { &*thread }.stack_intact();
+    let executed = match slot(pid).and_then(|s| s.result.take()) {
+        _ if !intact => Executed {
+            state: State::Crashed,
+            error: Some("the stack of the process overflowed".to_string()),
+            wake_in: None,
+            heap_bytes: 0,
+            paused: false,
+        },
+        Some(executed) => executed,
+        // The slice ended in the middle of the turn.
+        None => Executed {
+            state: State::Ready,
+            error: None,
+            wake_in: None,
+            heap_bytes: slot(pid).map_or(0, |s| s.heap_bytes),
+            paused: true,
+        },
+    };
+    apply(pid, executed, used_us, None)
+}
+
+/// Bytes of stack that a process has used, for diagnostics.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+pub fn stack_used(pid: u32) -> Option<usize> {
+    slot(pid)?.thread.as_ref().map(|t| t.stack_used())
+}
+
+/// Bytes of stack that a process has used, for diagnostics.
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+pub fn stack_used(_pid: u32) -> Option<usize> {
+    None
+}
+
+// Where there are none
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn make_thread(_pid: u32) -> Result<Option<Box<Thread>>, String> {
+    Ok(None)
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn turn(pid: u32, ms: u64, source: Option<&str>) -> Report {
     let (mut process, previous) = {
         let t = table();
-        let s = &mut t.slots[pid as usize - 1];
-        let Some(p) = s.process.take() else {
-            return Report {
-                state: State::Crashed,
-                error: Some("the process is running".into()),
-                wake_in: None,
-            };
+        let Some(p) = t.slots[pid as usize - 1].process.take() else {
+            return crashed("the process is running");
         };
         let previous = t.current;
         t.current = pid;
-        t.exit_requested = false;
         (p, previous)
     };
+    let fuel = ms.saturating_mul(FUEL_PER_MS);
     process.vm.set_fuel(fuel);
-    let outcome = work(&mut process, pid, source);
+    let executed = execute(&mut process, pid, source);
     let used = fuel.saturating_sub(process.vm.fuel());
     process.vm.set_fuel(u64::MAX);
-    let (cpu, cpu_limit) = slot(pid).map_or((0, None), |s| {
-        s.cpu = s.cpu.saturating_add(used);
-        (s.cpu, s.cpu_limit)
-    });
     table().current = previous;
-    let exit = core::mem::take(&mut table().exit_requested);
+    apply(pid, executed, used * 1000 / FUEL_PER_MS, Some(process))
+}
+
+fn crashed(reason: &str) -> Report {
+    Report {
+        state: State::Crashed,
+        error: Some(reason.to_string()),
+        wake_in: None,
+    }
+}
+
+// The work of a turn, the same everywhere
+
+/// Runs what is due in a process and finds out what it needs next.
+fn execute(process: &mut Process, pid: u32, source: Option<&str>) -> Executed {
+    let outcome = work(process, pid, source);
+    let exit = {
+        let _guard = Guard::new();
+        slot(pid).is_some_and(|s| core::mem::take(&mut s.exit_requested))
+    };
     let heap_bytes = process.vm.memory_stats().total.bytes;
-    let mail_waiting = slot(pid).is_some_and(|s| !s.mail.is_empty());
+    let mail_waiting = {
+        let _guard = Guard::new();
+        slot(pid).is_some_and(|s| !s.mail.is_empty())
+    };
     let has_handler = has_message_handler(&mut process.vm);
     let has_jobs = process.vm.has_jobs();
     let paused = matches!(outcome, Ok(Step::Paused));
-    let state = match &outcome {
-        Err(Ended::Terminated) if exit => State::Exited,
-        Err(Ended::Terminated) => State::Crashed,
-        Err(Ended::Failed(_)) => State::Crashed,
-        Ok(_) if cpu_limit.is_some_and(|l| cpu >= l) => State::Crashed,
-        Ok(Step::Paused) => State::Ready,
+    let (state, error, wake_in) = match outcome {
+        Err(Ended::Terminated) if exit => (State::Exited, None, None),
+        Err(Ended::Terminated) => (
+            State::Crashed,
+            Some("a native call ran for too long".to_string()),
+            None,
+        ),
+        Err(Ended::Failed(text)) => (State::Crashed, Some(text), None),
+        Ok(Step::Paused) => (State::Ready, None, None),
         Ok(Step::Done(wake)) => {
-            if mail_waiting || has_jobs {
+            let state = if mail_waiting || has_jobs {
                 State::Ready
             } else if wake.is_some() {
                 State::Waiting
@@ -318,35 +525,16 @@ fn turn(pid: u32, fuel: u64, source: Option<&str>) -> Report {
                 State::Idle
             } else {
                 State::Exited
-            }
+            };
+            (state, None, wake)
         }
     };
-    let (error, wake_in) = match outcome {
-        Err(Ended::Terminated) if exit => (None, None),
-        Err(Ended::Terminated) => (Some("the instruction budget ran out".to_string()), None),
-        Err(Ended::Failed(text)) => (Some(text), None),
-        Ok(_) if cpu_limit.is_some_and(|l| cpu >= l) => {
-            (Some("the cpu limit was reached".to_string()), None)
-        }
-        Ok(Step::Paused) => (None, None),
-        Ok(Step::Done(wake)) => (None, wake),
-    };
-    if matches!(state, State::Exited | State::Crashed) {
-        let s = &mut table().slots[pid as usize - 1];
-        s.process = None;
-        s.mail.clear();
-        s.ended = Some((state, error.clone()));
-    } else {
-        let s = &mut table().slots[pid as usize - 1];
-        s.wake_at = wake_in.map(|w| now() + w);
-        s.paused = paused;
-        s.heap_bytes = heap_bytes;
-        s.process = Some(process);
-    }
-    Report {
+    Executed {
         state,
         error,
         wake_in,
+        heap_bytes,
+        paused,
     }
 }
 
@@ -379,6 +567,11 @@ fn has_message_handler(vm: &mut Vm) -> bool {
         .is_ok_and(|f| f.as_object().is_some())
 }
 
+fn next_mail(pid: u32) -> Option<(u32, String)> {
+    let _guard = Guard::new();
+    slot(pid).and_then(|s| s.mail.pop_front())
+}
+
 /// The work of one turn.
 fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, Ended> {
     let vm = &mut process.vm;
@@ -396,9 +589,12 @@ fn work(process: &mut Process, pid: u32, source: Option<&str>) -> Result<Step, E
         None => {}
     }
     // Messages that arrive during the turn wait for the next one.
-    let count = slot(pid).map_or(0, |s| s.mail.len());
+    let count = {
+        let _guard = Guard::new();
+        slot(pid).map_or(0, |s| s.mail.len())
+    };
     for _ in 0..count {
-        let Some((from, text)) = slot(pid).and_then(|s| s.mail.pop_front()) else {
+        let Some((from, text)) = next_mail(pid) else {
             break;
         };
         match deliver(vm, from, &text) {
@@ -463,7 +659,7 @@ pub fn list() -> Vec<Info> {
                 mail: s.mail.len(),
                 wake_in: s.wake_at.map(|at| (at - now).max(0.0)),
                 heap_bytes: s.heap_bytes,
-                cpu: s.cpu,
+                cpu: s.cpu_us / 1000,
             })
         })
         .collect()
@@ -499,7 +695,7 @@ mod tests {
     fn processes_run_talk_and_end() {
         setup();
         // A script that finishes at once exits.
-        let a = spawn("once", "1 + 1", DEFAULT_MEMORY, DEFAULT_START_FUEL, None).unwrap();
+        let a = spawn("once", "1 + 1", DEFAULT_MEMORY, DEFAULT_START_MS, None).unwrap();
         assert_eq!(run(a, 1000).unwrap().state, State::Exited);
 
         // A process with a handler waits for mail and answers it.
@@ -507,7 +703,7 @@ mod tests {
             "echo",
             "let seen = 0; process.onmessage = (from, m) => { seen++; process.send(from, { n: m.n + 1, seen }); };",
             DEFAULT_MEMORY,
-            DEFAULT_START_FUEL,
+            DEFAULT_START_MS,
             None,
         )
         .unwrap();
@@ -516,7 +712,7 @@ mod tests {
             "listener",
             "globalThis.got = []; process.onmessage = (from, m) => { got.push(m.n); if (m.n >= 3) process.exit(); else process.send(from, { n: m.n + 1 }); };",
             DEFAULT_MEMORY,
-            DEFAULT_START_FUEL,
+            DEFAULT_START_MS,
             None,
         )
         .unwrap();
@@ -534,14 +730,7 @@ mod tests {
 
         // A runaway loop is ended when its budget is gone.
         // A busy process is paused, not ended, and its limit ends it in the end.
-        let spin = spawn(
-            "spin",
-            "while (true) {}",
-            DEFAULT_MEMORY,
-            10_000,
-            Some(50_000),
-        )
-        .unwrap();
+        let spin = spawn("spin", "while (true) {}", DEFAULT_MEMORY, 1, Some(5)).unwrap();
         assert_eq!(
             list().iter().find(|i| i.pid == spin).unwrap().state,
             State::Ready
@@ -549,7 +738,7 @@ mod tests {
         let mut turns = 0;
         let end = loop {
             turns += 1;
-            let report = run(spin, 10_000).unwrap();
+            let report = run(spin, 1).unwrap();
             if report.state != State::Ready {
                 break report;
             }
@@ -561,15 +750,15 @@ mod tests {
         // A long computation finishes over several turns and tells its result.
         let worker = spawn(
             "worker",
-            "let s = 0; for (let i = 0; i < 30000; i++) s += i; globalThis.total = s; process.onmessage = () => process.send(0, s);",
+            "let s = 0; for (let i = 0; i < 100000; i++) s += i; globalThis.total = s; process.onmessage = () => process.send(0, s);",
             DEFAULT_MEMORY,
-            5_000,
+            1,
             None,
         )
         .unwrap();
         let mut turns = 1;
         while list().iter().find(|i| i.pid == worker).unwrap().state == State::Ready {
-            run(worker, 5_000).unwrap();
+            run(worker, 1).unwrap();
             turns += 1;
         }
         assert!(turns >= 3, "{turns}");
@@ -578,15 +767,15 @@ mod tests {
             State::Idle
         );
         send(0, worker, "1".into()).unwrap();
-        run(worker, 100_000).unwrap();
-        assert!(list().iter().find(|i| i.pid == worker).unwrap().cpu > 30_000);
+        run(worker, 100).unwrap();
+        assert!(list().iter().find(|i| i.pid == worker).unwrap().cpu >= 4);
 
         // A timer makes a process wait, and a message to a dead process fails.
         let timer = spawn(
             "timer",
             "setTimeout(() => {}, 50); process.onmessage = () => {};",
             DEFAULT_MEMORY,
-            DEFAULT_START_FUEL,
+            DEFAULT_START_MS,
             None,
         )
         .unwrap();
@@ -602,7 +791,7 @@ mod tests {
             "hungry",
             "const a = []; while (true) { a.push(new Array(1000).fill('x'.repeat(100))); }",
             1 << 20,
-            50_000_000,
+            2_000,
             None,
         );
         assert!(hungry.is_err());

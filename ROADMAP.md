@@ -69,8 +69,10 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Interrupts and timers (leave the firmware services, own GDT, TSS and IDT, exception reports, remapped PIC, PIT at 1 kHz, keyboard interrupt, event queue, JavaScript dispatch through Kernel.dispatch, setTimeout and setInterval in Mantis, event loop with idle)
 - [ ] Interrupt details left: APIC and IOAPIC instead of the legacy controller, tickless idle, floating point and SSE state (the UEFI target is soft float, a custom target with SSE2 will speed Mantis up and needs state saving on context switches), ARM interrupt controller
 - [x] Scheduler and multitasking, first slice: isolated processes (own Mantis heap, memory limit, mailbox with JSON messages), round robin with priorities in kernel/scheduler.js
-- [x] Resumable preemption: a preemptible Mantis machine pauses when its slice ends and `resume` goes on (Vm::set_preemptible, call_resumable, resume), processes use it with a cpu limit. Built in functions in the middle of a call cannot pause, they borrow up to 8 slices and then end the script
+- [x] Preemption by the timer: every process has a kernel thread with its own stack (kernel/native/src/thread.rs), the timer interrupt switches threads at any instruction, also inside native functions, the scheduler in JavaScript chooses who runs and for how many milliseconds. The pausable Mantis machine (Vm::set_preemptible, resume) stays for hosts without threads and for the host tests
+- [ ] Preemption details left: guard pages under the stacks (needs own page tables), saving SSE and floating point state at a switch once the target has SSE2, per process memory so that killing a process in the middle of a native call leaks nothing
 - [ ] Per process address spaces and syscalls
+- [ ] Multicore (SMP): local APIC and IOAPIC, start of the other cores from the ACPI tables, per core data and timer, locks that mask interrupts in place of the single core preemption guard, a thread run queue per core, processes assigned to cores by the JavaScript scheduler, TLB handling with the page tables, Atomics and SharedArrayBuffer in Mantis, the ARM equivalent with the GIC and PSCI. Planned after memory management part 2 and the system calls, so the locking rules are designed once
 - [ ] Process isolation and system calls
 
 ## Phase 3 - Drivers

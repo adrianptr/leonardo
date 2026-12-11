@@ -250,6 +250,8 @@ unsafe impl GlobalAlloc for Heap {
         if layout.align() > GRANULE {
             return null_mut();
         }
+        // A thread switch in the middle would let another thread see half a change.
+        let _guard = crate::preempt::Guard::new();
         // SAFETY: single threaded access.
         let state = unsafe { &mut *self.state.get() };
         if layout.size() <= MAX_SMALL {
@@ -266,6 +268,7 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _guard = crate::preempt::Guard::new();
         // SAFETY: single threaded access.
         let state = unsafe { &mut *self.state.get() };
         if layout.size() <= MAX_SMALL {

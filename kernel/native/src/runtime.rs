@@ -86,7 +86,7 @@ fn install_process(vm: &mut Vm, kernel: Value) {
         let name = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
         let source = vm.display(a.get(1).copied().unwrap_or(Value::UNDEFINED));
         let mut memory = process::DEFAULT_MEMORY;
-        let mut fuel = process::DEFAULT_START_FUEL;
+        let mut start_ms = process::DEFAULT_START_MS;
         let mut cpu_limit = None;
         if let Some(options) = a.get(2).copied().filter(|o| o.as_object().is_some()) {
             if let Ok(v) = vm.get_property(options, "memoryLimit") {
@@ -94,9 +94,9 @@ fn install_process(vm: &mut Vm, kernel: Value) {
                     memory = vm.to_number(v)? as usize;
                 }
             }
-            if let Ok(v) = vm.get_property(options, "fuel") {
+            if let Ok(v) = vm.get_property(options, "slice") {
                 if v.is_number() {
-                    fuel = vm.to_number(v)? as u64;
+                    start_ms = vm.to_number(v)? as u64;
                 }
             }
             if let Ok(v) = vm.get_property(options, "cpuLimit") {
@@ -105,15 +105,15 @@ fn install_process(vm: &mut Vm, kernel: Value) {
                 }
             }
         }
-        match process::spawn(&name, &source, memory, fuel, cpu_limit) {
+        match process::spawn(&name, &source, memory, start_ms, cpu_limit) {
             Ok(pid) => Ok(Value::number(f64::from(pid))),
             Err(_) => Err(RuntimeError::Type("the process could not start")),
         }
     });
     vm.host_function(table, "run", |vm, _, a| {
         let pid = number(vm, a, 0)? as u32;
-        let fuel = number(vm, a, 1).unwrap_or(20_000.0) as u64;
-        match process::run(pid, fuel) {
+        let ms = number(vm, a, 1).unwrap_or(4.0).max(1.0) as u64;
+        match process::run(pid, ms) {
             Some(report) => Ok(report_object(vm, pid, &report)),
             None => Err(RuntimeError::Range("no such process")),
         }
@@ -126,6 +126,10 @@ fn install_process(vm: &mut Vm, kernel: Value) {
         };
         process::send(0, to, text).map_err(RuntimeError::Range)?;
         Ok(Value::UNDEFINED)
+    });
+    vm.host_function(table, "stackUsed", |vm, _, a| {
+        let pid = number(vm, a, 0)? as u32;
+        Ok(process::stack_used(pid).map_or(Value::NULL, |n| Value::number(n as f64)))
     });
     vm.host_function(table, "kill", |vm, _, a| {
         let pid = number(vm, a, 0)? as u32;
