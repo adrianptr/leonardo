@@ -107,6 +107,8 @@ class Fat {
     this.clusters = Math.floor((total - this.dataStart) / this.sectorsPerCluster);
     this.cache = new Map();
     this.dirty = new Set();
+    // Folders that were read, dropped as soon as anything is written.
+    this.folders = new Map();
     this.hint = 2;
     // The free cluster count of the information sector, kept up to date.
     this.infoSector = u16(boot, 48);
@@ -133,6 +135,7 @@ class Fat {
   }
 
   setFat(cluster, value) {
+    this.folders.clear();
     const index = Math.floor(cluster / 128);
     const sector = this.fatSector(index);
     const at = (cluster % 128) * 4;
@@ -222,6 +225,7 @@ class Fat {
   }
 
   writeChain(chain, data) {
+    this.folders.clear();
     const padded = new Uint8Array(chain.length * this.clusterBytes);
     padded.set(data);
     let at = 0;
@@ -234,6 +238,7 @@ class Fat {
 
   // Changes bytes of a directory, writing only the sectors they touch.
   patchChain(chain, offset, bytes) {
+    this.folders.clear();
     let pos = offset;
     const end = offset + bytes.length;
     while (pos < end) {
@@ -292,10 +297,14 @@ class Fat {
 
   // Reads a directory and returns its entries with their place in it.
   readDir(first) {
+    const known = this.folders.get(first);
+    if (known) {
+      return known;
+    }
     const chain = this.chain(first);
     const data = this.readChain(chain);
     const entries = [];
-    const used = new Set();
+    const shorts = [];
     let name = [];
     let lfnStart = -1;
     let lfnSum = -1;
@@ -324,7 +333,7 @@ class Fat {
         continue;
       }
       const short = data.slice(i, i + 11);
-      used.add(Array.from(short).join(","));
+      shorts.push(i);
       if (attr & 0x08) {
         label = String.fromCharCode(...short).trim();
         lfnStart = -1;
@@ -369,7 +378,26 @@ class Fat {
         at: i,
       });
     }
-    return { first, chain, data, entries, used, label };
+    const result = {
+      first,
+      chain,
+      data,
+      entries,
+      label,
+      // The short names in use, worked out only when a new long name needs one.
+      get used() {
+        const set = new Set();
+        for (const at of shorts) {
+          set.add(Array.from(data.slice(at, at + 11)).join(","));
+        }
+        return set;
+      },
+    };
+    if (this.folders.size > 16) {
+      this.folders.clear();
+    }
+    this.folders.set(first, result);
+    return result;
   }
 
   // The directory entry of a path, or null. The root has no entry of its own.
@@ -441,10 +469,11 @@ class Fat {
       };
       const base = clean(dot <= 0 ? name : name.slice(0, dot));
       const ext = clean(dot <= 0 ? "" : name.slice(dot + 1)).slice(0, 3);
+      const taken = dir.used;
       for (let n = 1; ; n++) {
         const tail = "~" + n;
         const candidate = shortBytes(base.slice(0, 8 - tail.length) + tail, ext);
-        if (!dir.used.has(Array.from(candidate).join(","))) {
+        if (!taken.has(Array.from(candidate).join(","))) {
           short = candidate;
           break;
         }

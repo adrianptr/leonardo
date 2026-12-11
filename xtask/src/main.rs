@@ -69,6 +69,15 @@ fn build() -> Result<PathBuf, String> {
     Ok(esp)
 }
 
+/// Where the test disk and its helper files live. The system temporary folder
+/// is used because the project folder may sit on a slow mounted volume, which
+/// makes every disk write of the emulator wait.
+fn work_dir() -> PathBuf {
+    let dir = env::temp_dir().join("leonardo-test");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 /// Makes the small disk the storage driver is tested with. Its first sector
 /// holds a marker, the driver writes to a disk only when it finds it.
 fn make_test_disk(path: &Path) -> Result<(), String> {
@@ -98,14 +107,15 @@ fn make_test_disk(path: &Path) -> Result<(), String> {
         ));
     }
     make_ext_partition(path)?;
-    make_exfat_partition(path)
+    make_exfat_partition(path)?;
+    make_ntfs_partition(path)
 }
 
 /// Formats a separate image with exFAT and copies it into its partition.
 fn make_exfat_partition(disk: &Path) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let error = |e: std::io::Error| format!("cannot build the exFAT partition: {e}");
-    let image = root().join("target/exfat.img");
+    let image = work_dir().join("exfat.img");
     fs::write(&image, vec![0u8; (EXFAT_SECTORS * 512) as usize]).map_err(error)?;
     let made = Command::new(find_tool("mkfs.exfat"))
         .args(["-L", "LEOEXF"])
@@ -134,10 +144,75 @@ fn make_exfat_partition(disk: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats a separate image with NTFS, copies files in with the host tools and
+/// then puts the image in its partition.
+fn make_ntfs_partition(disk: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let error = |e: std::io::Error| format!("cannot build the NTFS partition: {e}");
+    let image = work_dir().join("ntfs.img");
+    let source = work_dir().join("ntfs-root");
+    let _ = fs::remove_dir_all(&source);
+    fs::create_dir_all(&source).map_err(error)?;
+    fs::write(&image, vec![0u8; (NTFS_SECTORS * 512) as usize]).map_err(error)?;
+    let run = |tool: &str, args: &[&str]| -> Result<(), String> {
+        let out = Command::new(find_tool(tool))
+            .args(args)
+            .output()
+            .map_err(|e| format!("{tool} is needed to build the test disk: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{tool} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    };
+    let image_text = image.to_string_lossy().into_owned();
+    run(
+        "mkntfs",
+        &["-F", "-Q", "-q", "-s", "512", "-L", "LEONTFS", &image_text],
+    )?;
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("hello.txt".into(), b"Hello from NTFS\n".to_vec()),
+        ("Long Name With Spaces.txt".into(), b"long\n".to_vec()),
+        (
+            "big.bin".into(),
+            (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect(),
+        ),
+    ];
+    for i in 0..80 {
+        files.push((format!("f{i}.txt"), format!("{i}\n").into_bytes()));
+    }
+    for (name, data) in &files {
+        let local = source.join(name);
+        fs::write(&local, data).map_err(error)?;
+        run(
+            "ntfscp",
+            &["-f", &image_text, &local.to_string_lossy(), name],
+        )?;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&image)
+        .and_then(|mut f| f.read_to_end(&mut bytes))
+        .map_err(error)?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .open(disk)
+        .map_err(error)?;
+    target
+        .seek(SeekFrom::Start(NTFS_FIRST * 512))
+        .and_then(|_| target.write_all(&bytes))
+        .map_err(error)?;
+    let _ = fs::remove_file(&image);
+    let _ = fs::remove_dir_all(&source);
+    Ok(())
+}
+
 /// Fills a folder on the host and turns it into the ext4 partition of the test disk.
 fn make_ext_partition(disk: &Path) -> Result<(), String> {
     let error = |e: std::io::Error| format!("cannot build the ext4 partition: {e}");
-    let source = root().join("target/ext4-root");
+    let source = work_dir().join("ext4-root");
     let _ = fs::remove_dir_all(&source);
     fs::create_dir_all(source.join("docs")).map_err(error)?;
     fs::create_dir_all(source.join("many")).map_err(error)?;
@@ -183,8 +258,8 @@ fn verify_volume(tool: &str, name: &str, first: u64, sectors: u64) -> Result<(),
         return Ok(());
     }
     let error = |e: std::io::Error| e.to_string();
-    let mut disk = fs::File::open(root().join("target/disk.img")).map_err(error)?;
-    let copy = root().join("target/volume-check.img");
+    let mut disk = fs::File::open(work_dir().join("disk.img")).map_err(error)?;
+    let copy = work_dir().join("volume-check.img");
     disk.seek(SeekFrom::Start(first * 512)).map_err(error)?;
     let mut bytes = vec![0u8; (sectors * 512) as usize];
     disk.read_exact(&mut bytes).map_err(error)?;
@@ -250,6 +325,7 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
             EXFAT_FIRST + EXFAT_SECTORS - 1,
             "exfat",
         ),
+        (data_type, NTFS_FIRST, NTFS_FIRST + NTFS_SECTORS - 1, "ntfs"),
     ];
     let mut entries = vec![0u8; 128 * 128];
     for (i, (kind, first, last, name)) in parts.iter().enumerate() {
@@ -287,7 +363,7 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
 fn qemu_command(esp: &Path) -> Result<Command, String> {
     let vars = root().join("target/OVMF_VARS.fd");
     fs::copy(OVMF_VARS, &vars).map_err(|e| format!("OVMF vars not found: {e}"))?;
-    let disk = root().join("target/disk.img");
+    let disk = work_dir().join("disk.img");
     make_test_disk(&disk)?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-m", "256M", "-smp", "4"])
@@ -304,6 +380,11 @@ fn qemu_command(esp: &Path) -> Result<Command, String> {
         ))
         .args(["-device", "virtio-blk-pci,drive=disk0,disable-legacy=on"])
         .arg("-no-reboot");
+    // Hardware virtualization is much faster, but it changes the timing the
+    // scheduler checks rely on, so it is opt in: LEONARDO_KVM=1.
+    if env::var_os("LEONARDO_KVM").is_some() {
+        qemu.args(["-accel", "kvm", "-cpu", "host"]);
+    }
     Ok(qemu)
 }
 
@@ -318,8 +399,8 @@ fn run(esp: &Path, flags: &[String]) -> Result<(), String> {
 }
 
 /// Where the FAT32 data partition of the test disk starts and how long it is.
-/// The size of the test disk, 144 MiB.
-const TEST_DISK_SECTORS: u64 = 294_912;
+/// The size of the test disk, 176 MiB.
+const TEST_DISK_SECTORS: u64 = 360_448;
 const DATA_FIRST: u64 = 51200;
 const DATA_SECTORS: u64 = 81920;
 /// The ext4 partition, filled by the host, 32 MiB.
@@ -328,6 +409,9 @@ const EXT_SECTORS: u64 = 65_536;
 /// The exFAT partition, 32 MiB.
 const EXFAT_FIRST: u64 = 198_656;
 const EXFAT_SECTORS: u64 = 65_536;
+/// The NTFS partition, filled by the host, 32 MiB.
+const NTFS_FIRST: u64 = 264_192;
+const NTFS_SECTORS: u64 = 65_536;
 
 const READY_MESSAGE: &str = "Leonardo ready";
 
@@ -348,7 +432,7 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
     }
     let mut child = qemu.spawn().map_err(|e| e.to_string())?;
     let mut ready = false;
-    for _ in 0..240 {
+    for _ in 0..800 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         if fs::read_to_string(&log).is_ok_and(|text| text.contains(READY_MESSAGE)) {
             ready = true;
@@ -442,6 +526,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Filesystem exfat ok") {
         return Err("the exFAT driver failed its test".into());
+    }
+    if !log.contains("Mounted vda6 as ntfs on /vda6, label LEONTFS") {
+        return Err("the NTFS volume was not mounted".into());
+    }
+    if !log.contains("Filesystem ntfs ok") {
+        return Err("the NTFS driver failed to read the host made volume".into());
     }
     if !log.contains("Filesystem fat32 ok") {
         return Err("the FAT32 driver failed its test".into());

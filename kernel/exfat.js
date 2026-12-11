@@ -73,6 +73,7 @@ class ExFat {
     this.clusterBytes = this.sectorsPerCluster * SECTOR;
     this.cache = new Map();
     this.dirty = new Set();
+    this.folders = new Map();
     this.bitmapCache = new Map();
     this.bitmapDirty = new Set();
     this.hint = 0;
@@ -164,6 +165,7 @@ class ExFat {
   }
 
   setFat(cluster, value) {
+    this.folders.clear();
     const index = Math.floor(cluster / 128);
     put32(this.fatSector(index), (cluster % 128) * 4, value);
     this.dirty.add(index);
@@ -269,6 +271,7 @@ class ExFat {
   }
 
   writeChain(chain, data) {
+    this.folders.clear();
     const padded = new Uint8Array(chain.length * this.clusterBytes);
     padded.set(data);
     let at = 0;
@@ -280,6 +283,7 @@ class ExFat {
   }
 
   patchChain(chain, offset, bytes) {
+    this.folders.clear();
     let pos = offset;
     const end = offset + bytes.length;
     while (pos < end) {
@@ -332,6 +336,10 @@ class ExFat {
 
   // Reads the entry sets of a folder.
   readDir(dir) {
+    const known = this.folders.get(dir.cluster);
+    if (known) {
+      return known;
+    }
     const chain = dir.root ? this.chain(dir.cluster, 0, false) : this.entryChain(dir);
     const data = this.readChain(chain);
     const entries = [];
@@ -373,7 +381,12 @@ class ExFat {
       });
       i += count * ENTRY;
     }
-    return { chain, data, entries };
+    const result = { chain, data, entries };
+    if (this.folders.size > 16) {
+      this.folders.clear();
+    }
+    this.folders.set(dir.cluster, result);
+    return result;
   }
 
   find(parts) {

@@ -150,7 +150,32 @@ function checkExt(path) {
 
 // Every data partition is mounted on a path named after it. The volumes on
 // the test disk are exercised, others are only mounted and never written to.
-const tests = { fat32: exercise, exfat: exercise, ext4: checkExt };
+function checkNtfs(path) {
+  if (Vfs.decode(Vfs.readFile(path + "/hello.txt")) !== "Hello from NTFS\n") {
+    throw new Error("hello.txt is wrong");
+  }
+  if (!same(Vfs.readFile(path + "/big.bin"), pattern(300000, 7))) {
+    throw new Error("big.bin is wrong");
+  }
+  if (Vfs.decode(Vfs.readFile(path + "/Long Name With Spaces.txt")) !== "long\n") {
+    throw new Error("the long name file is wrong");
+  }
+  const names = Vfs.list(path).map((e) => e.name);
+  for (const wanted of ["$MFT", "hello.txt", "f79.txt"]) {
+    if (!names.includes(wanted)) {
+      throw new Error("the root folder does not list " + wanted);
+    }
+  }
+  if (Vfs.decode(Vfs.readFile(path + "/F79.TXT")) !== "79\n") {
+    throw new Error("a file of the big folder is wrong");
+  }
+  const stat = Vfs.stat(path + "/big.bin");
+  if (stat.size !== 300000 || stat.type !== "file") {
+    throw new Error("stat is wrong");
+  }
+}
+
+const tests = { fat32: exercise, exfat: exercise, ext4: checkExt, ntfs: checkNtfs };
 
 for (const p of partitions) {
   if (p.kind !== "data" && p.kind !== "linux") {
@@ -164,7 +189,7 @@ for (const p of partitions) {
     if (marker[0] === 0x4c && marker[1] === 0x45 && tests[volume.info.type]) {
       tests[volume.info.type](path);
       Vfs.unmount(path);
-      console.log("Filesystem", volume.info.type, "ok");
+      console.log("Filesystem", volume.info.type, "ok", Math.round(Kernel.ticks()), "ms");
     }
   } catch (e) {
     console.log("Filesystem failed", p.name, e.message || e);
