@@ -79,3 +79,7 @@ Choices and conventions of the project. Update this file whenever a new decision
 - `Mantis.require("debug")` turns on `stack` for every error created afterwards. Positions come from a per function table (`Proto.lines`) filled by the compiler at calls, `new`, `throw` and member reads, so a frame shows the line of the last such mark before its program counter.
 - Call positions point at the called name (for `a.b()` at `b`), `new` and `throw` at the keyword.
 - Hosts name the script with `Vm::set_script_name`, the kernel uses `boot.js`. `Vm::describe` shows the trace when an error has one.
+
+## Kernel layout
+
+- 2026-12-11 The kernel is made of two layers. The native layer (Rust, no_std) lives in kernel/native, crate leonardo-kernel-native, and only does what JavaScript cannot: CPU setup, interrupts, physical memory, framebuffer, clock and the Kernel object that scripts use. Policy, drivers and system calls are JavaScript in system. Entries above that mention kernel/src or leonardo-kernel describe the same code before this move.

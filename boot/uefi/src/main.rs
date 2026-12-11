@@ -11,8 +11,8 @@ use core::ffi::c_void;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use leonardo_kernel::framebuffer::{Framebuffer, PixelFormat};
-use leonardo_kernel::host;
+use leonardo_kernel_native::framebuffer::{Framebuffer, PixelFormat};
+use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
 const BOOT_SCRIPT: &str = include_str!("../../../system/boot.js");
@@ -220,7 +220,7 @@ fn init_heap(services: &BootServices) -> bool {
         );
         if status == 0 {
             // SAFETY: the firmware just gave this block to us and nothing else uses it.
-            unsafe { leonardo_kernel::init_heap(address as *mut u8, size) };
+            unsafe { leonardo_kernel_native::init_heap(address as *mut u8, size) };
             return true;
         }
     }
@@ -297,15 +297,15 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     };
     // SAFETY: the map buffer was filled by the firmware and stays reserved
     // as loader data, so the page allocator never hands it out.
-    unsafe { leonardo_kernel::memory::init_uefi(map.base, map.size, map.stride) };
+    unsafe { leonardo_kernel_native::memory::init_uefi(map.base, map.size, map.stride) };
     host::clear_console();
     if let Some(fb) = framebuffer {
         // SAFETY: the firmware reported this memory as the screen, it stays mapped
         // after the boot services end and nothing else uses it.
-        unsafe { leonardo_kernel::framebuffer::init(fb) };
+        unsafe { leonardo_kernel_native::framebuffer::init(fb) };
     }
     host::print(BANNER);
-    leonardo_kernel::start(BOOT_SCRIPT)
+    leonardo_kernel_native::start(BOOT_SCRIPT)
 }
 
 fn halt() -> ! {

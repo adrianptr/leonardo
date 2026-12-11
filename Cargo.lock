@@ -6,11 +6,11 @@ version = 4
 name = "leonardo-boot-uefi"
 version = "0.0.0"
 dependencies = [
- "leonardo-kernel",
+ "leonardo-kernel-native",
 ]
 
 [[package]]
-name = "leonardo-kernel"
+name = "leonardo-kernel-native"
 version = "0.0.0"
 dependencies = [
  "mantis",

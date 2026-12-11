@@ -24,7 +24,7 @@
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
 | mantis | Mantis, the JavaScript engine (Rust) |
-| kernel | Minimal native glue that hosts Mantis on bare metal (allocator, text output, clock) |
+| kernel/native | The native layer of the kernel, in Rust. It gives JavaScript the hardware (CPU setup, interrupts, memory, framebuffer, clock) and hosts Mantis on bare metal. Scheduling policy, drivers and system calls belong to the JavaScript layer in system |
 | system | The operating system itself, written in JavaScript |
 | tools | Build and run scripts |
 | docs | Documentation |

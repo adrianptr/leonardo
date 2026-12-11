@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds kernel/src/font8x16.bin, the bitmap font of the text console.
+"""Builds kernel/native/src/font8x16.bin, the bitmap font of the text console.
 
 Each glyph is 16 bytes, one byte per row with the leftmost pixel in the top
 bit. Glyphs cover the printable ASCII range, from space to tilde. The shapes
@@ -27,7 +27,7 @@ for code in range(32, 127):
             if image.getpixel((x, y)) >= 110:
                 row |= 0x80 >> x
         out.append(row)
-open("kernel/src/font8x16.bin", "wb").write(out)
+open("kernel/native/src/font8x16.bin", "wb").write(out)
 if "--preview" in sys.argv:
     for text in ("Leonardo ready", "fib(20) = 6765 {a: [1]}"):
         for y in range(HEIGHT):

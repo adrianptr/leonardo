@@ -304,7 +304,7 @@ fn check() -> Result<(), String> {
     status(Command::new(&cargo).current_dir(root()).args([
         "clippy",
         "-p",
-        "leonardo-kernel",
+        "leonardo-kernel-native",
         "--target",
         TARGET,
         "--",
@@ -314,7 +314,7 @@ fn check() -> Result<(), String> {
     status(Command::new(&cargo).current_dir(root()).args([
         "clippy",
         "-p",
-        "leonardo-kernel",
+        "leonardo-kernel-native",
         "--all-targets",
         "--",
         "-D",
@@ -339,6 +339,6 @@ fn test() -> Result<(), String> {
         "-p",
         "mantis",
         "-p",
-        "leonardo-kernel",
+        "leonardo-kernel-native",
     ]))
 }
