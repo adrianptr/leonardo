@@ -27,7 +27,7 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 - `Storage.read(disk, sector, count)` returns a Uint8Array.
 - `Storage.write(disk, sector, data)` writes a whole number of sectors.
 
-Up to 8 sectors move in one request, and the driver waits for the answer by polling. Interrupts and a request queue come with the file system.
+Longer reads and writes are split into requests of 8 sectors, and the driver waits for the answer by polling. Interrupts and a request queue come with the file system.
 
 ## Partitions
 

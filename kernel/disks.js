@@ -42,3 +42,89 @@ for (const disk of Storage.devices) {
   }
 }
 Storage.partitions = partitions;
+
+// Mounts the first data partition and exercises the file system on the test
+// disk. Real disks are only mounted, never written to.
+function same(a, b) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pattern(length, seed) {
+  const data = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    data[i] = (i * 31 + seed) & 0xff;
+  }
+  return data;
+}
+
+function exercise(path) {
+  Vfs.writeFile(path + "/hello.txt", "Hello Leonardo");
+  if (Vfs.decode(Vfs.readFile(path + "/hello.txt")) !== "Hello Leonardo") {
+    throw new Error("small file mismatch");
+  }
+  Vfs.mkdir(path + "/Documents");
+  const big = pattern(70000, 5);
+  const name = path + "/Documents/A long file name for testing.txt";
+  Vfs.writeFile(name, big);
+  if (!same(Vfs.readFile(name), big)) {
+    throw new Error("large file mismatch");
+  }
+  // Overwrite with something smaller, then rename and remove.
+  const small = pattern(900, 9);
+  Vfs.writeFile(name, small);
+  if (!same(Vfs.readFile(name), small)) {
+    throw new Error("overwrite mismatch");
+  }
+  Vfs.writeFile(path + "/temp.bin", pattern(5000, 1));
+  Vfs.rename(path + "/temp.bin", path + "/Documents/moved.bin");
+  if (Vfs.exists(path + "/temp.bin") || !Vfs.exists(path + "/documents/MOVED.BIN")) {
+    throw new Error("rename failed");
+  }
+  Vfs.remove(path + "/Documents/moved.bin");
+  for (let i = 0; i < 40; i++) {
+    Vfs.writeFile(path + "/Documents/file number " + i + ".txt", "entry " + i);
+  }
+  const names = Vfs.list(path + "/Documents").map((e) => e.name);
+  if (names.length !== 41 || !names.includes("file number 39.txt")) {
+    throw new Error("directory listing wrong, " + names.length);
+  }
+  for (let i = 0; i < 40; i++) {
+    Vfs.remove(path + "/Documents/file number " + i + ".txt");
+  }
+  let refused = false;
+  try {
+    Vfs.remove(path + "/Documents");
+  } catch (e) {
+    refused = true;
+  }
+  if (!refused) {
+    throw new Error("a folder with files was removed");
+  }
+}
+
+for (const p of partitions) {
+  if (p.kind !== "data") {
+    continue;
+  }
+  try {
+    const volume = Vfs.mount("/data", p);
+    console.log("Mounted", p.name, "as", volume.info.type, "on /data, label", volume.info.label);
+    const disk = p.parent;
+    const marker = Storage.read(disk, 0, 1);
+    if (marker[0] === 0x4c && marker[1] === 0x45) {
+      exercise("/data");
+      Vfs.unmount("/data");
+      console.log("Filesystem fat32 ok");
+    }
+  } catch (e) {
+    console.log("Filesystem failed", e.message || e);
+  }
+}

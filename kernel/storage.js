@@ -148,9 +148,6 @@ function check(disk, sector, count) {
   if (!Number.isInteger(sector) || !Number.isInteger(count) || sector < 0 || count < 1) {
     throw new RangeError("invalid sector range");
   }
-  if (count > MAX_SECTORS) {
-    throw new RangeError("at most " + MAX_SECTORS + " sectors at a time");
-  }
   if (sector + count > disk.sectors) {
     throw new RangeError("sector range is past the end of the disk");
   }
@@ -178,8 +175,18 @@ const Storage = {
   read(disk, sector, count = 1) {
     check(disk, sector, count);
     const raw = disk.parent || disk;
-    request(raw, 0, (disk.first || 0) + sector, count);
-    return Kernel.device.copyOut(raw.memory + DATA, count * SECTOR);
+    const base = disk.first || 0;
+    if (count <= MAX_SECTORS) {
+      request(raw, 0, base + sector, count);
+      return Kernel.device.copyOut(raw.memory + DATA, count * SECTOR);
+    }
+    const out = new Uint8Array(count * SECTOR);
+    for (let done = 0; done < count; done += MAX_SECTORS) {
+      const n = Math.min(MAX_SECTORS, count - done);
+      request(raw, 0, base + sector + done, n);
+      out.set(Kernel.device.copyOut(raw.memory + DATA, n * SECTOR), done * SECTOR);
+    }
+    return out;
   },
 
   // Writes whole sectors, data must be a multiple of 512 bytes.
@@ -190,8 +197,12 @@ const Storage = {
     const count = data.length / SECTOR;
     check(disk, sector, count);
     const raw = disk.parent || disk;
-    Kernel.device.copyIn(raw.memory + DATA, data);
-    request(raw, 1, (disk.first || 0) + sector, count);
+    const base = disk.first || 0;
+    for (let done = 0; done < count; done += MAX_SECTORS) {
+      const n = Math.min(MAX_SECTORS, count - done);
+      Kernel.device.copyIn(raw.memory + DATA, data.slice(done * SECTOR, (done + n) * SECTOR));
+      request(raw, 1, base + sector + done, n);
+    }
   },
 };
 

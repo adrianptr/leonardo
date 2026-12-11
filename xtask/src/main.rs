@@ -72,16 +72,83 @@ fn build() -> Result<PathBuf, String> {
 /// Makes the small disk the storage driver is tested with. Its first sector
 /// holds a marker, the driver writes to a disk only when it finds it.
 fn make_test_disk(path: &Path) -> Result<(), String> {
+    // Only the start is written, the rest of the file stays a hole.
     let mut data = vec![0u8; 1 << 20];
     data[..13].copy_from_slice(b"LEONARDO-TEST");
-    write_partition_table(&mut data);
-    fs::write(path, data).map_err(|e| format!("cannot write the test disk: {e}"))
+    write_partition_table(&mut data, TEST_DISK_SECTORS);
+    let error = |e: std::io::Error| format!("cannot write the test disk: {e}");
+    fs::write(path, data).map_err(error)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(error)?;
+    file.set_len(TEST_DISK_SECTORS * 512).map_err(error)?;
+    // The data partition gets a FAT32 file system from the host tools.
+    let made = Command::new(find_tool("mkfs.fat"))
+        .args(["-F", "32", "-s", "1", "-S", "512", "-n", "LEODATA"])
+        .arg(format!("--offset={DATA_FIRST}"))
+        .arg(path)
+        .arg((DATA_SECTORS / 2).to_string())
+        .output()
+        .map_err(|e| format!("mkfs.fat is needed to build the test disk: {e}"))?;
+    if !made.status.success() {
+        return Err(format!(
+            "mkfs.fat failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Lets the host check the FAT32 volume the system wrote, when its checker is there.
+fn verify_data_partition() -> Result<(), String> {
+    let checker = find_tool("fsck.fat");
+    if !checker.exists() {
+        println!("fsck.fat not found, the volume was not checked by the host");
+        return Ok(());
+    }
+    let disk = fs::File::open(root().join("target/disk.img")).map_err(|e| e.to_string())?;
+    let copy = root().join("target/data-partition.img");
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut disk = disk;
+        disk.seek(SeekFrom::Start(DATA_FIRST * 512))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = vec![0u8; (DATA_SECTORS * 512) as usize];
+        disk.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        fs::File::create(&copy)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(|e| e.to_string())?;
+    }
+    let out = Command::new(checker)
+        .arg("-n")
+        .arg(&copy)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&copy);
+    if out.status.success() {
+        println!("fsck.fat found the FAT32 volume consistent");
+        Ok(())
+    } else {
+        Err(format!(
+            "fsck.fat found problems in the FAT32 volume\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        ))
+    }
+}
+
+/// Finds a tool that may live in the system folders, which are often not in the path.
+fn find_tool(name: &str) -> PathBuf {
+    ["/sbin", "/usr/sbin", "/usr/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Writes a primary GUID partition table with a system and a swap partition.
-fn write_partition_table(disk: &mut [u8]) {
+fn write_partition_table(disk: &mut [u8], sectors: u64) {
     const SECTOR: usize = 512;
-    let sectors = (disk.len() / SECTOR) as u64;
     // GUIDs as stored, the first three fields are little endian.
     let guid = |last: u8| -> [u8; 16] {
         let mut g = [0u8; 16];
@@ -91,9 +158,15 @@ fn write_partition_table(disk: &mut [u8]) {
         g[15] = last;
         g
     };
+    // The third type is the one for basic data, mixed endian like the others.
+    let data_type = [
+        0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
+        0xc7,
+    ];
     let parts = [
-        (guid(1), 34u64, 1023u64, "system"),
-        (guid(2), 1024, 2013, "swap"),
+        (guid(1), 2048u64, 34815u64, "system"),
+        (guid(2), 34816, 51199, "swap"),
+        (data_type, DATA_FIRST, DATA_FIRST + DATA_SECTORS - 1, "data"),
     ];
     let mut entries = vec![0u8; 128 * 128];
     for (i, (kind, first, last, name)) in parts.iter().enumerate() {
@@ -160,6 +233,12 @@ fn run(esp: &Path, flags: &[String]) -> Result<(), String> {
     }
     status(&mut qemu)
 }
+
+/// Where the FAT32 data partition of the test disk starts and how long it is.
+/// The size of the test disk, 128 MiB.
+const TEST_DISK_SECTORS: u64 = 262_144;
+const DATA_FIRST: u64 = 51200;
+const DATA_SECTORS: u64 = 81920;
 
 const READY_MESSAGE: &str = "Leonardo ready";
 
@@ -233,6 +312,9 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
     }
     let _ = child.kill();
     let _ = child.wait();
+    if ready && !screenshot && result.is_ok() {
+        result = verify_data_partition();
+    }
     let text = fs::read_to_string(&log).unwrap_or_default();
     print!("{}", clean_serial(&text));
     if !ready {
@@ -256,6 +338,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Partition vda1 system system") || !log.contains("Partition vda2 swap swap") {
         return Err("the partition table of the test disk was not read".into());
+    }
+    if !log.contains("Mounted vda3 as fat32 on /data, label LEODATA") {
+        return Err("the FAT32 volume was not mounted".into());
+    }
+    if !log.contains("Filesystem fat32 ok") {
+        return Err("the FAT32 driver failed its test".into());
     }
     if !log.contains("Partition offset ok") {
         return Err("a partition did not write at its own offset".into());
