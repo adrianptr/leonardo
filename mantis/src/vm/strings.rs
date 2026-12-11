@@ -15,6 +15,27 @@ pub(super) fn install(vm: &mut Vm) {
         }
         Ok(vm.heap.alloc_string_utf16(out))
     });
+    vm.define_native(ctor, "raw", |vm, _, a| {
+        let strings = a.first().copied().unwrap_or(Value::UNDEFINED);
+        let key = vm.heap.intern("raw");
+        let raw = vm.get_value(strings, Key::Name(key))?;
+        let length_key = Key::Name(vm.realm.length);
+        let length = vm.get_value(raw, length_key)?;
+        let count = vm.to_number(length)?;
+        let mut out = JsString::new();
+        let mut i = 0usize;
+        while (i as f64) < count {
+            let part = vm.get_value(raw, Key::Index(i as u32))?;
+            out.extend_from_slice(&vm.string_of(part)?);
+            if i + 1 < count as usize {
+                if let Some(v) = a.get(i + 1) {
+                    out.extend_from_slice(&vm.string_of(*v)?);
+                }
+            }
+            i += 1;
+        }
+        Ok(vm.heap.alloc_string_utf16(out))
+    });
     vm.define_native(ctor, "fromCodePoint", |vm, _, a| {
         let mut out = JsString::new();
         for v in a {

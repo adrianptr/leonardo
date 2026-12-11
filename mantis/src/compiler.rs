@@ -387,6 +387,7 @@ fn walk_expr(e: &Expr, out: &mut BTreeSet<String>, inside: bool) {
             }
         }
         Expr::Await(v) => walk_expr(v, out, inside),
+        Expr::TemplateObject(..) => {}
         Expr::Template(_, exprs) => {
             for e in exprs {
                 walk_expr(e, out, inside);
@@ -532,6 +533,7 @@ fn has_side_effects(e: &Expr) -> bool {
         Expr::Object(_)
         | Expr::Member { .. }
         | Expr::Template(..)
+        | Expr::TemplateObject(..)
         | Expr::Yield(..)
         | Expr::Await(..) => true,
         _ => false,
@@ -1946,6 +1948,21 @@ impl Compiler {
                     self.after_yield(dst, None)?;
                 }
             }
+            Expr::TemplateObject(cooked, raw) => {
+                let raw_array = self.alloc()?;
+                self.emit(Op::NewArray(dst));
+                self.emit(Op::NewArray(raw_array));
+                let t = self.alloc()?;
+                for (list, target) in [(cooked, dst), (raw, raw_array)] {
+                    for text in list {
+                        let k = self.constant(Constant::String(text.clone()));
+                        self.emit(Op::LoadConst(t, k));
+                        self.emit(Op::ArrayPush(target, t));
+                    }
+                }
+                let k = self.name_const("raw")?;
+                self.emit(Op::InitProp(dst, k, raw_array));
+            }
             Expr::Template(strings, exprs) => {
                 let acc = self.alloc()?;
                 let k = self.constant(Constant::String(strings[0].clone()));
@@ -1953,7 +1970,9 @@ impl Compiler {
                 for (e, text) in exprs.iter().zip(&strings[1..]) {
                     let mark = self.f().next_reg;
                     let r = self.expr(e)?;
-                    self.emit(Op::Binary(BinOp::Add, acc, acc, r));
+                    let t = self.alloc()?;
+                    self.emit(Op::Unary(UnOp::ToStr, t, r));
+                    self.emit(Op::Binary(BinOp::Add, acc, acc, t));
                     if !text.is_empty() {
                         let t = self.alloc()?;
                         let k = self.constant(Constant::String(text.clone()));

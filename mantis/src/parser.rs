@@ -1060,6 +1060,27 @@ impl Parser {
         Ok(args)
     }
 
+    /// Parses the expressions of the `${}` parts of a template.
+    fn template_exprs(&mut self, sources: &[String]) -> PResult<Vec<Expr>> {
+        let mut exprs = Vec::with_capacity(sources.len());
+        for source in sources {
+            let mut sub = Parser {
+                tokens: tokenize(source)?,
+                pos: 0,
+                no_in: false,
+                depth: self.depth,
+                in_async: self.in_async,
+                pending_async: false,
+            };
+            let e = sub.expression()?;
+            if !sub.at_eof() {
+                return self.error("unexpected token in template");
+            }
+            exprs.push(e);
+        }
+        Ok(exprs)
+    }
+
     /// Parses member accesses and, when `calls` is true, calls.
     fn suffixes(&mut self, mut expr: Expr, calls: bool) -> PResult<Expr> {
         loop {
@@ -1071,6 +1092,18 @@ impl Parser {
                 let index = self.expression()?;
                 self.expect_punct("]")?;
                 expr = member(expr, MemberProp::Computed(Box::new(index)), false);
+            } else if let (true, TokenKind::Template(strings, raws, sources)) =
+                (calls, self.tok().kind.clone())
+            {
+                // A tagged template calls the tag with the strings and the values.
+                self.advance();
+                let mut args = alloc::vec![Expr::TemplateObject(strings, raws)];
+                args.extend(self.template_exprs(&sources)?);
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    args,
+                    optional: false,
+                };
             } else if calls && self.is_punct("(") {
                 self.advance();
                 let args = self.arguments()?;
@@ -1141,24 +1174,9 @@ impl Parser {
                 self.advance();
                 Ok(Expr::RegExp(pattern, flags))
             }
-            TokenKind::Template(strings, sources) => {
+            TokenKind::Template(strings, _, sources) => {
                 self.advance();
-                let mut exprs = Vec::with_capacity(sources.len());
-                for source in &sources {
-                    let mut sub = Parser {
-                        tokens: tokenize(source)?,
-                        pos: 0,
-                        no_in: false,
-                        depth: self.depth,
-                        in_async: self.in_async,
-                        pending_async: false,
-                    };
-                    let e = sub.expression()?;
-                    if !sub.at_eof() {
-                        return self.error("unexpected token in template");
-                    }
-                    exprs.push(e);
-                }
+                let exprs = self.template_exprs(&sources)?;
                 Ok(Expr::Template(strings, exprs))
             }
             TokenKind::Identifier(name)

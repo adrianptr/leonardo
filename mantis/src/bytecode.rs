@@ -44,6 +44,8 @@ pub enum UnOp {
     Not,
     BitNot,
     Typeof,
+    /// Converts to a string with the string hint, as a template substitution does.
+    ToStr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

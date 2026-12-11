@@ -29,11 +29,12 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] Classes (constructors, methods, getters and setters, static members, fields, extends, super calls and super member access, class constructors need new) and spread in calls
 - [x] Class gaps closed: private fields, methods and accessors (including static and the `#x in o` check), static blocks, named class expression inner binding, subclassing native Array and Map, field initializers no longer see constructor parameters, function name and length
 - [ ] Class details left for later: computed field keys are evaluated per instance, `this` inside static field initializers, private names are also found through the prototype chain, double initialization of a private field is not rejected
-- [x] Switch statements and untagged template literals (tagged templates still missing)
+- [x] Switch statements, template literals and tagged templates (String.raw included; the strings array is built on every evaluation and is not frozen or cached per call site)
 - [x] Destructuring (declarations, assignments, parameters, nested, defaults, rest) and for-in and for-of over arrays and strings
 - [x] Symbols (Symbol(), Symbol.iterator), the iterator protocol for for-of, spread and destructuring, and the arguments object
 - [x] Closing iterators on early exit (for of and array destructuring), destructuring in catch clauses
-- [ ] Still open here: well known symbols besides iterator, releasing pinned constants of finished chunks, closing an iterator when a destructuring default throws
+- [x] Well known symbols toPrimitive, toStringTag and hasInstance (Object.prototype.toString reports tags)
+- [ ] Still open here: the symbols match, replace, split, search, species and unscopables, releasing pinned constants of finished chunks, closing an iterator when a destructuring default throws
 - [x] Generators (function*, yield, yield*, generator methods, next, return and throw)
 - [x] Generator gaps closed: return runs finally blocks, yield* passes sent values, closes the inner iterator and yields its return value
 - [ ] Generator details left: throw is not forwarded to the inner iterator of yield*
@@ -42,7 +43,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] Promise details left: top level await, subclassing Promise, yield* inside async generators, awaiting the return value of an async generator, closing an async iterator waits for its return promise
 - [x] Standard library: Math, Number, Boolean, String, Array, Object statics, JSON, Map, Set, WeakMap, WeakSet, Date, RegExp
 - [x] Standard library gaps closed: real iterators for arrays, strings and matchAll, wrapper objects, Symbol.for, keyFor and description, Promise.any
-- [ ] Library details left for later: time zones in Date, Symbol.toStringTag, Symbol.match and friends, JSON for wrapper objects, indexed access on String objects
+- [ ] Library details left for later: time zones in Date, JSON for wrapper objects, indexed access on String objects
 - [ ] Standard library (written in Rust or in JavaScript): Object, Function, Array methods, String, Number, Boolean, Math, JSON, Error types, Map, Set, Date, RegExp
 - [ ] Missing semantics noted so far: toString and valueOf are not used when converting objects, top level let, const and var are registers and not global properties, index keys on plain objects are stored as strings, native code must not keep unrooted heap values across calls into scripts
 - [ ] Math library written in house (no_std): pow with fractional exponents, exp, log, trigonometry

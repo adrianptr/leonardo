@@ -16,6 +16,36 @@ pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.symbol_prototype;
     vm.define_value(ctor, "prototype", Value::object(proto));
     vm.define_value(proto, "constructor", value);
+    let [to_primitive, to_string_tag, has_instance] = vm.realm.well_known;
+    vm.define_value(ctor, "toPrimitive", to_primitive);
+    vm.define_value(ctor, "toStringTag", to_string_tag);
+    vm.define_value(ctor, "hasInstance", has_instance);
+    // The built in collections and promises report their kind through the tag.
+    for name in ["Map", "Set", "WeakMap", "WeakSet", "Promise", "Symbol"] {
+        let key = vm.heap.intern(name);
+        let Some(Property::Data { value, .. }) =
+            vm.heap.lookup(global, PropertyKey::String(key)).copied()
+        else {
+            continue;
+        };
+        let Some(class) = value.as_object() else {
+            continue;
+        };
+        let proto_key = PropertyKey::String(vm.realm.prototype);
+        if let Some(Property::Data { value, .. }) = vm.heap.lookup(class, proto_key).copied() {
+            if let Some(p) = value.as_object() {
+                let text = vm.heap.alloc_string(name);
+                vm.heap.define(
+                    p,
+                    PropertyKey::Symbol(to_string_tag.heap_handle().unwrap()),
+                    Property::Data {
+                        value: text,
+                        flags: CONFIGURABLE,
+                    },
+                );
+            }
+        }
+    }
     vm.define_native(ctor, "for", symbol_for);
     vm.define_native(ctor, "keyFor", key_for);
     vm.define_native(proto, "toString", |vm, this, _| {

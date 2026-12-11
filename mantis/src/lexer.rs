@@ -60,8 +60,8 @@ pub enum TokenKind {
     Keyword(&'static str),
     Number(f64),
     String(String),
-    /// A template literal: the text parts and the source of each `${}` part.
-    Template(Vec<String>, Vec<String>),
+    /// A template literal: the text parts, their raw source and the source of each `${}` part.
+    Template(Vec<String>, Vec<String>, Vec<String>),
     /// A regular expression literal: the pattern and the flags.
     RegExp(String, String),
     Punctuator(&'static str),
@@ -399,24 +399,44 @@ impl<'a> Lexer<'a> {
     fn template(&mut self) -> Result<TokenKind, LexError> {
         self.bump();
         let mut strings = Vec::new();
+        let mut raws = Vec::new();
         let mut sources = Vec::new();
         let mut text = String::new();
+        let mut raw = String::new();
         loop {
             match self.bump() {
                 None => return self.error("unterminated template"),
                 Some('`') => {
                     strings.push(text);
-                    return Ok(TokenKind::Template(strings, sources));
+                    raws.push(raw);
+                    return Ok(TokenKind::Template(strings, raws, sources));
                 }
-                Some('\\') => text.push(self.escape()?),
+                Some('\\') => {
+                    let before = self.rest;
+                    text.push(self.escape()?);
+                    raw.push('\\');
+                    raw.push_str(&before[..before.len() - self.rest.len()]);
+                }
                 Some('$') if self.peek() == Some('{') => {
                     self.bump();
                     strings.push(core::mem::take(&mut text));
+                    raws.push(core::mem::take(&mut raw));
                     let mut source = String::new();
                     self.copy_braced(&mut source, 0)?;
                     sources.push(source);
                 }
-                Some(c) => text.push(c),
+                Some('\r') => {
+                    // Line breaks are normalized to a line feed.
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    text.push('\n');
+                    raw.push('\n');
+                }
+                Some(c) => {
+                    text.push(c);
+                    raw.push(c);
+                }
             }
         }
     }

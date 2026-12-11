@@ -182,6 +182,8 @@ pub enum Expr {
     Class(Box<Class>),
     /// Text parts around the expressions, always one more part than expressions.
     Template(Vec<String>, Vec<Expr>),
+    /// The strings array handed to a template tag, with its `raw` property.
+    TemplateObject(Vec<String>, Vec<String>),
     Spread(Box<Expr>),
     /// `yield value` or, when the flag is set, `yield* iterable`.
     Yield(Option<Box<Expr>>, bool),

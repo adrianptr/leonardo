@@ -13,6 +13,7 @@ use crate::value::Handle;
 use crate::value::{Kind, Value};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -147,6 +148,8 @@ struct Realm {
     async_generator_prototype: Handle,
     /// The well known symbol `Symbol.asyncIterator`.
     async_iterator_symbol: Value,
+    /// `Symbol.toPrimitive`, `Symbol.toStringTag` and `Symbol.hasInstance`.
+    well_known: [Value; 3],
     promise_prototype: Handle,
     regexp_prototype: Handle,
     /// Shared by the iterators of arrays, strings, maps and sets.
@@ -292,6 +295,15 @@ impl Vm {
         let iterator_symbol = heap.alloc_symbol(Some(iterator_description));
         let async_description = heap.intern("Symbol.asyncIterator");
         let async_iterator_symbol = heap.alloc_symbol(Some(async_description));
+        let well_known = [
+            "Symbol.toPrimitive",
+            "Symbol.toStringTag",
+            "Symbol.hasInstance",
+        ]
+        .map(|name| {
+            let description = heap.intern(name);
+            heap.alloc_symbol(Some(description))
+        });
         let realm = Realm {
             object_prototype,
             function_prototype,
@@ -314,6 +326,7 @@ impl Vm {
             generator_prototype,
             async_generator_prototype,
             async_iterator_symbol,
+            well_known,
             promise_prototype,
             regexp_prototype,
             iterator_prototype,
@@ -324,7 +337,10 @@ impl Vm {
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
-            pinned: alloc::vec![iterator_symbol, async_iterator_symbol],
+            pinned: [iterator_symbol, async_iterator_symbol]
+                .into_iter()
+                .chain(well_known)
+                .collect(),
             realm,
             native_depth: 0,
             cur_pc: 0,
@@ -2411,6 +2427,14 @@ impl Vm {
                 Ok(Value::bool(self.has_property(h, key)))
             }
             InstanceOf => {
+                if let Some(h) = y.as_object() {
+                    let key = Key::Symbol(self.realm.well_known[2].heap_handle().unwrap());
+                    let method = self.object_get(h, key, y)?;
+                    if !method.is_undefined() && !method.is_null() {
+                        let result = self.call_value(method, y, &[x])?;
+                        return Ok(Value::bool(self.to_boolean(result)));
+                    }
+                }
                 let Some(ctor) = y.as_object().filter(|h| {
                     !matches!(
                         self.heap.object(*h).kind,
@@ -2465,6 +2489,14 @@ impl Vm {
             UnOp::ToNumber => Value::number(self.to_number(v)?),
             UnOp::Not => Value::bool(!self.to_boolean(v)),
             UnOp::BitNot => Value::int(!number::to_int32(self.to_number(v)?)),
+            UnOp::ToStr => {
+                if v.as_string().is_some() {
+                    return Ok(v);
+                }
+                let p = self.primitive_with(v, Hint::String)?;
+                let units = self.to_string_units(p)?;
+                self.heap.alloc_string_utf16(units)
+            }
             UnOp::Typeof => {
                 let name = self.type_of(v);
                 self.maybe_collect();
@@ -2661,6 +2693,26 @@ impl Vm {
         let Some(h) = v.as_object() else {
             return Ok(v);
         };
+        let exotic = Key::Symbol(self.realm.well_known[0].heap_handle().unwrap());
+        let method = self.object_get(h, exotic, v)?;
+        if !method.is_undefined() && !method.is_null() {
+            if matches!(self.callable(method), Callable::No) {
+                return Err(RuntimeError::Type("Symbol.toPrimitive is not a function"));
+            }
+            let hint_text = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let hint_value = self.heap.alloc_string(hint_text);
+            let result = self.call_value(method, v, &[hint_value])?;
+            if result.as_object().is_some() {
+                return Err(RuntimeError::Type(
+                    "cannot convert object to primitive value",
+                ));
+            }
+            return Ok(result);
+        }
         let is_date = matches!(self.heap.object(h).kind, ObjectKind::Date(_));
         let string_first = hint == Hint::String || (hint == Hint::Default && is_date);
         let names = if string_first {
@@ -2956,8 +3008,37 @@ fn builtin_is_array(vm: &mut Vm, _this: Value, args: &[Value]) -> RResult<Value>
     Ok(Value::bool(is_array))
 }
 
-fn builtin_object_to_string(vm: &mut Vm, _this: Value, _args: &[Value]) -> RResult<Value> {
-    Ok(vm.heap.alloc_string("[object Object]"))
+fn builtin_object_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
+    let mut tag: String = if this.is_undefined() {
+        "Undefined"
+    } else if this.is_null() {
+        "Null"
+    } else if this.is_number() {
+        "Number"
+    } else if this.as_bool().is_some() {
+        "Boolean"
+    } else if this.as_string().is_some() {
+        "String"
+    } else {
+        "Object"
+    }
+    .into();
+    if let Some(h) = this.as_object() {
+        let builtin = match &vm.heap.object(h).kind {
+            ObjectKind::Array(_) => "Array",
+            ObjectKind::Function(_) | ObjectKind::Native(_) => "Function",
+            ObjectKind::Date(_) => "Date",
+            ObjectKind::RegExp(_) => "RegExp",
+            _ => "Object",
+        };
+        tag = builtin.into();
+        let key = Key::Symbol(vm.realm.well_known[1].heap_handle().unwrap());
+        let custom = vm.object_get(h, key, this)?;
+        if custom.as_string().is_some() {
+            tag = vm.display(custom);
+        }
+    }
+    Ok(vm.heap.alloc_string(&format!("[object {tag}]")))
 }
 
 fn builtin_function_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> RResult<Value> {
@@ -5571,6 +5652,42 @@ mod tests {
         assert_eq!(
             run_async("async function* g() { for (let i = 0; i < 300; i++) { let junk = []; for (let j = 0; j < 50; j++) junk.push({ a: 'x' + j }); await null; yield junk.length + i; } } (async () => { let sum = 0; for await (const v of g()) sum += v; out.push(sum); })(); let it = g(); let ps = []; for (let i = 0; i < 5; i++) ps.push(it.next()); Promise.all(ps).then(rs => out.push(rs.map(r => r.value).join('/')));"),
             "50/51/52/53/54,59850"
+        );
+    }
+
+    #[test]
+    fn tagged_templates() {
+        assert_eq!(
+            run("function tag(s, ...v) { return s.length + ':' + s.join('|') + ':' + s.raw.join('|') + ':' + v.join(','); } tag`a${1}b\\n${2}c`"),
+            "3:a|b\n|c:a|b\\n|c:1,2"
+        );
+        assert_eq!(
+            run("let o = { k: 'K', t(s, x) { return this.k + s[0] + x; } }; o.t`p${5}`"),
+            "Kp5"
+        );
+        assert_eq!(run("String.raw`a\\nb${1}c`"), "a\\nb1c");
+        assert_eq!(run("let f = x => x; f`z`.length + f`y`[0]"), "1y");
+        assert_eq!(run("(s => s.raw[0])`\\u0041`"), "\\u0041");
+        assert_eq!(run("`line1\nline2`.length"), "11");
+    }
+
+    #[test]
+    fn well_known_symbols() {
+        assert_eq!(
+            run("let o = { [Symbol.toPrimitive](hint) { return hint === 'number' ? 42 : hint; } }; (+o) + ',' + `${o}` + ',' + (o + '')"),
+            "42,string,default"
+        );
+        assert_eq!(
+            run("class Even { static [Symbol.hasInstance](n) { return n % 2 === 0; } } (4 instanceof Even) + ',' + (3 instanceof Even)"),
+            "true,false"
+        );
+        assert_eq!(
+            run("class T { get [Symbol.toStringTag]() { return 'Tagged'; } } [String(new T()), Object.prototype.toString.call(new Map()), Object.prototype.toString.call([]), Object.prototype.toString.call(null), Object.prototype.toString.call(() => 1), Object.prototype.toString.call(new T())].join()"),
+            "[object Tagged],[object Map],[object Array],[object Null],[object Function],[object Tagged]"
+        );
+        assert_eq!(
+            run("typeof Symbol.toPrimitive + String(Symbol.hasInstance)"),
+            "symbolSymbol(Symbol.hasInstance)"
         );
     }
 
