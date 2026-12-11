@@ -8,7 +8,7 @@ Mantis runs modern JavaScript. This page lists what is there and what is still m
 - Destructuring, spread and rest, default values, template strings and tagged templates
 - Generators, async functions, async generators, `for await` and top level `await`
 - Exceptions with `finally`, labels, optional chaining and nullish operators
-- Modules are not supported, scripts are plain scripts. Top level bindings are local to the script and are not global properties
+- ES modules with `import` and `export`, run by the host through `Vm::add_module` and `Vm::run_module`, see [mantis-modules.md](mantis-modules.md). Plain scripts have no imports and their top level bindings are local to the script, not global properties
 
 ## Globals
 

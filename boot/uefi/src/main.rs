@@ -15,8 +15,14 @@ use leonardo_kernel_native::framebuffer::{Framebuffer, PixelFormat};
 use leonardo_kernel_native::host;
 
 /// The system boot script, compiled into the image.
-const SCRIPTS: [(&str, &str); 13] = [
+/// The modules of the kernel, every one by the name its imports use.
+const MODULES: [(&str, &str); 17] = [
+    ("main.js", include_str!("../../../kernel/main.js")),
     ("boot.js", include_str!("../../../kernel/boot.js")),
+    (
+        "interrupts.js",
+        include_str!("../../../kernel/interrupts.js"),
+    ),
     ("bytes.js", include_str!("../../../kernel/bytes.js")),
     ("input.js", include_str!("../../../kernel/input.js")),
     ("pci.js", include_str!("../../../kernel/pci.js")),
@@ -30,9 +36,17 @@ const SCRIPTS: [(&str, &str); 13] = [
     ("exfat.js", include_str!("../../../kernel/exfat.js")),
     ("ext.js", include_str!("../../../kernel/ext.js")),
     ("ntfs.js", include_str!("../../../kernel/ntfs.js")),
+    (
+        "filesystems.js",
+        include_str!("../../../kernel/filesystems.js"),
+    ),
     ("disks.js", include_str!("../../../kernel/disks.js")),
     ("scheduler.js", include_str!("../../../kernel/scheduler.js")),
+    ("demo.js", include_str!("../../../kernel/demo.js")),
 ];
+
+/// The module that starts the system.
+const ENTRY: &str = "main.js";
 
 const BANNER: &str = "Leonardo 0.0.0 - Beyond Imagination\nBoot via UEFI OK\n";
 
@@ -366,7 +380,7 @@ pub unsafe extern "efiapi" fn efi_main(image: Handle, table: *mut SystemTable) -
     } else {
         "Firmware page tables kept\n"
     });
-    leonardo_kernel_native::start(&SCRIPTS)
+    leonardo_kernel_native::start(ENTRY, &MODULES)
 }
 
 fn halt() -> ! {

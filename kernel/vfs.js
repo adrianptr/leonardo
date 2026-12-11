@@ -6,9 +6,11 @@
 // or returns null when the device is not in its format. A volume extends
 // Volume. Paths inside a volume are lists of names.
 
+import { Utf8 } from "./bytes.js";
+
 // The interface every mounted volume offers. A read only format implements
 // stat, list and read, the changes are refused here unless it overrides them.
-class Volume {
+export class Volume {
   constructor(device) {
     this.device = device;
     this.info = { type: "unknown", label: "", readOnly: true };
@@ -47,7 +49,7 @@ class Volume {
   flush() {}
 }
 
-class FileSystemDriver {
+export class FileSystemDriver {
   constructor(name) {
     this.name = name;
   }
@@ -59,7 +61,7 @@ class FileSystemDriver {
 }
 
 // Paths are texts that start with a slash.
-class Path {
+export class Path {
   // Turns a path into a list of names, resolving "." and "..".
   static split(path) {
     if (typeof path !== "string" || path[0] !== "/") {
@@ -84,7 +86,7 @@ class Path {
   }
 }
 
-class VirtualFileSystem {
+export class VirtualFileSystem {
   constructor() {
     this.mounts = [];
     this.drivers = [];
@@ -184,7 +186,5 @@ class VirtualFileSystem {
   }
 }
 
-globalThis.Volume = Volume;
-globalThis.FileSystemDriver = FileSystemDriver;
-globalThis.Path = Path;
-globalThis.Vfs = new VirtualFileSystem();
+
+export const vfs = new VirtualFileSystem();

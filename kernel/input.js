@@ -5,11 +5,13 @@
 // listens for through Input.on. It is the only place that knows about the
 // controller, a USB driver can later produce the same events.
 
+import { interrupts } from "./interrupts.js";
+
 const DATA = 0x60;
 const STATUS = 0x64;
 const COMMAND = 0x64;
 
-class EventEmitter {
+export class EventEmitter {
   #listeners = new Map();
 
   on(type, handler) {
@@ -38,7 +40,7 @@ class EventEmitter {
 }
 
 // The printable keys of a keyboard by scancode, as the normal and the shifted character.
-class KeyboardLayout {
+export class KeyboardLayout {
   constructor(name, keys) {
     this.name = name;
     this.keys = keys;
@@ -74,7 +76,7 @@ class KeyboardLayout {
     return keys;
   }
 
-  static layouts = (() => {
+  static LAYOUTS = (() => {
     const us = KeyboardLayout.#us();
     return {
       us: new KeyboardLayout("us", us),
@@ -84,7 +86,7 @@ class KeyboardLayout {
 }
 
 // The controller chip that both devices sit behind.
-class Ps2Controller {
+export class Ps2Controller {
   static waitInput() {
     for (let i = 0; i < 100000; i++) {
       if ((Kernel.io.inb(STATUS) & 2) === 0) return true;
@@ -128,9 +130,9 @@ class Ps2Controller {
   }
 }
 
-class Keyboard {
+export class Keyboard {
   // Keys that print nothing, by scancode, and the extended ones that follow 0xe0.
-  static named = {
+  static NAMED = {
     0x01: "Escape", 0x0e: "Backspace", 0x0f: "Tab", 0x1c: "Enter", 0x1d: "Control",
     0x2a: "Shift", 0x36: "Shift", 0x38: "Alt", 0x3a: "CapsLock",
     0x3b: "F1", 0x3c: "F2", 0x3d: "F3", 0x3e: "F4", 0x3f: "F5",
@@ -138,7 +140,7 @@ class Keyboard {
     0x57: "F11", 0x58: "F12",
   };
 
-  static extended = {
+  static EXTENDED = {
     0x1c: "Enter", 0x1d: "Control", 0x38: "Alt", 0x47: "Home", 0x48: "ArrowUp",
     0x49: "PageUp", 0x4b: "ArrowLeft", 0x4d: "ArrowRight", 0x4f: "End",
     0x50: "ArrowDown", 0x51: "PageDown", 0x52: "Insert", 0x53: "Delete",
@@ -159,7 +161,7 @@ class Keyboard {
     this.#prefix = false;
     const released = (scancode & 0x80) !== 0;
     const code = scancode & 0x7f;
-    const name = isExtended ? Keyboard.extended[code] : Keyboard.named[code];
+    const name = isExtended ? Keyboard.EXTENDED[code] : Keyboard.NAMED[code];
     const input = this.input;
     const mods = input.modifiers;
     let key = name;
@@ -195,7 +197,7 @@ class Keyboard {
   }
 }
 
-class Mouse {
+export class Mouse {
   #packet = [];
   #wheel = false;
 
@@ -264,10 +266,10 @@ class Mouse {
 }
 
 // What the rest of the system sees, the state of both devices and their events.
-class InputManager extends EventEmitter {
+export class InputManager extends EventEmitter {
   constructor() {
     super();
-    this.layout = KeyboardLayout.layouts.us;
+    this.layout = KeyboardLayout.LAYOUTS.us;
     // Position of the pointer, kept inside the screen when there is one.
     this.pointer = { x: 0, y: 0, buttons: 0 };
     // The keys that are down right now, by code.
@@ -286,7 +288,7 @@ class InputManager extends EventEmitter {
   }
 
   setLayout(name) {
-    const layout = KeyboardLayout.layouts[name];
+    const layout = KeyboardLayout.LAYOUTS[name];
     if (!layout) {
       throw new RangeError("unknown layout " + name);
     }
@@ -296,9 +298,9 @@ class InputManager extends EventEmitter {
   start() {
     Ps2Controller.flush();
     this.hasMouse = this.mouse.start();
-    Interrupts.on(1, (code) => this.keyboard.handle(code));
+    interrupts.on(1, (code) => this.keyboard.handle(code));
     if (this.hasMouse) {
-      Interrupts.on(12, (byte) => this.mouse.handle(byte));
+      interrupts.on(12, (byte) => this.mouse.handle(byte));
     }
     // While there is no shell the events are echoed, so a person at the machine sees that input works.
     this.echo = true;
@@ -317,6 +319,5 @@ class InputManager extends EventEmitter {
   }
 }
 
-const input = new InputManager();
+export const input = new InputManager();
 input.start();
-globalThis.Input = input;

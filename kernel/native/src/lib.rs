@@ -151,7 +151,7 @@ pub fn heap_usage() -> (usize, usize) {
 ///
 /// Errors never stop the kernel. They are written to the output and the loop goes on.
 #[cfg(target_arch = "x86_64")]
-pub fn start(scripts: &[(&str, &str)]) -> ! {
+pub fn start(entry: &str, modules: &[(&str, &str)]) -> ! {
     host::serial_init();
     cpu::init();
     let mut vm = mantis::vm::Vm::new();
@@ -169,11 +169,11 @@ pub fn start(scripts: &[(&str, &str)]) -> ! {
     cpu::enable_interrupts();
     #[cfg(target_arch = "x86_64")]
     smp::start();
-    for (name, script) in scripts {
-        vm.set_script_name(name);
-        if let Err(e) = vm.eval(script) {
-            host::print(&alloc::format!("{name} failed, {e}\n"));
-        }
+    for (name, source) in modules {
+        vm.add_module(name, source);
+    }
+    if let Err(e) = vm.run_module(entry) {
+        host::print(&alloc::format!("{entry} failed, {e}\n"));
     }
     runtime::run(&mut vm)
 }

@@ -18,7 +18,7 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 
 ## Pci
 
-`Pci.scan()` walks the buses and returns a list of `PciDevice` objects with `bus`, `device`, `fn`, `vendor`, `id`, `class`, `subclass` and `interface`. A device has `capabilities()`, `bar(index)`, `enable()` and the `read8`, `read16`, `read32`, `write16` and `write32` helpers. The firmware is expected to have assigned the base addresses.
+`pci.scan()` walks the buses and returns a list of `PciDevice` objects with `bus`, `device`, `fn`, `vendor`, `id`, `class`, `subclass` and `interface`. A device has `capabilities()`, `bar(index)`, `enable()` and the `read8`, `read16`, `read32`, `write16` and `write32` helpers. The firmware is expected to have assigned the base addresses.
 
 ## Block devices
 
@@ -27,11 +27,11 @@ A driver can touch only what it asked for. Any other address throws a RangeError
 - `device.read(sector, count)` returns a Uint8Array.
 - `device.write(sector, data)` writes a whole number of sectors.
 
-A driver extends the class and implements `readSectors` and `writeSectors`. `VirtioDisk` is the first one. Longer requests are split into pieces of 8 sectors and the driver waits for the answer by polling, interrupts come later. `Storage.probe()` finds the disks and fills `Storage.devices`.
+A driver extends the class and implements `readSectors` and `writeSectors`. `VirtioDisk` is the first one. Longer requests are split into pieces of 8 sectors and the driver waits for the answer by polling, interrupts come later. `storage.probe()` finds the disks and fills `storage.devices`.
 
 ## Partitions
 
-`PartitionTable.read(disk)` reads the primary GUID partition table, checks both checksums and returns `Partition` objects. A `Partition` is a `BlockDevice` that works on a window of its `parent` and also has `first`, `type`, `kind` (system, swap, efi, data, linux or unknown), `guid` and `label`. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js` runs the probe, the scan and the mounts at boot and keeps the partitions in `Storage.partitions`.
+`PartitionTable.read(disk)` reads the primary GUID partition table, checks both checksums and returns `Partition` objects. A `Partition` is a `BlockDevice` that works on a window of its `parent` and also has `first`, `type`, `kind` (system, swap, efi, data, linux or unknown), `guid` and `label`. The Leonardo types use the GUIDs `4c454f4e-4152-444f-0000-000000000001` for system and `...0002` for swap. The backup table at the end of the disk is not used yet. `kernel/disks.js` runs the probe, the scan and the mounts at boot and keeps the partitions in `storage.partitions`.
 
 ## Helpers
 

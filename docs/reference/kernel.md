@@ -82,7 +82,7 @@ When an interrupt happens the native handler only queues an event. The main loop
 
 The queue holds a limited number of events and drops the newest when it is full. An error thrown by `Kernel.dispatch` is printed and the loop goes on.
 
-`kernel/boot.js` defines `Kernel.dispatch` with a table of handlers. The keyboard and mouse drivers live in `kernel/input.js` (see [input.md](input.md)).
+`kernel/interrupts.js` defines `Kernel.dispatch` with a table of handlers, drivers register with `interrupts.on(irq, handler)`. The keyboard and mouse drivers live in `kernel/input.js` (see [input.md](input.md)).
 
 `Kernel.display.info()` returns `{ width, height }` of the framebuffer, or null when there is none.
 

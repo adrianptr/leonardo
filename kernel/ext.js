@@ -3,6 +3,9 @@
 // Journals are not replayed and checksums are not verified, so a volume that
 // was not shut down cleanly may show data from before the last changes.
 
+import { Bytes, Utf8 } from "./bytes.js";
+import { FileSystemDriver, Volume } from "./vfs.js";
+
 const MAGIC = 0xef53;
 const SECTOR = 512;
 const ROOT = 2;
@@ -24,7 +27,7 @@ const TYPES = { 0x4000: "directory", 0x8000: "file", 0xa000: "symlink" };
 
 const { u16, u32 } = Bytes;
 
-class Ext extends Volume {
+export class Ext extends Volume {
   constructor(device, sb) {
     super(device);
     this.blockSize = 1024 << u32(sb, 24);
@@ -299,7 +302,7 @@ class Ext extends Volume {
   }
 }
 
-class ExtDriver extends FileSystemDriver {
+export class ExtDriver extends FileSystemDriver {
   constructor() {
     super("ext");
   }
@@ -323,4 +326,3 @@ class ExtDriver extends FileSystemDriver {
   }
 }
 
-Vfs.register(new ExtDriver());

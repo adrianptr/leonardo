@@ -35,6 +35,6 @@ Hello from JavaScript
 Leonardo ready
 ```
 
-The lines after the banner are printed by kernel/boot.js, which runs inside Mantis. The firmware console stops once the kernel takes over, so from then on the text goes to the serial port and to a text console drawn on the framebuffer. cargo xtask smoke also types two keys and checks that the keyboard driver in JavaScript reports them.
+The lines after the banner are printed by the modules of kernel/, which run inside Mantis. The firmware console stops once the kernel takes over, so from then on the text goes to the serial port and to a text console drawn on the framebuffer. cargo xtask smoke also types two keys and checks that the keyboard driver in JavaScript reports them.
 
 Close QEMU with Ctrl+A then X when using the serial console, or close its window.

@@ -1,19 +1,19 @@
 # File systems
 
-Volumes are reached through the virtual file system in `kernel/vfs.js`. A file system driver extends `FileSystemDriver`, registers an instance with `Vfs.register` and implements `mount(device)`, which returns a volume or null when the device is not in its format. A volume extends `Volume`, which refuses every change by default, so a read only format only needs `stat`, `list` and `read`. UTF-8 conversion is in the `Utf8` class. Paths always start with a slash and use slashes between names.
+Volumes are reached through the virtual file system in `kernel/vfs.js`. A file system driver extends `FileSystemDriver`, registers an instance with `vfs.register` and implements `mount(device)`, which returns a volume or null when the device is not in its format. A volume extends `Volume`, which refuses every change by default, so a read only format only needs `stat`, `list` and `read`. UTF-8 conversion is in the `Utf8` class. Paths always start with a slash and use slashes between names.
 
-## Vfs
+## vfs
 
 | Function | What it does |
 | --- | --- |
-| `Vfs.mount(path, device)` | Finds the driver that knows the device and mounts the volume on the path |
-| `Vfs.unmount(path)` | Writes pending changes and removes the mount |
-| `Vfs.stat(path)` | Returns `{ name, type, size, modified }` or null |
-| `Vfs.list(path)` | Returns the entries of a folder |
-| `Vfs.readFile(path)` | Returns a Uint8Array |
-| `Vfs.writeFile(path, data)` | Creates or replaces a file, data is a Uint8Array or a text stored as UTF-8 |
-| `Vfs.mkdir(path)`, `Vfs.remove(path)`, `Vfs.rename(from, to)` | Folder and name changes, a folder must be empty to be removed |
-| `Vfs.exists(path)` | True when something is there |
+| `vfs.mount(path, device)` | Finds the driver that knows the device and mounts the volume on the path |
+| `vfs.unmount(path)` | Writes pending changes and removes the mount |
+| `vfs.stat(path)` | Returns `{ name, type, size, modified }` or null |
+| `vfs.list(path)` | Returns the entries of a folder |
+| `vfs.readFile(path)` | Returns a Uint8Array |
+| `vfs.writeFile(path, data)` | Creates or replaces a file, data is a Uint8Array or a text stored as UTF-8 |
+| `vfs.mkdir(path)`, `vfs.remove(path)`, `vfs.rename(from, to)` | Folder and name changes, a folder must be empty to be removed |
+| `vfs.exists(path)` | True when something is there |
 
 The volume with the longest matching mount path serves a request. Moving files between volumes is not supported yet.
 

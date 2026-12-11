@@ -3,6 +3,9 @@
 // and encrypted files are refused, and reparse points show as plain files.
 // The sector size must be 512 bytes.
 
+import { Bytes } from "./bytes.js";
+import { FileSystemDriver, Volume } from "./vfs.js";
+
 const SECTOR = 512;
 const ROOT = 5;
 const MAX_RECORD = 64 * 1024;
@@ -67,7 +70,7 @@ function fileTime(value) {
   return value === 0 ? null : new Date(value / 10000 - 11644473600000);
 }
 
-class Ntfs extends Volume {
+export class Ntfs extends Volume {
   constructor(device, boot) {
     super(device);
     const spc = boot[13];
@@ -352,7 +355,7 @@ class Ntfs extends Volume {
   }
 }
 
-class NtfsDriver extends FileSystemDriver {
+export class NtfsDriver extends FileSystemDriver {
   constructor() {
     super("ntfs");
   }
@@ -373,4 +376,3 @@ class NtfsDriver extends FileSystemDriver {
   }
 }
 
-Vfs.register(new NtfsDriver());

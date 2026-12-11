@@ -780,6 +780,47 @@ fn check() -> Result<(), String> {
 /// JavaScript and native code are kept apart. A folder with JavaScript holds it
 /// directly and keeps the native code in a `native` subfolder, as `kernel` does.
 /// A folder with only native code needs no `native` subfolder.
+/// The JavaScript conventions of the project: modules use import and export
+/// instead of globals, and constants of a module have UPPER_CASE names.
+fn check_javascript_style(path: &Path, relative: &Path, wrong: &mut Vec<String>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    for (number, line) in text.lines().enumerate() {
+        let number = number + 1;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if line.contains("globalThis.") {
+            wrong.push(format!(
+                "{}:{number} shares a value through globalThis, use export and import",
+                relative.display()
+            ));
+        }
+        // A top level constant holding a number or a text is a constant of the module.
+        if let Some(rest) = line.strip_prefix("const ") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let value = rest[name.len()..].trim_start();
+            let literal = value
+                .strip_prefix('=')
+                .map(str::trim_start)
+                .is_some_and(|v| {
+                    v.starts_with(|c: char| c.is_ascii_digit() || c == '"' || c == '\'')
+                });
+            if literal && name.chars().any(|c| c.is_lowercase()) {
+                wrong.push(format!(
+                    "{}:{number} the constant {name} must be UPPER_CASE",
+                    relative.display()
+                ));
+            }
+        }
+    }
+}
+
 fn check_layout() -> Result<(), String> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -830,6 +871,9 @@ fn check_layout() -> Result<(), String> {
                 "{} is JavaScript inside a native folder",
                 relative.display()
             ));
+        }
+        if is_js(path) && !in_native {
+            check_javascript_style(path, relative, &mut wrong);
         }
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;

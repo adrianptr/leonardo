@@ -2,12 +2,27 @@
 // any other block device, so a file system never sees the whole disk.
 // Only the primary table is read, the backup copy at the end is not used yet.
 
+import { Bytes } from "./bytes.js";
+import { Partition } from "./storage.js";
+
 const SECTOR = 512;
 const ENTRY_SIZE = 128;
 
-class PartitionTable {
+const CRC_TABLE = (() => {
+  const table = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+export class PartitionTable {
   // Leonardo partition types, the text is the usual form of a GUID.
-  static types = {
+  static TYPES = {
     "4c454f4e-4152-444f-0000-000000000001": "system",
     "4c454f4e-4152-444f-0000-000000000002": "swap",
     "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "efi",
@@ -15,24 +30,10 @@ class PartitionTable {
     "0fc63daf-8483-4772-8e79-3d69d8477de4": "linux",
   };
 
-  static #table = null;
-
   static crc32(bytes, from, to) {
-    if (PartitionTable.#table === null) {
-      const table = [];
-      for (let n = 0; n < 256; n++) {
-        let c = n;
-        for (let k = 0; k < 8; k++) {
-          c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        }
-        table.push(c >>> 0);
-      }
-      PartitionTable.#table = table;
-    }
-    const table = PartitionTable.#table;
     let crc = 0xffffffff;
     for (let i = from; i < to; i++) {
-      crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+      crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
     }
     return (crc ^ 0xffffffff) >>> 0;
   }
@@ -103,7 +104,7 @@ class PartitionTable {
       }
       const partition = new Partition(disk.name + (found.length + 1), disk, first, last - first + 1);
       partition.type = type;
-      partition.kind = PartitionTable.types[type] || "unknown";
+      partition.kind = PartitionTable.TYPES[type] || "unknown";
       partition.guid = PartitionTable.guid(entries, at + 16);
       partition.label = PartitionTable.label(entries, at + 56);
       found.push(partition);
@@ -112,4 +113,3 @@ class PartitionTable {
   }
 }
 
-globalThis.PartitionTable = PartitionTable;

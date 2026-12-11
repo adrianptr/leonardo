@@ -1,7 +1,7 @@
 // Helpers shared by the drivers, to read and write numbers inside byte arrays
 // (little endian, as most on disk formats and devices use) and to convert text.
 
-class Bytes {
+export class Bytes {
   static u16(b, o) {
     return b[o] | (b[o + 1] << 8);
   }
@@ -75,7 +75,7 @@ class Bytes {
   }
 }
 
-class Utf8 {
+export class Utf8 {
   static encode(text) {
     const bytes = [];
     for (const ch of text) {
@@ -122,5 +122,3 @@ class Utf8 {
   }
 }
 
-globalThis.Bytes = Bytes;
-globalThis.Utf8 = Utf8;

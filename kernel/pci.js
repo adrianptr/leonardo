@@ -8,7 +8,7 @@ const ADDRESS = 0xcf8;
 const DATA = 0xcfc;
 
 // One function of one device on the bus.
-class PciDevice {
+export class PciDevice {
   constructor(bus, device, fn) {
     this.bus = bus;
     this.device = device;
@@ -91,7 +91,7 @@ class PciDevice {
 }
 
 // The whole bus, found by walking from the root through the bridges.
-class PciBus {
+export class PciBus {
   scan() {
     const found = [];
     const seen = new Set();
@@ -125,5 +125,5 @@ class PciBus {
   }
 }
 
-globalThis.PciDevice = PciDevice;
-globalThis.Pci = new PciBus();
+
+export const pci = new PciBus();

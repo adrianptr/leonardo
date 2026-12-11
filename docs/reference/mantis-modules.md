@@ -1,5 +1,34 @@
 # Mantis Modules
 
+This page has two parts. The first describes the ES modules that programs are written in, the second the optional engine modules loaded with `Mantis.require`.
+
+## ES modules
+
+A program is a set of modules that import each other. The host gives the engine the source of every module by name, then runs the first one.
+
+```rust
+vm.add_module("main.js", "import { add } from './math.js'; console.log(add(1, 2));");
+vm.add_module("math.js", "export function add(a, b) { return a + b; }");
+vm.run_module("main.js")?;
+```
+
+Supported syntax
+
+- `import name from "m"`, `import { a, b as c } from "m"`, `import * as ns from "m"`, `import name, { a } from "m"` and `import "m"`
+- `export const`, `let`, `var`, `function`, `async function`, `class`, `export { a, b as c }`, `export default expression`, `export default function name() {}`
+- `export { a } from "m"`, `export * from "m"` and `export * as ns from "m"`
+
+Rules
+
+- Names starting with `./` or `../` are relative to the importing module, any other name is used as given.
+- The graph of imports is read first and the modules run once, in order, the imported ones before the importers. A cycle is allowed, the module that runs first sees the other one empty until it has run.
+- Imported names are live, a module reads them from the exports of the other one each time. Assigning to an imported name is a `SyntaxError`.
+- Exports are read only properties of the namespace object, which has no prototype.
+- Imports must be at the top level. `import()` and top level `await` are not supported yet.
+- The engine defines three hidden functions for the modules, `$moduleImport`, `$moduleExport` and `$moduleExportAll`. Programs should not call them.
+
+## Engine modules
+
 Mantis is the script engine. Some features are optional modules, so they cost nothing until a script asks for them.
 
 ## Loading

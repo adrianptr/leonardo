@@ -1,6 +1,9 @@
 // FAT32 volumes with long names, read and write. The sector size must be 512
 // bytes. FAT12 and FAT16 are not supported yet.
 
+import { Bytes } from "./bytes.js";
+import { FileSystemDriver, Volume } from "./vfs.js";
+
 const SECTOR = 512;
 const END = 0x0ffffff8;
 const ENTRY = 32;
@@ -74,7 +77,7 @@ function shortBytes(base, ext) {
   return out;
 }
 
-class Fat extends Volume {
+export class Fat extends Volume {
   constructor(device, boot) {
     super(device);
     this.sectorsPerCluster = boot[13];
@@ -664,7 +667,7 @@ class Fat extends Volume {
   }
 }
 
-class FatDriver extends FileSystemDriver {
+export class FatDriver extends FileSystemDriver {
   constructor() {
     super("fat32");
   }
@@ -687,4 +690,3 @@ class FatDriver extends FileSystemDriver {
   }
 }
 
-Vfs.register(new FatDriver());

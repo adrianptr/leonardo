@@ -2,11 +2,13 @@
 // be read and written, a disk or a partition of one. File systems only know
 // this interface, so they work on any device a driver provides.
 
+import { pci } from "./pci.js";
+
 const SECTOR = 512;
 
 // The interface every block device offers. A driver implements readSectors
 // and writeSectors, the checks and the shape of the calls live here.
-class BlockDevice {
+export class BlockDevice {
   constructor(name, sectors) {
     this.name = name;
     this.sectors = sectors;
@@ -47,7 +49,7 @@ class BlockDevice {
 }
 
 // A window over a part of another device.
-class Partition extends BlockDevice {
+export class Partition extends BlockDevice {
   constructor(name, parent, first, sectors) {
     super(name, sectors);
     this.parent = parent;
@@ -78,7 +80,7 @@ const MAX_SECTORS = 8;
 // A disk of virtual machines and many servers, reached through the PCI bus.
 // Requests are synchronous for now, the driver polls the used ring until the
 // device answers.
-class VirtioDisk extends BlockDevice {
+export class VirtioDisk extends BlockDevice {
   constructor(name, pci) {
     super(name, 0);
     this.pci = pci;
@@ -231,15 +233,16 @@ class VirtioDisk extends BlockDevice {
 }
 
 // The list of disks of the machine.
-class StorageManager {
+export class StorageManager {
   constructor() {
     this.devices = [];
+    this.partitions = [];
   }
 
   // Looks for disks on the PCI bus and returns how many were found.
   probe() {
     this.devices.length = 0;
-    for (const pci of Pci.scan()) {
+    for (const pci of pci.scan()) {
       if (VirtioDisk.matches(pci)) {
         const disk = new VirtioDisk("vd" + String.fromCharCode(97 + this.devices.length), pci);
         if (disk.initialize()) {
@@ -251,7 +254,5 @@ class StorageManager {
   }
 }
 
-globalThis.BlockDevice = BlockDevice;
-globalThis.Partition = Partition;
-globalThis.VirtioDisk = VirtioDisk;
-globalThis.Storage = new StorageManager();
+
+export const storage = new StorageManager();

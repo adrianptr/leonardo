@@ -15,6 +15,12 @@ pub struct Pos {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub body: Vec<Stmt>,
+    /// The names of the modules a module imports, as written, in order.
+    pub imports: Vec<String>,
+    /// The names an import brings in, as the local name, the hidden variable that
+    /// holds the exports of the module and the exported name. They are read
+    /// from the exports each time, so a change in the other module is seen.
+    pub import_bindings: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

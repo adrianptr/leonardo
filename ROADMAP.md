@@ -19,7 +19,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [ ] MBR boot for backward compatibility
 - [x] Mantis crate (no_std) with lexer and unit tests
 - [x] Parser and AST for the ES2015+ subset (statements, destructuring, arrows, classes, optional chaining)
-- [ ] Lexer and parser gaps to close later (template literals, regular expressions, modules, generators, async, private class fields, getters in classes edge cases)
+- [ ] Lexer and parser gaps to close later (template literals, regular expressions, generators, async, private class fields, getters in classes edge cases)
 - [x] Value representation (NaN boxing)
 - [x] Register bytecode, compiler and VM, first slice (expressions, local variables, blocks, if, loops, break, continue, labels)
 - [x] Functions, arrows, default and rest parameters, closures (boxed captured variables, per iteration loop bindings), calls on an explicit frame stack
@@ -88,6 +88,7 @@ Phases are completed in order. Mark each item with [x] when done. Items that nee
 - [x] File systems, second step: ext2, ext3 and ext4 read only (kernel/ext.js, extents and block maps, 64 bit, big folders, symbolic links), the smoke test reads a volume made by the host with mke2fs
 - [x] File systems, third step: exFAT read and write (kernel/exfat.js), checked by the host with fsck.exfat
 - [x] File systems, fourth step: NTFS read only (kernel/ntfs.js, data runs, attribute lists, index trees), the smoke test reads a volume the host filled with ntfscp
+- [x] ES modules in Mantis (import and export, live bindings, relative names, cycles, re-exports, host API add_module and run_module), the kernel is now a set of modules started by kernel/main.js, xtask check refuses globalThis sharing and lowercase constants. Left for later, import() expressions, top level await in modules, modules in processes
 - [ ] File systems, the rest: ext4 and NTFS write, FAT12 and FAT16, Mantis file access through the virtual file system, moves between volumes, a cache of blocks, requests that sleep until the disk answers (the driver polls today), the system partition may use ext4 or a native format, decided when the first ones work. Known limit, the scheduler timing checks fail under hardware virtualization because the long native call ends before the first heartbeat, to be looked at in the limits phase
 - [ ] Storage, the rest: interrupts and a request queue, the backup partition table, a swap area (the file system also needs it, so memory of idle processes can move to disk when physical memory runs low, the page tables and the per process address spaces already allow pages to be taken away and brought back), NVMe and AHCI for real hardware, the ARM and mobile controllers
 - [x] Framebuffer text console (GOP framebuffer, 8 by 16 bitmap font, scrolling) used for kernel output after the firmware services end

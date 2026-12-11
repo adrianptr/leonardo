@@ -25,6 +25,7 @@ mod collections;
 mod console;
 mod date;
 mod debug;
+mod esmodules;
 mod extras;
 mod json;
 mod memory;
@@ -289,6 +290,9 @@ pub struct Vm {
     oom: OutOfMemory,
     /// Optional modules that scripts asked for, by name.
     modules: Vec<(&'static str, Value)>,
+    /// The ES modules the host added, by name, and the ones being run.
+    es_modules: BTreeMap<String, esmodules::EsModule>,
+    module_stack: Vec<String>,
     /// The modules scripts may ask for, or all of them when `None`.
     allowed_modules: Option<Vec<String>>,
     /// Set when a generator frame suspended instead of returning.
@@ -439,6 +443,8 @@ impl Vm {
             saved_fuel: 0,
             oom: OutOfMemory::None,
             modules: Vec::new(),
+            es_modules: BTreeMap::new(),
+            module_stack: Vec::new(),
             allowed_modules: None,
             yielded: false,
             async_yielded: false,
@@ -1809,6 +1815,7 @@ impl Vm {
             let mut roots: Vec<Value> = self.stack.clone();
             roots.extend(self.pinned.iter().copied());
             roots.push(self.callee);
+            roots.extend(self.es_modules.values().filter_map(|m| m.namespace));
             roots.extend(self.rejections.iter().map(|h| Value::object(*h)));
             for timer in &self.timers {
                 roots.extend(timer.roots());
@@ -3079,6 +3086,7 @@ impl Vm {
         console::install(self);
         timers::install(self);
         modules::install(self);
+        esmodules::install(self);
         typed::install(self);
         reflect::install(self);
         extras::install(self);

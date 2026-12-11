@@ -49,7 +49,7 @@ Decisions so far:
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
 | mantis | Mantis, the JavaScript engine (Rust) |
-| kernel | The JavaScript layer of the kernel (boot.js, scheduler.js, later drivers and system calls). The native layer lives in its own subfolder |
+| kernel | The JavaScript layer of the kernel (modules loaded from main.js, drivers and the scheduler, later system calls). The native layer lives in its own subfolder |
 | kernel/native | The native layer of the kernel, in Rust. It gives JavaScript the hardware (CPU setup, interrupts, memory, framebuffer, clock) and hosts Mantis on bare metal. Scheduling policy, drivers and system calls belong to the JavaScript layer in kernel |
 | system | The rest of the operating system, written in JavaScript (shell, services, interface), and the engine prelude in system/prelude |
 | tools | Build and run scripts |

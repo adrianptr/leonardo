@@ -61,12 +61,128 @@ fn parse_script(source: &str, top_level_await: bool) -> PResult<Program> {
         depth: 0,
         in_async: top_level_await,
         pending_async: false,
+        module: None,
     };
     let mut body = Vec::new();
     while !parser.at_eof() {
         body.push(parser.statement()?);
     }
-    Ok(Program { body })
+    Ok(Program {
+        body,
+        imports: Vec::new(),
+        import_bindings: Vec::new(),
+    })
+}
+
+/// Parses a module. Its `import` and `export` declarations become calls to
+/// `$moduleImport`, `$moduleExport` and `$moduleExportAll` at the top of the
+/// program, the engine provides those functions while it loads the module.
+pub fn parse_module(source: &str) -> PResult<Program> {
+    let mut parser = Parser {
+        tokens: tokenize(source)?,
+        pos: 0,
+        no_in: false,
+        depth: 0,
+        in_async: false,
+        pending_async: false,
+        module: Some(ModuleParts::default()),
+    };
+    let mut body = Vec::new();
+    while !parser.at_eof() {
+        body.push(parser.statement()?);
+    }
+    let parts = parser.module.take().unwrap_or_default();
+    let mut all = parts.imports;
+    let specifiers = parts.specifiers;
+    if !parts.exports.is_empty() {
+        all.push(Stmt::Expr(call_named(
+            "$moduleExport",
+            vec![Expr::Object(parts.exports)],
+        )));
+    }
+    all.extend(body);
+    Ok(Program {
+        body: all,
+        imports: specifiers,
+        import_bindings: parts.bindings,
+    })
+}
+
+fn call_named(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Ident(String::from(name))),
+        args,
+        optional: false,
+        pos: Pos::default(),
+    }
+}
+
+fn member_named(object: Expr, name: &str) -> Expr {
+    Expr::Member {
+        object: Box::new(object),
+        prop: MemberProp::Name(String::from(name)),
+        optional: false,
+        pos: Pos::default(),
+    }
+}
+
+fn const_statement(declarators: Vec<(String, Expr)>) -> Stmt {
+    Stmt::Var(
+        VarKind::Const,
+        declarators
+            .into_iter()
+            .map(|(name, init)| Declarator {
+                target: Pattern::Identifier(name),
+                init: Some(init),
+            })
+            .collect(),
+    )
+}
+
+/// A function that gives back the value of an expression, the way exports are read.
+fn thunk(value: Expr) -> Expr {
+    Expr::Function(Box::new(Function {
+        name: None,
+        params: Vec::new(),
+        rest: None,
+        body: vec![Stmt::Return(Some(value))],
+        is_arrow: true,
+        is_generator: false,
+        is_async: false,
+    }))
+}
+
+fn export_property(name: &str, value: Expr) -> Property {
+    Property {
+        key: PropKey::Name(String::from(name)),
+        value: thunk(value),
+        kind: PropKind::Init,
+        shorthand: false,
+    }
+}
+
+fn pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Identifier(name) => out.push(name.clone()),
+        Pattern::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                pattern_names(element, out);
+            }
+            if let Some(rest) = rest {
+                pattern_names(rest, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (_, target) in props {
+                pattern_names(target, out);
+            }
+            if let Some(rest) = rest {
+                pattern_names(rest, out);
+            }
+        }
+        Pattern::Default(target, _) => pattern_names(target, out),
+        Pattern::Expr(_) => {}
+    }
 }
 
 /// `(async () => { body })()`, so that the script gives back a promise.
@@ -88,6 +204,8 @@ fn wrap_in_async_function(program: Program) -> Program {
     };
     Program {
         body: alloc::vec![Stmt::Expr(call)],
+        imports: Vec::new(),
+        import_bindings: Vec::new(),
     }
 }
 
@@ -101,6 +219,23 @@ struct Parser {
     in_async: bool,
     /// Set just before parsing a function so its body knows it is async.
     pending_async: bool,
+    /// What the import and export declarations of a module collect.
+    module: Option<ModuleParts>,
+}
+
+/// The pieces of a module that move to the top of the program.
+#[derive(Default)]
+struct ModuleParts {
+    /// Statements that load the modules this one needs, in order.
+    imports: Vec<Stmt>,
+    /// The exported names, each with a function that reads its value.
+    exports: Vec<Property>,
+    /// How many names were made for loaded modules.
+    count: usize,
+    /// The names of the modules to load, as written.
+    specifiers: Vec<String>,
+    /// Imported names, see `Program::import_bindings`.
+    bindings: Vec<(String, String, String)>,
 }
 
 const ASSIGN_OPS: &[&str] = &[
@@ -256,6 +391,221 @@ impl Parser {
         }
     }
 
+    // Modules
+
+    fn module_specifier(&mut self) -> PResult<String> {
+        match self.tok().kind.clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                Ok(text)
+            }
+            _ => self.error("module name expected"),
+        }
+    }
+
+    /// Adds `const __moduleN = $moduleImport(spec)` and returns the name.
+    fn load_module(&mut self, spec: String) -> String {
+        let parts = self.module.as_mut().expect("module parts");
+        let name = alloc::format!("__module{}", parts.count);
+        parts.count += 1;
+        parts.specifiers.push(spec.clone());
+        parts.imports.push(const_statement(vec![(
+            name.clone(),
+            call_named("$moduleImport", vec![Expr::String(spec)]),
+        )]));
+        name
+    }
+
+    fn expect_from(&mut self) -> PResult<String> {
+        if !self.is_ident_named(0, "from") {
+            return self.error("from expected");
+        }
+        self.advance();
+        self.module_specifier()
+    }
+
+    fn import_declaration(&mut self) -> PResult<()> {
+        if self.depth != 1 {
+            return self.error("import is only allowed at the top level");
+        }
+        self.advance();
+        if let TokenKind::String(spec) = self.tok().kind.clone() {
+            self.advance();
+            self.semicolon()?;
+            let parts = self.module.as_mut().expect("module parts");
+            parts.specifiers.push(spec.clone());
+            parts.imports.push(Stmt::Expr(call_named(
+                "$moduleImport",
+                vec![Expr::String(spec)],
+            )));
+            return Ok(());
+        }
+        let mut default = None;
+        let mut namespace = None;
+        let mut named: Vec<(String, String)> = Vec::new();
+        if matches!(self.tok().kind, TokenKind::Identifier(_)) {
+            default = Some(self.identifier()?);
+            if !self.eat_punct(",") && !self.is_ident_named(0, "from") {
+                return self.error("unexpected token in import");
+            }
+        }
+        if self.eat_punct("*") {
+            if !self.is_ident_named(0, "as") {
+                return self.error("as expected");
+            }
+            self.advance();
+            namespace = Some(self.identifier()?);
+        } else if self.eat_punct("{") {
+            while !self.is_punct("}") {
+                let imported = self.name()?;
+                let mut local = imported.clone();
+                if self.is_ident_named(0, "as") {
+                    self.advance();
+                    local = self.identifier()?;
+                }
+                named.push((imported, local));
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("}")?;
+        }
+        let spec = self.expect_from()?;
+        self.semicolon()?;
+        let module = self.load_module(spec);
+        let parts = self.module.as_mut().expect("module parts");
+        if let Some(name) = default {
+            parts
+                .bindings
+                .push((name, module.clone(), String::from("default")));
+        }
+        for (imported, local) in named {
+            parts.bindings.push((local, module.clone(), imported));
+        }
+        if let Some(name) = namespace {
+            parts
+                .imports
+                .push(const_statement(vec![(name, Expr::Ident(module))]));
+        }
+        Ok(())
+    }
+
+    fn add_export(&mut self, name: &str, value: Expr) {
+        let parts = self.module.as_mut().expect("module parts");
+        parts.exports.push(export_property(name, value));
+    }
+
+    fn export_declaration(&mut self) -> PResult<Stmt> {
+        if self.depth != 1 {
+            return self.error("export is only allowed at the top level");
+        }
+        self.advance();
+        if self.eat_punct("*") {
+            let exported = if self.is_ident_named(0, "as") {
+                self.advance();
+                Some(self.name()?)
+            } else {
+                None
+            };
+            let spec = self.expect_from()?;
+            self.semicolon()?;
+            let module = self.load_module(spec);
+            match exported {
+                Some(name) => self.add_export(&name, Expr::Ident(module)),
+                None => {
+                    let parts = self.module.as_mut().expect("module parts");
+                    parts.imports.push(Stmt::Expr(call_named(
+                        "$moduleExportAll",
+                        vec![Expr::Ident(module)],
+                    )));
+                }
+            }
+            return Ok(Stmt::Empty);
+        }
+        if self.eat_punct("{") {
+            let mut list: Vec<(String, String)> = Vec::new();
+            while !self.is_punct("}") {
+                let local = self.name()?;
+                let mut exported = local.clone();
+                if self.is_ident_named(0, "as") {
+                    self.advance();
+                    exported = self.name()?;
+                }
+                list.push((local, exported));
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("}")?;
+            let source = if self.is_ident_named(0, "from") {
+                self.advance();
+                let spec = self.module_specifier()?;
+                Some(self.load_module(spec))
+            } else {
+                None
+            };
+            self.semicolon()?;
+            for (local, exported) in list {
+                let value = match &source {
+                    Some(module) => member_named(Expr::Ident(module.clone()), &local),
+                    None => Expr::Ident(local),
+                };
+                self.add_export(&exported, value);
+            }
+            return Ok(Stmt::Empty);
+        }
+        if self.eat_kw("default") {
+            return self.export_default();
+        }
+        let statement = self.statement()?;
+        let mut names = Vec::new();
+        match &statement {
+            Stmt::Var(_, declarators) => {
+                for d in declarators {
+                    pattern_names(&d.target, &mut names);
+                }
+            }
+            Stmt::Function(f) => names.extend(f.name.clone()),
+            Stmt::Class(c) => names.extend(c.name.clone()),
+            _ => return self.error("declaration expected after export"),
+        }
+        for name in names {
+            self.add_export(&name, Expr::Ident(name.clone()));
+        }
+        Ok(statement)
+    }
+
+    fn export_default(&mut self) -> PResult<Stmt> {
+        // A named function or class stays a declaration, so it is hoisted and keeps its name.
+        let named_function = self.is_kw("function")
+            && (matches!(self.tok_at(1).kind, TokenKind::Identifier(_))
+                || (self.is_punct_at(1, "*")
+                    && matches!(self.tok_at(2).kind, TokenKind::Identifier(_))));
+        let named_async = self.is_ident_named(0, "async")
+            && matches!(self.tok_at(1).kind, TokenKind::Keyword("function"))
+            && (matches!(self.tok_at(2).kind, TokenKind::Identifier(_))
+                || (self.is_punct_at(2, "*")
+                    && matches!(self.tok_at(3).kind, TokenKind::Identifier(_))));
+        let named_class =
+            self.is_kw("class") && matches!(self.tok_at(1).kind, TokenKind::Identifier(_));
+        if named_function || named_async || named_class {
+            let statement = self.statement()?;
+            let name = match &statement {
+                Stmt::Function(f) => f.name.clone(),
+                Stmt::Class(c) => c.name.clone(),
+                _ => None,
+            };
+            if let Some(name) = name {
+                self.add_export("default", Expr::Ident(name));
+            }
+            return Ok(statement);
+        }
+        let value = self.assignment()?;
+        self.semicolon()?;
+        self.add_export("default", Expr::Ident(String::from("__default")));
+        Ok(const_statement(vec![(String::from("__default"), value)]))
+    }
+
     // Statements
 
     fn statement(&mut self) -> PResult<Stmt> {
@@ -279,6 +629,15 @@ impl Parser {
             return Ok(Stmt::Function(Box::new(f)));
         }
         match self.tok().kind.clone() {
+            TokenKind::Keyword("import")
+                if self.module.is_some()
+                    && !self.is_punct_at(1, "(")
+                    && !self.is_punct_at(1, ".") =>
+            {
+                self.import_declaration()?;
+                Ok(Stmt::Empty)
+            }
+            TokenKind::Keyword("export") if self.module.is_some() => self.export_declaration(),
             TokenKind::Punctuator("{") => Ok(Stmt::Block(self.block()?)),
             TokenKind::Punctuator(";") => {
                 self.advance();
@@ -1128,6 +1487,7 @@ impl Parser {
                 depth: self.depth,
                 in_async: self.in_async,
                 pending_async: false,
+                module: None,
             };
             let e = sub.expression()?;
             if !sub.at_eof() {

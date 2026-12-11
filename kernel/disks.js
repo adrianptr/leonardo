@@ -2,6 +2,12 @@
 // reports what was found. A disk that starts with the test marker is the one
 // the smoke test attaches, only that one is written to.
 
+import { Bytes, Utf8 } from "./bytes.js";
+import "./filesystems.js";
+import { PartitionTable } from "./partitions.js";
+import { storage } from "./storage.js";
+import { vfs } from "./vfs.js";
+
 const MARKER = "LEONARDO-TEST";
 
 // The checks that run on the volumes of the test disk.
@@ -16,42 +22,42 @@ class FileSystemTests {
 
   // Writes, reads, renames and removes on a volume that can be written.
   static exercise(path) {
-    Vfs.writeFile(path + "/hello.txt", "Hello Leonardo");
-    if (Utf8.decode(Vfs.readFile(path + "/hello.txt")) !== "Hello Leonardo") {
+    vfs.writeFile(path + "/hello.txt", "Hello Leonardo");
+    if (Utf8.decode(vfs.readFile(path + "/hello.txt")) !== "Hello Leonardo") {
       throw new Error("small file mismatch");
     }
-    Vfs.mkdir(path + "/Documents");
+    vfs.mkdir(path + "/Documents");
     const big = FileSystemTests.pattern(70000, 5);
     const name = path + "/Documents/A long file name for testing.txt";
-    Vfs.writeFile(name, big);
-    if (!Bytes.equal(Vfs.readFile(name), big)) {
+    vfs.writeFile(name, big);
+    if (!Bytes.equal(vfs.readFile(name), big)) {
       throw new Error("large file mismatch");
     }
     // Overwrite with something smaller, then rename and remove.
     const small = FileSystemTests.pattern(900, 9);
-    Vfs.writeFile(name, small);
-    if (!Bytes.equal(Vfs.readFile(name), small)) {
+    vfs.writeFile(name, small);
+    if (!Bytes.equal(vfs.readFile(name), small)) {
       throw new Error("overwrite mismatch");
     }
-    Vfs.writeFile(path + "/temp.bin", FileSystemTests.pattern(5000, 1));
-    Vfs.rename(path + "/temp.bin", path + "/Documents/moved.bin");
-    if (Vfs.exists(path + "/temp.bin") || !Vfs.exists(path + "/documents/MOVED.BIN")) {
+    vfs.writeFile(path + "/temp.bin", FileSystemTests.pattern(5000, 1));
+    vfs.rename(path + "/temp.bin", path + "/Documents/moved.bin");
+    if (vfs.exists(path + "/temp.bin") || !vfs.exists(path + "/documents/MOVED.BIN")) {
       throw new Error("rename failed");
     }
-    Vfs.remove(path + "/Documents/moved.bin");
+    vfs.remove(path + "/Documents/moved.bin");
     for (let i = 0; i < 40; i++) {
-      Vfs.writeFile(path + "/Documents/file number " + i + ".txt", "entry " + i);
+      vfs.writeFile(path + "/Documents/file number " + i + ".txt", "entry " + i);
     }
-    const names = Vfs.list(path + "/Documents").map((e) => e.name);
+    const names = vfs.list(path + "/Documents").map((e) => e.name);
     if (names.length !== 41 || !names.includes("file number 39.txt")) {
       throw new Error("directory listing wrong, " + names.length);
     }
     for (let i = 0; i < 40; i++) {
-      Vfs.remove(path + "/Documents/file number " + i + ".txt");
+      vfs.remove(path + "/Documents/file number " + i + ".txt");
     }
     let refused = false;
     try {
-      Vfs.remove(path + "/Documents");
+      vfs.remove(path + "/Documents");
     } catch (e) {
       refused = true;
     }
@@ -62,34 +68,34 @@ class FileSystemTests {
 
   // Reads a volume the host filled, ext4 here.
   static checkExt(path) {
-    const hello = Utf8.decode(Vfs.readFile(path + "/hello.txt"));
+    const hello = Utf8.decode(vfs.readFile(path + "/hello.txt"));
     if (hello !== "Hello from ext4\n") {
       throw new Error("hello.txt reads " + hello);
     }
-    const big = Vfs.readFile(path + "/big.bin");
+    const big = vfs.readFile(path + "/big.bin");
     if (big.length !== 300000 || !Bytes.equal(big, FileSystemTests.pattern(300000, 7))) {
       throw new Error("big.bin is wrong");
     }
-    if (Vfs.readFile(path + "/empty.txt").length !== 0) {
+    if (vfs.readFile(path + "/empty.txt").length !== 0) {
       throw new Error("empty.txt is not empty");
     }
-    if (Utf8.decode(Vfs.readFile(path + "/docs/link.txt")) !== hello) {
+    if (Utf8.decode(vfs.readFile(path + "/docs/link.txt")) !== hello) {
       throw new Error("the symbolic link does not lead to hello.txt");
     }
-    const nested = Vfs.readFile(path + "/docs/long name with spaces.txt");
+    const nested = vfs.readFile(path + "/docs/long name with spaces.txt");
     if (Utf8.decode(nested) !== "nested\n") {
       throw new Error("the nested file is wrong");
     }
-    const many = Vfs.list(path + "/many");
+    const many = vfs.list(path + "/many");
     if (many.length !== 600) {
       throw new Error("the big folder lists " + many.length + " entries");
     }
-    if (Utf8.decode(Vfs.readFile(path + "/many/f599.txt")) !== "599\n") {
+    if (Utf8.decode(vfs.readFile(path + "/many/f599.txt")) !== "599\n") {
       throw new Error("a file of the big folder is wrong");
     }
     let refused = false;
     try {
-      Vfs.writeFile(path + "/new.txt", "x");
+      vfs.writeFile(path + "/new.txt", "x");
     } catch (e) {
       refused = true;
     }
@@ -100,31 +106,31 @@ class FileSystemTests {
 
   // Reads a volume the host filled, NTFS here.
   static checkNtfs(path) {
-    if (Utf8.decode(Vfs.readFile(path + "/hello.txt")) !== "Hello from NTFS\n") {
+    if (Utf8.decode(vfs.readFile(path + "/hello.txt")) !== "Hello from NTFS\n") {
       throw new Error("hello.txt is wrong");
     }
-    if (!Bytes.equal(Vfs.readFile(path + "/big.bin"), FileSystemTests.pattern(300000, 7))) {
+    if (!Bytes.equal(vfs.readFile(path + "/big.bin"), FileSystemTests.pattern(300000, 7))) {
       throw new Error("big.bin is wrong");
     }
-    if (Utf8.decode(Vfs.readFile(path + "/Long Name With Spaces.txt")) !== "long\n") {
+    if (Utf8.decode(vfs.readFile(path + "/Long Name With Spaces.txt")) !== "long\n") {
       throw new Error("the long name file is wrong");
     }
-    const names = Vfs.list(path).map((e) => e.name);
+    const names = vfs.list(path).map((e) => e.name);
     for (const wanted of ["$MFT", "hello.txt", "f79.txt"]) {
       if (!names.includes(wanted)) {
         throw new Error("the root folder does not list " + wanted);
       }
     }
-    if (Utf8.decode(Vfs.readFile(path + "/F79.TXT")) !== "79\n") {
+    if (Utf8.decode(vfs.readFile(path + "/F79.TXT")) !== "79\n") {
       throw new Error("a file of the big folder is wrong");
     }
-    const stat = Vfs.stat(path + "/big.bin");
+    const stat = vfs.stat(path + "/big.bin");
     if (stat.size !== 300000 || stat.type !== "file") {
       throw new Error("stat is wrong");
     }
   }
 
-  static byType = {
+  static BY_TYPE = {
     fat32: "exercise",
     exfat: "exercise",
     ext4: "checkExt",
@@ -173,12 +179,12 @@ class DiskScan {
       }
       const path = "/" + p.name;
       try {
-        const volume = Vfs.mount(path, p);
+        const volume = vfs.mount(path, p);
         console.log("Mounted", p.name, "as", volume.info.type, "on", path + ", label", volume.info.label);
-        const test = FileSystemTests.byType[volume.info.type];
+        const test = FileSystemTests.BY_TYPE[volume.info.type];
         if (test && DiskScan.isTestDisk(p.parent)) {
           FileSystemTests[test](path);
-          Vfs.unmount(path);
+          vfs.unmount(path);
           console.log("Filesystem", volume.info.type, "ok", Math.round(Kernel.ticks()), "ms");
         }
       } catch (e) {
@@ -188,8 +194,8 @@ class DiskScan {
   }
 
   run() {
-    console.log("Storage disks", Storage.probe());
-    for (const disk of Storage.devices) {
+    console.log("Storage disks", storage.probe());
+    for (const disk of storage.devices) {
       console.log("Storage", disk.name, disk.sectors, "sectors of", disk.sectorSize, "bytes");
       const list = PartitionTable.read(disk);
       for (const p of list) {
@@ -201,8 +207,9 @@ class DiskScan {
       }
     }
     this.mountAll();
-    Storage.partitions = this.partitions;
+    storage.partitions = this.partitions;
   }
 }
 
-new DiskScan().run();
+export const scan = new DiskScan();
+scan.run();

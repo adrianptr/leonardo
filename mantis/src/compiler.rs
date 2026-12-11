@@ -8,7 +8,7 @@
 use crate::ast::*;
 use crate::bytecode::*;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,13 +40,19 @@ pub fn compile(program: &Program) -> CResult<Chunk> {
     let mut c = Compiler {
         fns: Vec::new(),
         pending_name: None,
+        imports: program
+            .import_bindings
+            .iter()
+            .map(|(local, module, imported)| (local.clone(), (module.clone(), imported.clone())))
+            .collect(),
     };
-    c.fns.push(FnState::new(
-        true,
-        false,
-        None,
-        captured_names(&program.body, &[]),
-    ));
+    // The hidden variables that hold the exports of other modules are read by
+    // the functions of the module, so they must be boxed.
+    let mut captured = captured_names(&program.body, &[]);
+    for (_, module, _) in &program.import_bindings {
+        captured.insert(module.clone());
+    }
+    c.fns.push(FnState::new(true, false, None, captured));
     c.hoist_vars(&program.body)?;
     c.stmt_list(&program.body)?;
     c.emit(Op::Return(0));
@@ -189,6 +195,9 @@ struct Compiler {
     fns: Vec<FnState>,
     /// The name an anonymous function gets from where it is written, taken by `function_in`.
     pending_name: Option<String>,
+    /// Imported names of a module, by local name: the variable that holds the
+    /// exports and the exported name.
+    imports: BTreeMap<String, (String, String)>,
 }
 
 // Name analysis
@@ -814,6 +823,7 @@ impl Compiler {
     /// Resolves an assignment target, rejecting constants and unknown names.
     fn write_target(&mut self, name: &str) -> CResult<Binding> {
         match self.resolve(name)? {
+            None if self.imports.contains_key(name) => fail("assignment to an imported binding"),
             None => Ok(Binding::Global {
                 k: self.name_const(name)?,
             }),
@@ -2106,6 +2116,16 @@ impl Compiler {
             }
             Expr::Ident(name) => match self.resolve(name)? {
                 Some(b) => self.read_binding(b, dst),
+                None if self.imports.contains_key(name) => {
+                    let (module, imported) = self.imports[name].clone();
+                    let read = Expr::Member {
+                        object: Box::new(Expr::Ident(module)),
+                        prop: MemberProp::Name(imported),
+                        optional: false,
+                        pos: Pos::default(),
+                    };
+                    self.expr_to(&read, dst)?;
+                }
                 None => match name.as_str() {
                     "undefined" => {
                         self.emit(Op::LoadUndefined(dst));
@@ -2781,6 +2801,7 @@ impl Compiler {
             "typeof" => {
                 if let Expr::Ident(name) = arg {
                     if self.resolve(name)?.is_none()
+                        && !self.imports.contains_key(name)
                         && !matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
                     {
                         let k = self.name_const(name)?;

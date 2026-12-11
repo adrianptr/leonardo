@@ -9,17 +9,17 @@ The scheduler is written in JavaScript, in `kernel/scheduler.js`. The kernel onl
 - Each one runs for a slice of 4 milliseconds.
 - When the slice is over the timer interrupts the process wherever it is, even in the middle of a built in function, and it goes on at its next turn. Busy processes share the processor with the rest, and a process that never stops is ended by its `cpuLimit`, which the spawner sets.
 
-## Scheduler object
+## The scheduler object
 
-`globalThis.Scheduler` is available in the main machine.
+`scheduler` is exported by `kernel/scheduler.js` (`import { scheduler } from "./scheduler.js"`), an instance of the class `ProcessScheduler`. `startScheduler()` starts the rounds and the demonstration lives in `kernel/demo.js`.
 
 | Member | Meaning |
 | --- | --- |
-| Scheduler.spawn(name, source, options) | Same as `Kernel.process.spawn` with the `memoryLimit`, `slice` and `cpuLimit` options, plus a `priority` option, default 0 |
-| Scheduler.setPriority(pid, priority) | Changes the priority, higher runs first |
-| Scheduler.round() | Runs one round now, as many processes at the same time as there are processors. Returns how many processes ran |
-| Scheduler.stats(pid) | Returns `{ runs, last, priority }` |
-| Scheduler.slice | The length of one slice in milliseconds |
+| scheduler.spawn(name, source, options) | Same as `Kernel.process.spawn` with the `memoryLimit`, `slice` and `cpuLimit` options, plus a `priority` option, default 0 |
+| scheduler.setPriority(pid, priority) | Changes the priority, higher runs first |
+| scheduler.round() | Runs one round now, as many processes at the same time as there are processors. Returns how many processes ran |
+| scheduler.stats(pid) | Returns `{ runs, last, priority }` |
+| scheduler.slice | The length of one slice in milliseconds |
 
 ## Boot demo
 

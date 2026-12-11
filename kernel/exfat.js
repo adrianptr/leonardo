@@ -2,6 +2,9 @@
 // volume must have a single File Allocation Table. Files are always written
 // with a FAT chain, which every exFAT reader understands.
 
+import { Bytes } from "./bytes.js";
+import { FileSystemDriver, Volume } from "./vfs.js";
+
 const SECTOR = 512;
 const ENTRY = 32;
 const LAST = 0xfffffff8;
@@ -37,7 +40,7 @@ function checkName(name) {
   }
 }
 
-class ExFat extends Volume {
+export class ExFat extends Volume {
   constructor(device, boot) {
     super(device);
     this.fatOffset = u32(boot, 80);
@@ -608,7 +611,7 @@ class ExFat extends Volume {
   }
 }
 
-class ExFatDriver extends FileSystemDriver {
+export class ExFatDriver extends FileSystemDriver {
   constructor() {
     super("exfat");
   }
@@ -626,4 +629,3 @@ class ExFatDriver extends FileSystemDriver {
   }
 }
 
-Vfs.register(new ExFatDriver());
