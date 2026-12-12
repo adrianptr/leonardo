@@ -20,14 +20,19 @@ scan.onDone.push(() => {
     return;
   }
   const pid = scheduler.spawn("swapper", SOURCE);
-  const before = Kernel.memory.stats().freePages;
+  // The kernel heap may take pages while the process is written out, they count as not freed.
+  const used = () => {
+    const stats = Kernel.memory.stats();
+    return stats.freePages + Math.floor(stats.heapBytes / stats.pageSize);
+  };
+  const before = used();
   const info = () => Kernel.process.list().find((p) => p.pid === pid);
   const pages = info().pages;
   if (!swap.out(pid)) {
     console.log("Swap out failed");
     return;
   }
-  const freed = Kernel.memory.stats().freePages - before;
+  const freed = used() - before;
   console.log(info().swapped && freed > 0 ? "Swap out ok" : "Swap out wrong", "pages", pages, "freed", freed, "written", swap.pagesOut);
   // The message makes the process ready, the scheduler brings it back and runs it.
   Kernel.process.send(pid, { n: 7 });

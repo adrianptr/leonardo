@@ -114,9 +114,38 @@ fn make_test_disk(path: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&made.stderr)
         ));
     }
+    make_fat_partition(path, "16", FAT16_FIRST, FAT16_SECTORS, "1", "LEOFAT16")?;
+    make_fat_partition(path, "12", FAT12_FIRST, FAT12_SECTORS, "2", "LEOFAT12")?;
     make_ext_partition(path)?;
     make_exfat_partition(path)?;
     make_ntfs_partition(path)
+}
+
+/// Gives a partition of the test disk a FAT12 or FAT16 file system with the host tools.
+fn make_fat_partition(
+    disk: &Path,
+    bits: &str,
+    first: u64,
+    sectors: u64,
+    cluster_sectors: &str,
+    label: &str,
+) -> Result<(), String> {
+    let made = Command::new(find_tool("mkfs.fat"))
+        .args(["-F", bits, "-s", cluster_sectors, "-S", "512", "-r", "512"])
+        .args(["-n", label])
+        .arg(format!("--offset={first}"))
+        .arg(disk)
+        .arg((sectors / 2).to_string())
+        .output()
+        .map_err(|e| format!("mkfs.fat is needed to build the test disk: {e}"))?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "mkfs.fat failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ))
+    }
 }
 
 /// Formats a separate image with exFAT and copies it into its partition.
@@ -255,6 +284,8 @@ fn make_ext_partition(disk: &Path) -> Result<(), String> {
 /// Lets the host check the volumes the system wrote, when their checkers are there.
 fn verify_data_partition() -> Result<(), String> {
     verify_volume("fsck.fat", "FAT32", DATA_FIRST, DATA_SECTORS)?;
+    verify_volume("fsck.fat", "FAT16", FAT16_FIRST, FAT16_SECTORS)?;
+    verify_volume("fsck.fat", "FAT12", FAT12_FIRST, FAT12_SECTORS)?;
     verify_volume("fsck.exfat", "exFAT", EXFAT_FIRST, EXFAT_SECTORS)
 }
 
@@ -334,6 +365,18 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
             "exfat",
         ),
         (data_type, NTFS_FIRST, NTFS_FIRST + NTFS_SECTORS - 1, "ntfs"),
+        (
+            data_type,
+            FAT16_FIRST,
+            FAT16_FIRST + FAT16_SECTORS - 1,
+            "fat16",
+        ),
+        (
+            data_type,
+            FAT12_FIRST,
+            FAT12_FIRST + FAT12_SECTORS - 1,
+            "fat12",
+        ),
     ];
     let mut entries = vec![0u8; 128 * 128];
     for (i, (kind, first, last, name)) in parts.iter().enumerate() {
@@ -437,6 +480,12 @@ const EXFAT_SECTORS: u64 = 65_536;
 const NTFS_FIRST: u64 = 264_192;
 const NTFS_SECTORS: u64 = 65_536;
 
+const FAT16_FIRST: u64 = 329_728;
+const FAT16_SECTORS: u64 = 16_384;
+
+const FAT12_FIRST: u64 = 346_112;
+const FAT12_SECTORS: u64 = 6_144;
+
 const READY_MESSAGE: &str = "Leonardo ready";
 
 /// Boots the image headless, waits for the ready message on the serial port and
@@ -470,7 +519,8 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
     if ready && !screenshot {
         // Type two keys through the monitor, the keyboard driver in JavaScript must report them.
         result = type_keys(&socket, &["l", "e"]);
-        for _ in 0..20 {
+        // The kernel may still be busy with the file system checks, so the wait is long.
+        for _ in 0..240 {
             std::thread::sleep(std::time::Duration::from_millis(250));
             if fs::read_to_string(&log).is_ok_and(|text| text.contains("key \"e\"")) {
                 break;
@@ -486,7 +536,7 @@ fn smoke(esp: &Path, screenshot: bool) -> Result<(), String> {
                 &socket,
                 &["mouse_move 30 20", "mouse_button 1", "mouse_button 0"],
             );
-            for _ in 0..20 {
+            for _ in 0..240 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 if fs::read_to_string(&log).is_ok_and(|text| text.contains("mouse button 0 at")) {
                     break;
@@ -556,6 +606,9 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Filesystem ntfs ok") {
         return Err("the NTFS driver failed to read the host made volume".into());
+    }
+    if !log.contains("Filesystem fat16 ok") || !log.contains("Filesystem fat12 ok") {
+        return Err("the FAT12 or FAT16 driver failed its test".into());
     }
     if !log.contains("Filesystem fat32 ok") {
         return Err("the FAT32 driver failed its test".into());

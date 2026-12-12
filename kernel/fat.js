@@ -1,11 +1,10 @@
-// FAT32 volumes with long names, read and write. The sector size must be 512
+// FAT12, FAT16 and FAT32 volumes with long names, read and write. The sector size must be 512
 // bytes. FAT12 and FAT16 are not supported yet.
 
 import { Bytes } from "./bytes.js";
 import { FileSystemDriver, Volume } from "./vfs.js";
 
 const SECTOR = 512;
-const END = 0x0ffffff8;
 const ENTRY = 32;
 const SHORT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$~!#%&'()@^`{}-";
 const BAD_CHARS = '\\/:*?"<>|';
@@ -84,21 +83,30 @@ export class Fat extends Volume {
     this.clusterBytes = this.sectorsPerCluster * SECTOR;
     this.reserved = u16(boot, 14);
     this.fats = boot[16];
-    this.fatSize = u32(boot, 36);
-    this.rootCluster = u32(boot, 44);
+    // FAT12 and FAT16 keep the root folder in a fixed area before the data, FAT32 in a chain.
+    const small = u16(boot, 22) !== 0;
+    this.fatSize = small ? u16(boot, 22) : u32(boot, 36);
+    this.rootEntries = small ? u16(boot, 17) : 0;
+    this.rootStart = this.reserved + this.fats * this.fatSize;
+    this.rootSectors = Math.ceil((this.rootEntries * ENTRY) / SECTOR);
     const total = u16(boot, 19) || u32(boot, 32);
-    this.dataStart = this.reserved + this.fats * this.fatSize;
+    this.dataStart = this.rootStart + this.rootSectors;
     this.clusters = Math.floor((total - this.dataStart) / this.sectorsPerCluster);
+    // The kind follows from the number of clusters, as the format says.
+    this.bits = this.clusters < 4085 ? 12 : this.clusters < 65525 ? 16 : 32;
+    this.mask = this.bits === 12 ? 0xfff : this.bits === 16 ? 0xffff : 0x0fffffff;
+    this.end = this.mask - 7;
+    this.rootCluster = small ? 0 : u32(boot, 44);
     this.cache = new Map();
     this.dirty = new Set();
     // Folders that were read, dropped as soon as anything is written.
     this.folders = new Map();
     this.hint = 2;
     // The free cluster count of the information sector, kept up to date.
-    this.infoSector = u16(boot, 48);
+    this.infoSector = small ? 0 : u16(boot, 48);
     this.free = null;
     this.freeChanged = false;
-    this.info = { type: "fat32", label: "", readOnly: false, sectors: total };
+    this.info = { type: "fat" + this.bits, label: "", readOnly: false, sectors: total };
   }
 
   // The File Allocation Table, kept in memory by sector.
@@ -114,16 +122,49 @@ export class Fat extends Volume {
     return sector;
   }
 
+  // One byte of the table, which may sit in any sector.
+  tableByte(offset) {
+    return this.fatSector(Math.floor(offset / SECTOR))[offset % SECTOR];
+  }
+
   getFat(cluster) {
-    return u32(this.fatSector(Math.floor(cluster / 128)), (cluster % 128) * 4) & 0x0fffffff;
+    if (this.bits === 32) {
+      return u32(this.fatSector(Math.floor(cluster / 128)), (cluster % 128) * 4) & this.mask;
+    }
+    if (this.bits === 16) {
+      return u16(this.fatSector(Math.floor(cluster / 256)), (cluster % 256) * 2);
+    }
+    // Two entries share three bytes.
+    const at = cluster + (cluster >> 1);
+    const word = this.tableByte(at) | (this.tableByte(at + 1) << 8);
+    return cluster & 1 ? word >> 4 : word & 0xfff;
   }
 
   setFat(cluster, value) {
     this.folders.clear();
-    const index = Math.floor(cluster / 128);
+    if (this.bits === 12) {
+      const at = cluster + (cluster >> 1);
+      const word = this.tableByte(at) | (this.tableByte(at + 1) << 8);
+      const next = cluster & 1 ? (word & 0x000f) | ((value & 0xfff) << 4) : (word & 0xf000) | (value & 0xfff);
+      this.setTableByte(at, next & 0xff);
+      this.setTableByte(at + 1, next >> 8);
+      return;
+    }
+    const per = this.bits === 32 ? 128 : 256;
+    const index = Math.floor(cluster / per);
     const sector = this.fatSector(index);
-    const at = (cluster % 128) * 4;
-    put32(sector, at, (u32(sector, at) & 0xf0000000) | (value & 0x0fffffff));
+    const at = (cluster % per) * (this.bits / 8);
+    if (this.bits === 32) {
+      put32(sector, at, (u32(sector, at) & 0xf0000000) | (value & this.mask));
+    } else {
+      put16(sector, at, value & this.mask);
+    }
+    this.dirty.add(index);
+  }
+
+  setTableByte(offset, value) {
+    const index = Math.floor(offset / SECTOR);
+    this.fatSector(index)[offset % SECTOR] = value;
     this.dirty.add(index);
   }
 
@@ -176,7 +217,7 @@ export class Fat extends Volume {
     while (c >= 2 && c < this.clusters + 2 && list.length <= this.clusters) {
       list.push(c);
       c = this.getFat(c);
-      if (c >= END) {
+      if (c >= this.end) {
         break;
       }
     }
@@ -226,9 +267,14 @@ export class Fat extends Volume {
     let pos = offset;
     const end = offset + bytes.length;
     while (pos < end) {
-      const cluster = chain[Math.floor(pos / this.clusterBytes)];
-      const within = pos % this.clusterBytes;
-      const sector = this.clusterSector(cluster) + Math.floor(within / SECTOR);
+      let sector;
+      if (chain === null) {
+        sector = this.rootStart + Math.floor(pos / SECTOR);
+      } else {
+        const cluster = chain[Math.floor(pos / this.clusterBytes)];
+        const within = pos % this.clusterBytes;
+        sector = this.clusterSector(cluster) + Math.floor(within / SECTOR);
+      }
       const from = pos % SECTOR;
       const n = Math.min(SECTOR - from, end - pos);
       const data = this.device.read(sector, 1);
@@ -256,7 +302,7 @@ export class Fat extends Volume {
       throw new Error("the volume is full");
     }
     for (let i = 0; i < found.length; i++) {
-      this.setFat(found[i], i + 1 < found.length ? found[i + 1] : 0x0fffffff);
+      this.setFat(found[i], i + 1 < found.length ? found[i + 1] : this.mask);
     }
     this.hint = found.length > 0 ? found[found.length - 1] + 1 : this.hint;
     if (this.free !== null) {
@@ -285,8 +331,10 @@ export class Fat extends Volume {
     if (known) {
       return known;
     }
-    const chain = this.chain(first);
-    const data = this.readChain(chain);
+    // The fixed root folder has no chain, it is a run of sectors.
+    const fixed = first === 0 && this.rootEntries > 0;
+    const chain = fixed ? null : this.chain(first);
+    const data = fixed ? this.device.read(this.rootStart, this.rootSectors) : this.readChain(chain);
     const entries = [];
     const shorts = [];
     let name = [];
@@ -525,6 +573,9 @@ export class Fat extends Volume {
       }
     }
     let chain = dir.chain;
+    if (at < 0 && chain === null) {
+      throw new Error("the root folder is full");
+    }
     if (at < 0) {
       const perCluster = this.clusterBytes / ENTRY;
       const extra = Math.ceil((need - run) / perCluster);
@@ -669,7 +720,7 @@ export class Fat extends Volume {
 
 export class FatDriver extends FileSystemDriver {
   constructor() {
-    super("fat32");
+    super("fat");
   }
 
   mount(device) {
@@ -677,11 +728,17 @@ export class FatDriver extends FileSystemDriver {
     if (boot[510] !== 0x55 || boot[511] !== 0xaa || u16(boot, 11) !== SECTOR) {
       return null;
     }
-    if (u16(boot, 17) !== 0 || u16(boot, 22) !== 0 || String.fromCharCode(...boot.slice(82, 87)) !== "FAT32") {
+    const sectorsPerCluster = boot[13];
+    if (sectorsPerCluster === 0 || (sectorsPerCluster & (sectorsPerCluster - 1)) !== 0 || boot[16] === 0) {
+      return null;
+    }
+    // FAT32 has no fixed root and a 32 bit table size, the others have both.
+    const small = u16(boot, 22) !== 0;
+    if (small !== (u16(boot, 17) !== 0)) {
       return null;
     }
     const volume = new Fat(device, boot);
-    if (volume.clusters < 65525) {
+    if (small === (volume.bits === 32) || volume.clusters < 1) {
       return null;
     }
     volume.loadFree();
@@ -689,4 +746,3 @@ export class FatDriver extends FileSystemDriver {
     return volume;
   }
 }
-

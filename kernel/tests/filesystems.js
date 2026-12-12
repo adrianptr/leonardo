@@ -130,6 +130,8 @@ class FileSystemTests {
 
   static BY_TYPE = {
     fat32: "exercise",
+    fat16: "exercise",
+    fat12: "exercise",
     exfat: "exercise",
     ext4: "checkExt",
     ntfs: "checkNtfs",

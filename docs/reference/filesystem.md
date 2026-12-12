@@ -17,9 +17,9 @@ Volumes are reached through the virtual file system in `kernel/vfs.js`. A file s
 
 The volume with the longest matching mount path serves a request. Moving files between volumes is not supported yet.
 
-## FAT32
+## FAT12, FAT16 and FAT32
 
-`kernel/fat.js` reads and writes FAT32 volumes with long names. The sector size must be 512 bytes. FAT12 and FAT16 are not supported yet.
+`kernel/fat.js` reads and writes FAT12, FAT16 and FAT32 volumes with long names. The sector size must be 512 bytes. The kind follows from the number of clusters, as the format says, and shows as `fat12`, `fat16` or `fat32` in `volume.info.type`. FAT12 packs two table entries in three bytes. FAT12 and FAT16 keep the root folder in a fixed area, so it cannot grow and a full root refuses new entries.
 
 - Names that are not a capital 8.3 name get long name entries and a generated short name.
 - A rewritten file goes to new clusters first and the old ones are released after, so a full volume keeps the old file.
