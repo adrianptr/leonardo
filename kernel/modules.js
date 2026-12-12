@@ -32,12 +32,13 @@ export class ModuleLoader {
 
   // Reads the entry file and everything it imports, returns a Map of sources by
   // module name. The read function gets a path and gives the bytes of the file.
-  static collect(entry, read) {
+  // Names the skip function accepts are left out, the engine has them already.
+  static collect(entry, read, skip = () => false) {
     const sources = new Map();
     const pending = [entry];
     while (pending.length > 0) {
       const name = pending.pop();
-      if (sources.has(name)) {
+      if (sources.has(name) || skip(name)) {
         continue;
       }
       if (sources.size >= MAX_MODULES) {
@@ -55,7 +56,7 @@ export class ModuleLoader {
   // The same as collect, as a plain object, which is what import() wants.
   static bundle(entry, read) {
     const bundle = {};
-    for (const [name, text] of ModuleLoader.collect(entry, read)) {
+    for (const [name, text] of ModuleLoader.collect(entry, read, (name) => Kernel.module.loaded(name))) {
       bundle[name] = text;
     }
     return bundle;

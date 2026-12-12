@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 504" role="img" aria-label="Boot chain, UEFI firmware, boot code, native kernel, Mantis in the kernel, kernel JavaScript, processes. The second to fourth steps are one efi file."><style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 504" role="img" aria-label="Boot chain, UEFI firmware, boot code, native kernel, Mantis in the kernel, core JavaScript and the system partition, processes. The second to fourth steps are one efi file."><style>
 :root {
     --bg: #f7f8fa;
     --panel: #ffffff;
@@ -59,8 +59,8 @@
       <text class="title" x="56" y="286">Mantis in the kernel</text>
       <text class="text" x="56" y="306">Virtual machine with the Kernel object, runs main.js</text>
 <rect class="box-accent" x="40" y="344" width="360" height="56" rx="8"/>
-      <text class="title" x="56" y="366">Kernel JavaScript</text>
-      <text class="text" x="56" y="386">Drivers, file systems, scheduler and services</text>
+      <text class="title" x="56" y="366">Core drivers, then the system partition</text>
+      <text class="text" x="56" y="386">The rest of the kernel is loaded from the disk</text>
 <rect class="box" x="40" y="424" width="360" height="56" rx="8"/>
       <text class="title" x="56" y="446">Processes</text>
       <text class="text" x="56" y="466">One Mantis virtual machine each, in ring 3</text>
@@ -77,6 +77,6 @@
       <path class="line-accent" d="M420 108 H432 V316 H420"/>
       <text class="accent-text" x="448" y="196">One efi file</text>
       <text class="text" x="448" y="216">Holds the boot code, native kernel,</text>
-      <text class="text" x="448" y="232">Mantis and the JavaScript sources</text>
-      <text class="text" x="448" y="248">embedded in the file.</text>
+      <text class="text" x="448" y="232">Mantis and the core JavaScript,</text>
+      <text class="text" x="448" y="248">just enough to read the system disk.</text>
     </svg>

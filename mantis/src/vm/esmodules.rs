@@ -123,6 +123,11 @@ impl Vm {
         );
     }
 
+    /// True when a module of this name was added already, a host can skip loading it again.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.es_modules.contains_key(name)
+    }
+
     /// The names a module imports, as written in its source. A host reads them
     /// to know which modules to add before it runs the first one.
     pub fn module_imports(source: &str) -> Result<Vec<String>, Error> {

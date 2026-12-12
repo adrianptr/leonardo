@@ -14,83 +14,51 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use leonardo_kernel_native::framebuffer::{Framebuffer, PixelFormat};
 use leonardo_kernel_native::host;
 
-/// The system boot script, compiled into the image.
-/// The modules of the kernel, every one by the name its imports use.
 /// Data files that are not code, found by the kernel through Kernel.resource.
-const FILES: [(&str, &str); 2] = [
-    (
-        "system/layouts/us.json",
-        include_str!("../../../system/layouts/us.json"),
-    ),
-    (
-        "system/layouts/it.json",
-        include_str!("../../../system/layouts/it.json"),
-    ),
-];
+/// Only the fallback keyboard layout is here, the others live on the system partition.
+const FILES: [(&str, &str); 1] = [(
+    "system/layouts/us.json",
+    include_str!("../../../system/layouts/us.json"),
+)];
 
-const MODULES: [(&str, &str); 28] = [
-    ("main.js", include_str!("../../../kernel/main.js")),
-    ("boot.js", include_str!("../../../kernel/boot.js")),
+/// The modules of the kernel the image has to carry, enough to read the system
+/// partition. Every one has the name the others import it by, which is also its
+/// path on the system partition, where the rest of the kernel is loaded from.
+const MODULES: [(&str, &str); 15] = [
+    ("/kernel/main.js", include_str!("../../../kernel/main.js")),
+    ("/kernel/boot.js", include_str!("../../../kernel/boot.js")),
+    ("/kernel/bytes.js", include_str!("../../../kernel/bytes.js")),
     (
-        "interrupts.js",
+        "/kernel/interrupts.js",
         include_str!("../../../kernel/interrupts.js"),
     ),
-    ("bytes.js", include_str!("../../../kernel/bytes.js")),
-    ("input.js", include_str!("../../../kernel/input.js")),
-    ("pci.js", include_str!("../../../kernel/pci.js")),
-    ("storage.js", include_str!("../../../kernel/storage.js")),
+    ("/kernel/input.js", include_str!("../../../kernel/input.js")),
+    ("/kernel/pci.js", include_str!("../../../kernel/pci.js")),
     (
-        "partitions.js",
+        "/kernel/storage.js",
+        include_str!("../../../kernel/storage.js"),
+    ),
+    ("/kernel/nvme.js", include_str!("../../../kernel/nvme.js")),
+    ("/kernel/ahci.js", include_str!("../../../kernel/ahci.js")),
+    (
+        "/kernel/partitions.js",
         include_str!("../../../kernel/partitions.js"),
     ),
-    ("vfs.js", include_str!("../../../kernel/vfs.js")),
-    ("modules.js", include_str!("../../../kernel/modules.js")),
-    ("swap.js", include_str!("../../../kernel/swap.js")),
-    ("services.js", include_str!("../../../kernel/services.js")),
-    ("fat.js", include_str!("../../../kernel/fat.js")),
-    ("exfat.js", include_str!("../../../kernel/exfat.js")),
-    ("ext.js", include_str!("../../../kernel/ext.js")),
-    ("ntfs.js", include_str!("../../../kernel/ntfs.js")),
+    ("/kernel/vfs.js", include_str!("../../../kernel/vfs.js")),
+    ("/kernel/ext.js", include_str!("../../../kernel/ext.js")),
+    ("/kernel/disks.js", include_str!("../../../kernel/disks.js")),
     (
-        "filesystems.js",
+        "/kernel/filesystems.js",
         include_str!("../../../kernel/filesystems.js"),
     ),
-    ("disks.js", include_str!("../../../kernel/disks.js")),
-    ("scheduler.js", include_str!("../../../kernel/scheduler.js")),
     (
-        "tests/filesystems.js",
-        include_str!("../../../kernel/tests/filesystems.js"),
-    ),
-    (
-        "tests/scheduler.js",
-        include_str!("../../../kernel/tests/scheduler.js"),
-    ),
-    (
-        "tests/process-files.js",
-        include_str!("../../../kernel/tests/process-files.js"),
-    ),
-    (
-        "tests/storage-devices.js",
-        include_str!("../../../kernel/tests/storage-devices.js"),
-    ),
-    ("ahci.js", include_str!("../../../kernel/ahci.js")),
-    ("nvme.js", include_str!("../../../kernel/nvme.js")),
-    (
-        "tests/swap.js",
-        include_str!("../../../kernel/tests/swap.js"),
-    ),
-    (
-        "tests/layouts.js",
-        include_str!("../../../kernel/tests/layouts.js"),
-    ),
-    (
-        "tests/process-modules.js",
-        include_str!("../../../kernel/tests/process-modules.js"),
+        "/kernel/modules.js",
+        include_str!("../../../kernel/modules.js"),
     ),
 ];
 
-/// The module that starts the system.
-const ENTRY: &str = "main.js";
+/// The module the kernel starts with.
+const ENTRY: &str = "/kernel/main.js";
 
 const BANNER: &str = "Leonardo 0.0.0 - Beyond Imagination\nBoot via UEFI OK\n";
 

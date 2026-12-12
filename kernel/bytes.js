@@ -94,7 +94,10 @@ export class Utf8 {
   }
 
   static decode(bytes) {
+    // Text is built from blocks of code units, adding one character at a time
+    // would copy the whole text again and again.
     let text = "";
+    let units = [];
     for (let i = 0; i < bytes.length; ) {
       const b = bytes[i];
       let c;
@@ -115,10 +118,18 @@ export class Utf8 {
         c = 0xfffd;
         n = 1;
       }
-      text += String.fromCodePoint(c);
+      if (c > 0xffff) {
+        units.push(0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 0x3ff));
+      } else {
+        units.push(c);
+      }
+      if (units.length >= 1024) {
+        text += String.fromCharCode(...units);
+        units = [];
+      }
       i += n;
     }
-    return text;
+    return units.length > 0 ? text + String.fromCharCode(...units) : text;
   }
 }
 

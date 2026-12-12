@@ -8,7 +8,7 @@ The driver decodes scancode set 1, including the 0xE0 prefix, and tracks shift, 
 
 ## Layout packs
 
-A layout pack is a JSON file outside the driver, it only describes keys and runs no code. Every pack stands on its own and does not build on another one. The system packs are in `system/layouts` (`us.json` and `it.json`), they travel inside the boot image and `kernel/main.js` registers every file of that folder at boot through `Kernel.resources()` and `Kernel.resource(name)`. Scancodes are written in decimal because JSON has no hexadecimal.
+A layout pack is a JSON file outside the driver, it only describes keys and runs no code. Every pack stands on its own and does not build on another one. The packs are in `system/layouts`. The boot image carries only `us.json`, the fallback, which `kernel/main.js` registers through `Kernel.resources()` and `Kernel.resource(name)`. `kernel/startup.js` loads every other file of `/system/layouts` on the system partition once it is mounted, so adding a layout is copying a file there. Scancodes are written in decimal because JSON has no hexadecimal.
 
 | Field | Meaning |
 | --- | --- |

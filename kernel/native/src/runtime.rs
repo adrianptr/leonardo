@@ -56,6 +56,11 @@ pub fn install(vm: &mut Vm) {
         })
     });
     let module = vm.host_child(kernel, "module");
+    // True when the engine has a module of this name, such as the ones in the boot image.
+    vm.host_function(module, "loaded", |vm, _, a| {
+        let name = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));
+        Ok(Value::bool(vm.has_module(&name)))
+    });
     // The names that a module imports, so a loader can fetch them before the module runs.
     vm.host_function(module, "imports", |vm, _, a| {
         let source = vm.display(a.first().copied().unwrap_or(Value::UNDEFINED));

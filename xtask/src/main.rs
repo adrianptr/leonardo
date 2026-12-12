@@ -116,6 +116,7 @@ fn make_test_disk(path: &Path) -> Result<(), String> {
     }
     make_fat_partition(path, "16", FAT16_FIRST, FAT16_SECTORS, "1", "LEOFAT16")?;
     make_fat_partition(path, "12", FAT12_FIRST, FAT12_SECTORS, "2", "LEOFAT12")?;
+    make_system_partition(path)?;
     make_ext_partition(path)?;
     make_exfat_partition(path)?;
     make_ntfs_partition(path)
@@ -246,6 +247,63 @@ fn make_ntfs_partition(disk: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies the files of a folder that end with one of the extensions, folders included.
+fn copy_tree(from: &Path, to: &Path, extensions: &[&str]) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("cannot copy {}: {e}", from.display());
+    fs::create_dir_all(to).map_err(error)?;
+    for entry in fs::read_dir(from).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if path.is_dir() {
+            // The native crate and the build output are not part of the system.
+            if entry.file_name() != "native" {
+                copy_tree(&path, &target, extensions)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| extensions.contains(&e))
+        {
+            fs::copy(&path, &target).map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds the system partition, an ext4 volume that holds the parts of the
+/// system the boot image does not carry: the kernel modules and the layouts.
+fn make_system_partition(disk: &Path) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("cannot build the system partition: {e}");
+    let source = work_dir().join("system-root");
+    let _ = fs::remove_dir_all(&source);
+    copy_tree(&root().join("kernel"), &source.join("kernel"), &["js"])?;
+    copy_tree(
+        &root().join("system"),
+        &source.join("system"),
+        &["js", "json"],
+    )?;
+    fs::create_dir_all(&source).map_err(error)?;
+    let made = Command::new(find_tool("mke2fs"))
+        .args(["-q", "-F", "-t", "ext4", "-L", "LEOSYS"])
+        .arg("-d")
+        .arg(&source)
+        .arg("-E")
+        .arg(format!("offset={}", SYSTEM_FIRST * 512))
+        .arg(disk)
+        .arg((SYSTEM_SECTORS / 2).to_string())
+        .output()
+        .map_err(|e| format!("mke2fs is needed to build the test disk: {e}"))?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "mke2fs failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ))
+    }
+}
+
 /// Fills a folder on the host and turns it into the ext4 partition of the test disk.
 fn make_ext_partition(disk: &Path) -> Result<(), String> {
     let error = |e: std::io::Error| format!("cannot build the ext4 partition: {e}");
@@ -354,7 +412,12 @@ fn write_partition_table(disk: &mut [u8], sectors: u64) {
         0xe4,
     ];
     let parts = [
-        (guid(1), 2048u64, 34815u64, "system"),
+        (
+            guid(1),
+            SYSTEM_FIRST,
+            SYSTEM_FIRST + SYSTEM_SECTORS - 1,
+            "system",
+        ),
         (guid(2), 34816, 51199, "swap"),
         (data_type, DATA_FIRST, DATA_FIRST + DATA_SECTORS - 1, "data"),
         (linux_type, EXT_FIRST, EXT_FIRST + EXT_SECTORS - 1, "linux"),
@@ -468,6 +531,8 @@ fn run(esp: &Path, flags: &[String]) -> Result<(), String> {
 /// Where the FAT32 data partition of the test disk starts and how long it is.
 /// The size of the test disk, 176 MiB.
 const TEST_DISK_SECTORS: u64 = 360_448;
+const SYSTEM_FIRST: u64 = 2048;
+const SYSTEM_SECTORS: u64 = 32_768;
 const DATA_FIRST: u64 = 51200;
 const DATA_SECTORS: u64 = 81920;
 /// The ext4 partition, filled by the host, 32 MiB.
@@ -585,6 +650,12 @@ fn check_scheduler(log: &str) -> Result<(), String> {
     }
     if !log.contains("Partition vda1 system system") || !log.contains("Partition vda2 swap swap") {
         return Err("the partition table of the test disk was not read".into());
+    }
+    if !log.contains("Mounted vda1 as ext4 on /, label LEOSYS") {
+        return Err("the system partition was not mounted".into());
+    }
+    if !log.contains("System start up ok") {
+        return Err("the rest of the system was not loaded from the system partition".into());
     }
     if !log.contains("Mounted vda3 as fat32 on /vda3, label LEODATA") {
         return Err("the FAT32 volume was not mounted".into());

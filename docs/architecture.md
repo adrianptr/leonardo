@@ -18,6 +18,8 @@
 - Efficiency: Mantis must be optimal in resources and in execution speed, since the whole system runs on it. The design favors compact values (8 bytes), compact instructions (8 bytes), small heap cells and work that is done once at compile time rather than on every run. Changes are checked against the benchmarks.
 - Resilience: a script error must never stop or crash the engine, because Mantis runs inside the kernel. Errors become catchable JavaScript exceptions, an uncaught one is returned to the host as a value and the machine stays usable. Mantis must not panic on any script input. Hosts can bound a script with an instruction budget (fuel), and exhausting it ends the script in a way the script cannot catch.
 - Graphics model: Leonardo draws its interface as if the operating system were one large browser. An HTML parser and a CSS parser, with layout and rendering on top of them, must be available as soon as the graphical part starts, and applications and system interfaces are described with HTML and CSS and scripted with JavaScript.
+- Two stage start: the efi file is kept to the minimum that can read the system partition, so the files that are not needed to start live on that partition and are loaded once it is mounted. Stage one is the efi file with the boot code, the native kernel, Mantis and the core JavaScript modules (main, boot, bytes, interrupts, input, pci, storage and its disk drivers, partitions, vfs, the ext driver, disks, modules, filesystems) and the fallback keyboard layout. Stage two is `/kernel/startup.js` on the system partition, which loads the other file system drivers, the scheduler, the services, swap and the checks, and the layouts of `/system/layouts`. The boot image modules have absolute names such as `/kernel/vfs.js`, the same path the file has on the system partition, so modules loaded from the disk import the ones in the image by their relative names and the engine never loads a module twice. A file on the partition with the name of a module in the image is ignored. Anything that can change after install and does not run in the boot phase, such as drivers, layouts and language packs, belongs on the system partition, so installing or updating needs no compiler, only files copied from the setup. Messages the boot files print are in English only, to keep them small. The system partition is ext4 for now, read only, because the host tools can fill it at build time and the boot image only needs to read it.
+- Data that describes and does not run, such as keyboard layouts, is JSON and independent from other files. Code is JavaScript.
 - Build and run: cargo xtask (for example cargo xtask build and cargo xtask run), written in Rust with no external dependencies.
 - Emulator for tests: QEMU with OVMF firmware.
 - Native code and JavaScript never share a folder. A folder that holds JavaScript keeps it directly and puts its native code in a `native` subfolder, as `kernel` does (kernel for the JavaScript, kernel/native for the Rust). A folder that holds only native code, such as boot, mantis and xtask, needs no `native` subfolder. The engine prelude is JavaScript in system/prelude. `cargo xtask check` fails when a Rust file sits beside or below JavaScript without going through a `native` folder, or when JavaScript sits inside a `native` folder. The crates reach the JavaScript only through `include_str!` from the host that embeds it, or from tests.
@@ -49,9 +51,9 @@ Decisions so far:
 | --- | --- |
 | boot | Boot code (UEFI first, MBR later) |
 | mantis | Mantis, the JavaScript engine (Rust) |
-| kernel | The JavaScript layer of the kernel (modules loaded from main.js, drivers and the scheduler, later system calls). The native layer lives in its own subfolder |
+| kernel | The JavaScript layer of the kernel (the core modules in the boot image and the rest on the system partition, started by main.js and startup.js, drivers and the scheduler, later system calls). The native layer lives in its own subfolder |
 | kernel/native | The native layer of the kernel, in Rust. It gives JavaScript the hardware (CPU setup, interrupts, memory, framebuffer, clock) and hosts Mantis on bare metal. Scheduling policy, drivers and system calls belong to the JavaScript layer in kernel |
-| system | The rest of the operating system, written in JavaScript (shell, services, interface), and the engine prelude in system/prelude |
+| system | The rest of the operating system, written in JavaScript (shell, services, interface), data files such as the layouts in system/layouts, and the engine prelude in system/prelude. The test build copies kernel and system to the system partition |
 | tools | Build and run scripts |
 | docs | Documentation |
 | assets | Logo and other static resources |
@@ -62,7 +64,7 @@ The files are in [diagrams](diagrams). They follow the light and dark theme of t
 
 ### From power on to processes
 
-The firmware loads one efi file that holds the boot code, the native kernel, Mantis and the JavaScript sources of the kernel. The kernel stays in memory after the firmware is gone and hosts Mantis, which runs `main.js` and later starts the processes.
+The firmware loads one efi file that holds the boot code, the native kernel, Mantis and only the core JavaScript, the modules that find the disks and read the system partition. The kernel stays in memory after the firmware is gone and hosts Mantis, which runs `main.js`. That module mounts the system partition on the root and loads the rest of the kernel from it (see Two stage start), then the scheduler starts the processes.
 
 ![Boot chain](diagrams/boot.svg)
 
